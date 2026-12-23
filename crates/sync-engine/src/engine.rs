@@ -1,0 +1,1435 @@
+//! 五态有限状态机同步引擎：`Idle -> Listening -> Recognizing -> Synced <-> Resyncing`。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use audio_capture::{AudioClip, AudioSource, MediaSessionInfo};
+use lyrics_provider::{LocalStore, Lyrics, LyricsError, MultiSourceLyricsService, NewHistoryEntry, TrackQuery};
+use recognizer::{normalize_basic, RecognitionResult, RecognizerChain, RecognizerError, Track};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch};
+
+use crate::clock::{Correction, SyncClock};
+use crate::vad::VadDetector;
+
+/// 音频采集与识别模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    /// 智能模式（默认）：播放器支持 SMTC 时零延迟直连，无媒体标签时无缝走 WASAPI 内录声纹识别。
+    #[default]
+    Auto,
+    /// 纯系统内录声纹模式（WASAPI Loopback）。
+    SystemLoopback,
+    /// 麦克风环境监听模式。
+    Microphone,
+}
+
+/// 严格五态有限状态机枚举。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineState {
+    /// 待机：静音无音频或用户手动暂停持续监听。
+    Idle,
+    /// 监听中：检测到活跃音频，正在积累有效声纹音频窗口。
+    Listening,
+    /// 识别中：已发起声纹识别请求等待响应。
+    Recognizing,
+    /// 已同步：本地高精度时钟稳定驱动歌词滚动。
+    Synced,
+    /// 静默纠偏中：后台按周期或突变策略校准时间轴与换歌确认，不打断前台滚动。
+    Resyncing,
+}
+
+/// 引擎运行参数配置（测试中可缩短时间参数实现毫秒级确定性验证）。
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// 首次识曲所需的连续活跃音频时长（秒）。
+    pub first_clip_secs: f64,
+    /// 单次识曲发送的最大音频时长（秒）。
+    pub max_clip_secs: f64,
+    /// 首轮未命中后的重试延迟序列（秒）。
+    pub retry_delays_secs: Vec<f64>,
+    /// 连续重试均未命中后的冷却时长（秒）。
+    pub not_found_cooldown_secs: f64,
+    /// 同步状态下后台静默纠偏间隔（秒，默认 28s 位于 25~35s 区间）。
+    pub resync_interval_secs: f64,
+    /// SMTC 持续维护时间轴时的低频声纹核验间隔（秒）。
+    pub smtc_resync_interval_secs: f64,
+    /// 静默纠偏发送的音频时长（秒）。
+    pub resync_clip_secs: f64,
+    /// 静音间隙或能量突变后的快速确认切片时长（秒）。
+    pub quick_confirm_clip_secs: f64,
+    /// 触发快速确认的静音间隙阈值（秒）。
+    pub gap_trigger_secs: f64,
+    /// 两次识别之间的最小间隔（秒）。
+    pub min_check_spacing_secs: f64,
+    /// 内录模式 RMS 活跃门限。
+    pub silence_rms: f32,
+    /// 麦克风模式 RMS 活跃门限。
+    pub mic_silence_rms: f32,
+    /// 频谱活跃度门限。
+    pub spectral_activity_threshold: f32,
+    /// 内录连续静音多久冻结时钟（秒）。
+    pub pause_after_secs: f64,
+    /// 麦克风连续静音多久冻结时钟（秒）。
+    pub mic_pause_after_secs: f64,
+    /// 歌曲暂停/静音多久清空当前曲目回到待机（秒）。
+    pub forget_after_secs: f64,
+    /// 触发限流后的退避等待时长（秒）。
+    pub rate_limit_backoff_secs: f64,
+    /// 状态机内部驱动周期（默认 33ms）。
+    pub tick_interval: Duration,
+    /// 阅读视觉提前量（秒，默认 0.15s）。
+    pub lead_secs: f64,
+    /// 有线输出声画延迟补偿（秒，默认 0.03s）。
+    pub output_latency_secs: f64,
+    /// 蓝牙输出声画延迟补偿（秒，默认 0.20s）。
+    pub bluetooth_latency_secs: f64,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            first_clip_secs: 5.0,
+            max_clip_secs: 10.0,
+            retry_delays_secs: vec![3.0, 6.0],
+            not_found_cooldown_secs: 20.0,
+            resync_interval_secs: 28.0,
+            smtc_resync_interval_secs: 60.0,
+            resync_clip_secs: 4.5,
+            quick_confirm_clip_secs: 3.5,
+            gap_trigger_secs: 0.35,
+            min_check_spacing_secs: 3.5,
+            silence_rms: 0.002,
+            mic_silence_rms: 0.0005,
+            spectral_activity_threshold: 0.015,
+            pause_after_secs: 1.2,
+            mic_pause_after_secs: 5.0,
+            forget_after_secs: 30.0,
+            rate_limit_backoff_secs: 20.0,
+            tick_interval: Duration::from_millis(33),
+            lead_secs: 0.15,
+            output_latency_secs: 0.03,
+            bluetooth_latency_secs: 0.20,
+        }
+    }
+}
+
+/// 推向 UI 层的不可变实时状态快照。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSnapshot {
+    pub state: EngineState,
+    pub mode: CaptureMode,
+    pub monitoring_paused: bool,
+    pub playback_paused: bool,
+    pub track: Option<Track>,
+    pub lyrics: Option<Arc<Lyrics>>,
+    pub lyrics_loading: bool,
+    /// 当前有效歌词展示位置（秒，已综合 RTT、输出延迟、提前量与设备手动偏移）。
+    pub position_secs: Option<f64>,
+    /// 播放推进速率（暂停或未同步时为 0.0）。
+    pub rate: f64,
+    pub level: f32,
+    pub manual_offset_ms: i64,
+    pub output_latency_ms: i64,
+    pub active_device_id: String,
+    pub active_device_name: String,
+    pub is_bluetooth: bool,
+    pub last_rtt_ms: Option<u64>,
+    pub not_found_hint: bool,
+    pub notice: Option<String>,
+    pub content_rev: u64,
+}
+
+/// 发送给引擎的控制指令。
+pub enum EngineCommand {
+    /// 手动暂停或恢复持续监听。
+    SetMonitoringPaused(bool),
+    /// 立即清空当前曲目并重新识曲。
+    RetryNow,
+    /// 调整当前音频设备的手动偏移（毫秒，正数表示歌词提前，支持 ±100 / ±500）。
+    AdjustOffsetMs(i64),
+    /// 重置当前音频设备的手动偏移为 0。
+    ResetOffset,
+    /// 切换采集模式与底层音频源；`preserve_track` 为真时仅更换底层采集句柄而不清空当前曲目。
+    SetCapture {
+        mode: CaptureMode,
+        source: Arc<dyn AudioSource>,
+        preserve_track: bool,
+    },
+    /// 外部上报 Windows SMTC 媒体会话更新。
+    MediaSession(Option<MediaSessionInfo>),
+    /// 开关中文歌词源。
+    SetChineseLyricsEnabled(bool),
+    /// 安全关闭引擎。
+    Shutdown,
+}
+
+const MIN_SMTC_DURATION_SECS: f64 = 30.0;
+const NOTICE_OFFLINE: &str = "识曲服务暂时不可达，正在等待网络恢复…";
+const NOTICE_RATE_LIMITED: &str = "识曲请求过于频繁，稍后自动继续…";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecPurpose {
+    Initial,
+    Resync,
+}
+
+struct RecOutcome {
+    purpose: RecPurpose,
+    for_track: Option<String>,
+    clip_end: Instant,
+    result: Result<Option<RecognitionResult>, RecognizerError>,
+}
+
+struct ActiveTrack {
+    track: Track,
+    clock: SyncClock,
+    lyrics: Option<Arc<Lyrics>>,
+    lyrics_loading: bool,
+    lyrics_id: String,
+    recording_id: Option<String>,
+    /// 音乐视频片头等导致的播放器时间轴与原曲时间轴差值。
+    smtc_offset: f64,
+    resync_misses: u32,
+    untimed: bool,
+}
+
+pub fn smtc_matches_track(info: &MediaSessionInfo, track: &Track) -> bool {
+    let combined = normalize_basic(&format!("{} {}", info.artist, info.title));
+    let target = normalize_basic(&track.title);
+    let info_title = normalize_basic(&info.title);
+    !target.is_empty() && (combined.contains(&target) || (!info_title.is_empty() && target.contains(&info_title)))
+}
+
+pub struct SyncEngine {
+    cfg: EngineConfig,
+    mode: CaptureMode,
+    source: Arc<dyn AudioSource>,
+    recognizers: Arc<RecognizerChain>,
+    lyrics: Arc<MultiSourceLyricsService>,
+    store: Option<Arc<LocalStore>>,
+
+    t0: Instant,
+    state: EngineState,
+    monitoring_paused: bool,
+    playback_paused: bool,
+    current: Option<ActiveTrack>,
+    vad: VadDetector,
+
+    sound_since: Option<Instant>,
+    silent_since: Option<Instant>,
+    fresh_from: Instant,
+    attempts: usize,
+    next_attempt: Instant,
+    in_flight: bool,
+    last_check: Instant,
+    confirm_requested: bool,
+    pending_switch: Option<Track>,
+    smtc: Option<MediaSessionInfo>,
+    smtc_deferred: bool,
+
+    active_device_id: String,
+    manual_offset_ms: i64,
+    last_rtt_ms: Option<u64>,
+    not_found_hint: bool,
+    notice: Option<String>,
+    content_rev: u64,
+
+    rec_tx: mpsc::UnboundedSender<RecOutcome>,
+    rec_rx: mpsc::UnboundedReceiver<RecOutcome>,
+    lyrics_tx: mpsc::UnboundedSender<(String, Result<Option<Lyrics>, LyricsError>)>,
+    lyrics_rx: mpsc::UnboundedReceiver<(String, Result<Option<Lyrics>, LyricsError>)>,
+}
+
+impl SyncEngine {
+    pub fn new(
+        cfg: EngineConfig,
+        mode: CaptureMode,
+        source: Arc<dyn AudioSource>,
+        recognizers: RecognizerChain,
+        lyrics: Arc<MultiSourceLyricsService>,
+        store: Option<Arc<LocalStore>>,
+    ) -> Self {
+        let now = Instant::now();
+        let (rec_tx, rec_rx) = mpsc::unbounded_channel();
+        let (lyrics_tx, lyrics_rx) = mpsc::unbounded_channel();
+        let dev_id = source.active_device_id();
+        let saved_offset = store
+            .as_ref()
+            .map(|s| s.get_device_offset_ms(&dev_id))
+            .unwrap_or(0);
+
+        Self {
+            cfg,
+            mode,
+            source,
+            recognizers: Arc::new(recognizers),
+            lyrics,
+            store,
+            t0: now,
+            state: EngineState::Idle,
+            monitoring_paused: false,
+            playback_paused: false,
+            current: None,
+            vad: VadDetector::new(),
+            sound_since: None,
+            silent_since: Some(now),
+            fresh_from: now,
+            attempts: 0,
+            next_attempt: now,
+            in_flight: false,
+            last_check: now,
+            confirm_requested: false,
+            pending_switch: None,
+            smtc: None,
+            smtc_deferred: false,
+            active_device_id: dev_id,
+            manual_offset_ms: saved_offset,
+            last_rtt_ms: None,
+            not_found_hint: false,
+            notice: None,
+            content_rev: 0,
+            rec_tx,
+            rec_rx,
+            lyrics_tx,
+            lyrics_rx,
+        }
+    }
+
+    fn secs(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.t0).as_secs_f64()
+    }
+
+    fn output_latency_secs(&self) -> f64 {
+        if self.mode == CaptureMode::Microphone || self.source.is_microphone() {
+            0.0
+        } else if self.source.is_bluetooth() {
+            self.cfg.bluetooth_latency_secs
+        } else {
+            self.cfg.output_latency_secs
+        }
+    }
+
+    fn sync_device_offset_if_changed(&mut self) {
+        let current_dev = self.source.active_device_id();
+        if current_dev != self.active_device_id && !current_dev.is_empty() {
+            self.active_device_id = current_dev.clone();
+            if let Some(store) = &self.store {
+                self.manual_offset_ms = store.get_device_offset_ms(&current_dev);
+            }
+            log::info!(
+                "已加载音频设备偏移: {} ({} ms)",
+                self.source.active_device_name(),
+                self.manual_offset_ms
+            );
+        }
+    }
+
+    pub fn snapshot(&self, now: Instant) -> EngineSnapshot {
+        let latency = self.output_latency_secs();
+        let manual = self.manual_offset_ms as f64 / 1000.0;
+        let is_rolling = matches!(self.state, EngineState::Synced | EngineState::Resyncing)
+            && !self.playback_paused;
+
+        let position_secs = self.current.as_ref().map(|cur| {
+            let raw = cur.clock.position(self.secs(now));
+            (raw - latency + self.cfg.lead_secs + manual).max(0.0)
+        });
+
+        let rate = if is_rolling {
+            self.current.as_ref().map_or(0.0, |c| c.clock.rate())
+        } else {
+            0.0
+        };
+
+        EngineSnapshot {
+            state: self.state,
+            mode: self.mode,
+            monitoring_paused: self.monitoring_paused,
+            playback_paused: self.playback_paused,
+            track: self.current.as_ref().map(|c| c.track.clone()),
+            lyrics: self.current.as_ref().and_then(|c| c.lyrics.clone()),
+            lyrics_loading: self.current.as_ref().is_some_and(|c| c.lyrics_loading),
+            position_secs,
+            rate,
+            level: if self.monitoring_paused {
+                0.0
+            } else {
+                self.source.level()
+            },
+            manual_offset_ms: self.manual_offset_ms,
+            output_latency_ms: (latency * 1000.0).round() as i64,
+            active_device_id: self.source.active_device_id(),
+            active_device_name: self.source.active_device_name(),
+            is_bluetooth: self.source.is_bluetooth(),
+            last_rtt_ms: self.last_rtt_ms,
+            not_found_hint: self.not_found_hint,
+            notice: self.notice.clone().or_else(|| self.source.error()),
+            content_rev: self.content_rev,
+        }
+    }
+
+    pub async fn run(
+        mut self,
+        mut cmds: mpsc::Receiver<EngineCommand>,
+        out: watch::Sender<EngineSnapshot>,
+    ) {
+        let mut ticker = tokio::time::interval(self.cfg.tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_pub = Instant::now();
+        let mut last_signature = None;
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => self.tick(Instant::now()),
+                Some(outcome) = self.rec_rx.recv() => self.on_recognition(outcome, Instant::now()),
+                Some((id, res)) = self.lyrics_rx.recv() => self.on_lyrics(id, res),
+                cmd = cmds.recv() => match cmd {
+                    None | Some(EngineCommand::Shutdown) => return,
+                    Some(c) => self.handle_command(c, Instant::now()),
+                },
+            }
+
+            let snap = self.snapshot(Instant::now());
+            let sig = (
+                snap.state,
+                snap.mode,
+                snap.monitoring_paused,
+                snap.playback_paused,
+                snap.content_rev,
+                snap.manual_offset_ms,
+                snap.output_latency_ms,
+                snap.not_found_hint,
+                snap.notice.clone(),
+                snap.active_device_id.clone(),
+            );
+            if Some(&sig) != last_signature.as_ref() || last_pub.elapsed() >= Duration::from_millis(120) {
+                last_signature = Some(sig);
+                last_pub = Instant::now();
+                if out.send(snap).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn handle_command(&mut self, cmd: EngineCommand, now: Instant) {
+        match cmd {
+            EngineCommand::SetMonitoringPaused(paused) => {
+                let t = self.secs(now);
+                self.monitoring_paused = paused;
+                if paused {
+                    self.in_flight = false;
+                    self.state = EngineState::Idle;
+                    self.playback_paused = true;
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.clock.pause(t);
+                    }
+                    self.vad.reset();
+                } else {
+                    self.fresh_from = now;
+                    self.next_attempt = now;
+                    self.attempts = 0;
+                    self.not_found_hint = false;
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.clock.resume(t);
+                        self.playback_paused = false;
+                        self.state = EngineState::Synced;
+                        self.confirm_requested = true;
+                    } else {
+                        self.state = EngineState::Idle;
+                    }
+                }
+            }
+            EngineCommand::RetryNow => {
+                self.reset_to_listen(now, true);
+                if self.mode == CaptureMode::Auto {
+                    let cached = self.smtc.clone();
+                    self.on_media_session(cached, now);
+                }
+            }
+            EngineCommand::AdjustOffsetMs(delta_ms) => {
+                self.sync_device_offset_if_changed();
+                self.manual_offset_ms = (self.manual_offset_ms + delta_ms).clamp(-5000, 5000);
+                if let Some(store) = &self.store {
+                    store.set_device_offset_ms(
+                        &self.source.active_device_id(),
+                        &self.source.active_device_name(),
+                        self.manual_offset_ms,
+                    );
+                }
+            }
+            EngineCommand::ResetOffset => {
+                self.sync_device_offset_if_changed();
+                self.manual_offset_ms = 0;
+                if let Some(store) = &self.store {
+                    store.set_device_offset_ms(
+                        &self.source.active_device_id(),
+                        &self.source.active_device_name(),
+                        0,
+                    );
+                }
+            }
+            EngineCommand::SetCapture {
+                mode,
+                source,
+                preserve_track,
+            } => {
+                self.mode = mode;
+                self.source = source;
+                self.vad.reset();
+                self.sync_device_offset_if_changed();
+                if mode != CaptureMode::Auto {
+                    self.smtc = None;
+                }
+                if !preserve_track {
+                    self.reset_to_listen(now, true);
+                }
+            }
+            EngineCommand::MediaSession(info) => self.on_media_session(info, now),
+            EngineCommand::SetChineseLyricsEnabled(enabled) => {
+                self.lyrics.set_chinese_source_enabled(enabled);
+            }
+            EngineCommand::Shutdown => {}
+        }
+    }
+
+    fn on_media_session(&mut self, info: Option<MediaSessionInfo>, now: Instant) {
+        if self.monitoring_paused || self.mode != CaptureMode::Auto {
+            self.smtc = None;
+            return;
+        }
+        if let Some(ref item) = info {
+            if item.duration_secs.is_some_and(|d| d < MIN_SMTC_DURATION_SECS) {
+                return;
+            }
+        }
+        let prev = std::mem::replace(&mut self.smtc, info.clone());
+        let Some(h) = info else {
+            return;
+        };
+
+        let is_new = prev.as_ref().is_none_or(|p| !p.same_item(&h))
+            || std::mem::take(&mut self.smtc_deferred);
+        let pos = h.position_at(now);
+        let matches_cur = self
+            .current
+            .as_ref()
+            .is_some_and(|c| smtc_matches_track(&h, &c.track));
+
+        if is_new && !matches_cur {
+            if h.playing == Some(false) {
+                self.smtc_deferred = true;
+                return;
+            }
+            if let Some(p) = pos {
+                if !h.title.trim().is_empty() {
+                    let track = Track {
+                        title: h.title.clone(),
+                        artist: h.artist.clone(),
+                        album: h.album.clone(),
+                        duration_secs: h.duration_secs,
+                        isrc: None,
+                        cover_url: None,
+                        provider: "smtc".to_string(),
+                        provider_track_id: None,
+                    };
+                    let rec = RecognitionResult {
+                        track,
+                        offset_secs: p,
+                        rate: 1.0,
+                        alternatives: Vec::new(),
+                        rtt_ms: 0,
+                    };
+                    self.adopt(rec, self.secs(now), now);
+                    self.fresh_from = now;
+                    self.confirm_requested = true;
+                    return;
+                }
+            } else {
+                self.reset_to_listen(now, true);
+                return;
+            }
+        }
+
+        if !matches_cur {
+            return;
+        }
+
+        let t = self.secs(now);
+        if let Some(cur) = self.current.as_mut() {
+            match h.playing {
+                Some(false) if !self.playback_paused => {
+                    cur.clock.pause(t);
+                    self.playback_paused = true;
+                }
+                Some(true) if self.playback_paused => {
+                    cur.clock.resume(t);
+                    self.playback_paused = false;
+                }
+                _ => {}
+            }
+            if let Some(p) = pos {
+                if h.playing != Some(false) && cur.clock.base_rate() == 1.0 {
+                    let mapped = p + cur.smtc_offset;
+                    if (mapped - cur.clock.position(t)).abs() > 1.2 {
+                        cur.clock = SyncClock::new(mapped, t);
+                        self.confirm_requested = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn smtc_holds_timeline(&self) -> bool {
+        if self.mode != CaptureMode::Auto {
+            return false;
+        }
+        match (&self.smtc, &self.current) {
+            (Some(h), Some(cur)) => {
+                h.position_secs.is_some()
+                    && smtc_matches_track(h, &cur.track)
+                    && cur.clock.base_rate() == 1.0
+            }
+            _ => false,
+        }
+    }
+
+    fn smtc_paused_this_song(&self) -> bool {
+        if self.mode != CaptureMode::Auto {
+            return false;
+        }
+        match (&self.smtc, &self.current) {
+            (Some(h), Some(cur)) => h.playing == Some(false) && smtc_matches_track(h, &cur.track),
+            _ => false,
+        }
+    }
+
+    fn reset_to_listen(&mut self, now: Instant, fresh: bool) {
+        if self.current.take().is_some() {
+            self.content_rev += 1;
+        }
+        if fresh {
+            self.fresh_from = now;
+        }
+        self.attempts = 0;
+        self.next_attempt = now;
+        self.confirm_requested = false;
+        self.pending_switch = None;
+        self.playback_paused = false;
+        self.not_found_hint = false;
+        self.notice = None;
+        self.state = if self.monitoring_paused || self.sound_since.is_none() {
+            EngineState::Idle
+        } else {
+            EngineState::Listening
+        };
+    }
+
+    fn fresh_sound_secs(&self, now: Instant) -> f64 {
+        self.sound_since
+            .map_or(0.0, |since| now.saturating_duration_since(since.max(self.fresh_from)).as_secs_f64())
+    }
+
+    /// 驱动状态机步进一拍（公开供单元测试精确模拟时间推进）。
+    pub fn tick(&mut self, now: Instant) {
+        self.sync_device_offset_if_changed();
+        if self.monitoring_paused {
+            self.state = EngineState::Idle;
+            return;
+        }
+
+        let is_mic = self.mode == CaptureMode::Microphone || self.source.is_microphone();
+        let (rms_th, pause_after, gap_min) = if is_mic {
+            (
+                self.cfg.mic_silence_rms,
+                self.cfg.mic_pause_after_secs,
+                f64::INFINITY,
+            )
+        } else {
+            (self.cfg.silence_rms, self.cfg.pause_after_secs, self.cfg.gap_trigger_secs)
+        };
+
+        let reading = self.vad.evaluate(
+            self.source.level(),
+            self.source.activity(),
+            rms_th,
+            self.cfg.spectral_activity_threshold,
+        );
+
+        if !reading.is_active {
+            self.sound_since = None;
+            self.silent_since.get_or_insert(now);
+        } else {
+            if self.sound_since.is_none() {
+                if self.state == EngineState::Idle {
+                    self.state = EngineState::Listening;
+                    self.attempts = 0;
+                    self.next_attempt = now;
+                    self.not_found_hint = false;
+                }
+                if let Some(silent_start) = self.silent_since {
+                    let gap_secs = now.saturating_duration_since(silent_start).as_secs_f64();
+                    if gap_secs >= gap_min
+                        && matches!(self.state, EngineState::Synced | EngineState::Resyncing)
+                    {
+                        self.confirm_requested = true;
+                    }
+                }
+            }
+            if reading.energy_jump && self.state == EngineState::Synced {
+                self.confirm_requested = true;
+            }
+            self.sound_since.get_or_insert(now);
+            self.silent_since = None;
+        }
+
+        let fresh = self.fresh_sound_secs(now);
+        let silent_for = self
+            .silent_since
+            .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f64());
+
+        match self.state {
+            EngineState::Idle => {
+                if reading.is_active {
+                    self.state = EngineState::Listening;
+                }
+            }
+            EngineState::Listening => {
+                if !reading.is_active && silent_for >= pause_after {
+                    self.state = EngineState::Idle;
+                } else if !self.in_flight
+                    && fresh >= self.cfg.first_clip_secs
+                    && now >= self.next_attempt
+                    && !self.recognizers.is_empty()
+                {
+                    let len = fresh.min(self.cfg.max_clip_secs);
+                    if self.spawn_recognition(RecPurpose::Initial, len, now) {
+                        self.state = EngineState::Recognizing;
+                    }
+                }
+            }
+            EngineState::Recognizing => {
+                if !self.in_flight {
+                    self.state = if reading.is_active {
+                        EngineState::Listening
+                    } else {
+                        EngineState::Idle
+                    };
+                }
+            }
+            EngineState::Synced | EngineState::Resyncing => {
+                let t = self.secs(now);
+                let silence_start_t = self.silent_since.map(|s| self.secs(s));
+
+                let song_finished = if let Some(cur) = self.current.as_ref() {
+                    let total = cur
+                        .track
+                        .duration_secs
+                        .or_else(|| cur.lyrics.as_ref().and_then(|l| l.duration_secs));
+                    !cur.untimed
+                        && !self.playback_paused
+                        && total.is_some_and(|d| cur.clock.position(t) > d + 1.5)
+                } else {
+                    true
+                };
+
+                if song_finished {
+                    log::info!("当前曲目已播完，自动切换监听下一首");
+                    self.reset_to_listen(now, true);
+                    return;
+                }
+
+                if self.playback_paused {
+                    if self.smtc_paused_this_song() {
+                        return;
+                    }
+                    if reading.is_active {
+                        if let Some(cur) = self.current.as_mut() {
+                            cur.clock.resume(t);
+                        }
+                        self.playback_paused = false;
+                        self.confirm_requested = true;
+                    } else if silent_for >= self.cfg.forget_after_secs {
+                        log::info!("音频长时间停止，退回待机状态");
+                        self.reset_to_listen(now, false);
+                        self.state = EngineState::Idle;
+                    }
+                    return;
+                }
+
+                if silent_for >= pause_after {
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.clock.pause(silence_start_t.unwrap_or(t));
+                    }
+                    self.playback_paused = true;
+                    self.confirm_requested = true;
+                    return;
+                }
+
+                if !self.in_flight && now >= self.next_attempt && !self.recognizers.is_empty() {
+                    let since_last = now.saturating_duration_since(self.last_check).as_secs_f64();
+                    let (should_check, clip_len) = if self.confirm_requested {
+                        (
+                            since_last >= self.cfg.min_check_spacing_secs,
+                            self.cfg.quick_confirm_clip_secs,
+                        )
+                    } else {
+                        let interval = if self.smtc_holds_timeline() {
+                            self.cfg.smtc_resync_interval_secs
+                        } else {
+                            self.cfg.resync_interval_secs
+                        };
+                        (since_last >= interval, self.cfg.resync_clip_secs)
+                    };
+
+                    if should_check && fresh >= clip_len {
+                        self.confirm_requested = false;
+                        if self.spawn_recognition(RecPurpose::Resync, clip_len, now) {
+                            self.state = EngineState::Resyncing;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_recognition(&mut self, purpose: RecPurpose, secs: f64, now: Instant) -> bool {
+        let Some(clip) = self.source.latest(secs).map(AudioClip::normalized) else {
+            return false;
+        };
+        self.in_flight = true;
+        self.last_check = now;
+        let rec = self.recognizers.clone();
+        let tx = self.rec_tx.clone();
+        let for_track = self.current.as_ref().map(|c| c.track.identity());
+        tokio::spawn(async move {
+            let clip_end = clip.end;
+            let result = rec.recognize(&clip).await;
+            let _ = tx.send(RecOutcome {
+                purpose,
+                for_track,
+                clip_end,
+                result,
+            });
+        });
+        true
+    }
+
+    fn adopt(&mut self, rec: RecognitionResult, anchor_t: f64, now: Instant) {
+        let id = rec.track.identity();
+        let track = rec.track.clone();
+        let mut clock = SyncClock::new(rec.offset_secs, anchor_t);
+        if (rec.rate - 1.0).abs() > 0.008 {
+            clock.set_base_rate(rec.rate, anchor_t);
+        }
+
+        self.current = Some(ActiveTrack {
+            track: track.clone(),
+            clock,
+            lyrics: None,
+            lyrics_loading: true,
+            lyrics_id: id.clone(),
+            recording_id: rec.alternatives.first().map(|a| a.id.clone()),
+            smtc_offset: 0.0,
+            resync_misses: 0,
+            untimed: false,
+        });
+        self.content_rev += 1;
+        self.state = EngineState::Synced;
+        self.playback_paused = false;
+        self.last_check = now;
+        self.confirm_requested = false;
+        self.pending_switch = None;
+        self.not_found_hint = false;
+        self.notice = None;
+        self.last_rtt_ms = (rec.rtt_ms > 0).then_some(rec.rtt_ms);
+
+        // 记入本地 SQLite 听歌历史
+        if let Some(store) = &self.store {
+            store.record_history(&NewHistoryEntry {
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                cover_url: track.cover_url.clone(),
+                duration_secs: track.duration_secs,
+                source: track.provider.clone(),
+            });
+        }
+
+        // 异步多源拉取歌词
+        let svc = self.lyrics.clone();
+        let tx = self.lyrics_tx.clone();
+        let query = TrackQuery {
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration_secs: track.duration_secs,
+        };
+        tokio::spawn(async move {
+            let res = svc.get(&query).await;
+            let _ = tx.send((id, res));
+        });
+    }
+
+    fn on_recognition(&mut self, outcome: RecOutcome, now: Instant) {
+        self.in_flight = false;
+        if self.monitoring_paused {
+            return;
+        }
+        // 丢弃曲目重置前的过期音频结果
+        if outcome.clip_end < self.fresh_from {
+            if self.state == EngineState::Recognizing {
+                self.state = EngineState::Listening;
+            }
+            return;
+        }
+
+        let current_id = self.current.as_ref().map(|c| c.track.identity());
+        if outcome.purpose == RecPurpose::Resync && outcome.for_track != current_id {
+            return;
+        }
+
+        let anchor_t = self.secs(outcome.clip_end);
+
+        match outcome.result {
+            Ok(Some(rec)) => {
+                self.notice = None;
+                self.attempts = 0;
+                self.not_found_hint = false;
+                self.last_rtt_ms = Some(rec.rtt_ms);
+
+                let pinned_offset = self.current.as_ref().and_then(|c| {
+                    let rid = c.recording_id.as_ref()?;
+                    rec.alternatives
+                        .iter()
+                        .find(|a| &a.id == rid)
+                        .map(|a| a.offset_secs)
+                });
+
+                let same_song = self.current.as_ref().is_some_and(|c| {
+                    pinned_offset.is_some()
+                        || c.track.same_song(&rec.track)
+                        || (c.track.provider == "smtc"
+                            && smtc_matches_track(
+                                &MediaSessionInfo {
+                                    title: c.track.title.clone(),
+                                    artist: c.track.artist.clone(),
+                                    album: c.track.album.clone(),
+                                    app_id: String::new(),
+                                    duration_secs: c.track.duration_secs,
+                                    position_secs: None,
+                                    playing: None,
+                                    sampled_at: now,
+                                },
+                                &rec.track,
+                            ))
+                });
+
+                if same_song {
+                    self.pending_switch = None;
+                    let mut chosen_offset = pinned_offset;
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.resync_misses = 0;
+                        if cur.track.provider == "smtc" {
+                            let mut upgraded = rec.track.clone();
+                            upgraded.duration_secs =
+                                upgraded.duration_secs.or(cur.track.duration_secs);
+                            let here = cur.clock.position(anchor_t);
+                            if let Some(best_alt) = rec.alternatives.iter().min_by(|a, b| {
+                                (a.offset_secs - here)
+                                    .abs()
+                                    .total_cmp(&(b.offset_secs - here).abs())
+                            }) {
+                                cur.recording_id = Some(best_alt.id.clone());
+                                chosen_offset = Some(best_alt.offset_secs);
+                            }
+                            cur.track = upgraded;
+                            self.content_rev += 1;
+                        }
+
+                        if (rec.rate - cur.clock.base_rate()).abs() > 0.01 {
+                            cur.clock.set_base_rate(rec.rate, anchor_t);
+                        }
+
+                        let measured = chosen_offset.unwrap_or(rec.offset_secs);
+                        if let Some(h) = self
+                            .smtc
+                            .as_ref()
+                            .filter(|h| smtc_matches_track(h, &cur.track))
+                        {
+                            if let Some(p) = h.position_at(outcome.clip_end) {
+                                if cur.clock.base_rate() == 1.0 {
+                                    let diff = measured - p;
+                                    cur.smtc_offset = if diff.abs() > 0.5 { diff } else { 0.0 };
+                                }
+                            }
+                        }
+
+                        match cur.clock.observe(measured, anchor_t) {
+                            Correction::Smooth { error } => {
+                                log::debug!("静默纠偏平滑融合: {:+.0} ms", error * 1000.0);
+                            }
+                            Correction::Step { error } => {
+                                log::info!("静默纠偏步进校准: {:+.0} ms", error * 1000.0);
+                            }
+                            Correction::Seek { error } => {
+                                log::info!("检测到进度拖动: {:+.1} s", error);
+                            }
+                        }
+                    }
+                    self.state = EngineState::Synced;
+                    return;
+                }
+
+                // 换歌防抖确认（在 Resync 期间识别出不同曲目）
+                if outcome.purpose == RecPurpose::Resync {
+                    let smtc_matches_new = self
+                        .smtc
+                        .as_ref()
+                        .is_some_and(|h| smtc_matches_track(h, &rec.track));
+                    let smtc_matches_old = self.current.as_ref().is_some_and(|cur| {
+                        self.smtc
+                            .as_ref()
+                            .is_some_and(|h| smtc_matches_track(h, &cur.track))
+                    });
+
+                    if smtc_matches_old && !smtc_matches_new {
+                        self.state = EngineState::Synced;
+                        return;
+                    }
+
+                    let confirmed_by_debounce = self
+                        .pending_switch
+                        .as_ref()
+                        .is_some_and(|p| p.same_song(&rec.track));
+
+                    if !smtc_matches_new && !confirmed_by_debounce {
+                        log::info!(
+                            "检测到潜在换歌 ({} - {})，触发二次确认防抖",
+                            rec.track.artist,
+                            rec.track.title
+                        );
+                        self.pending_switch = Some(rec.track);
+                        self.confirm_requested = true;
+                        self.next_attempt =
+                            now + Duration::from_secs_f64(self.cfg.min_check_spacing_secs);
+                        self.state = EngineState::Synced;
+                        return;
+                    }
+                }
+
+                self.adopt(rec, anchor_t, now);
+            }
+            Ok(None) | Err(_) => {
+                if outcome.result.is_ok() {
+                    self.notice = None;
+                } else if let Err(err) = &outcome.result {
+                    log::warn!("识曲异常: {err}");
+                    self.notice = Some(match err {
+                        RecognizerError::RateLimited(_) => NOTICE_RATE_LIMITED.to_string(),
+                        _ => NOTICE_OFFLINE.to_string(),
+                    });
+                }
+
+                if matches!(outcome.result, Err(RecognizerError::RateLimited(_))) {
+                    self.next_attempt =
+                        now + Duration::from_secs_f64(self.cfg.rate_limit_backoff_secs);
+                    self.state = if self.current.is_some() {
+                        EngineState::Synced
+                    } else {
+                        EngineState::Listening
+                    };
+                    return;
+                }
+
+                match outcome.purpose {
+                    RecPurpose::Initial => {
+                        if self.attempts < self.cfg.retry_delays_secs.len() {
+                            let delay = self.cfg.retry_delays_secs[self.attempts];
+                            self.attempts += 1;
+                            self.next_attempt = now + Duration::from_secs_f64(delay);
+                        } else {
+                            self.not_found_hint = true;
+                            self.attempts = 0;
+                            self.next_attempt =
+                                now + Duration::from_secs_f64(self.cfg.not_found_cooldown_secs);
+                        }
+                        self.state = EngineState::Listening;
+                    }
+                    RecPurpose::Resync => {
+                        let no_match = outcome.result.is_ok();
+                        if self.smtc_holds_timeline() {
+                            self.state = EngineState::Synced;
+                            return;
+                        }
+                        let mut should_reidentify = false;
+                        if let Some(cur) = self.current.as_mut() {
+                            if no_match {
+                                cur.resync_misses += 1;
+                            }
+                            if cur.resync_misses >= 2 {
+                                should_reidentify = true;
+                            } else if no_match {
+                                self.confirm_requested = true;
+                                self.next_attempt = now
+                                    + Duration::from_secs_f64(self.cfg.min_check_spacing_secs);
+                            }
+                        }
+                        if should_reidentify {
+                            log::info!("连续两次静默纠偏未命中，回退重新识曲");
+                            self.reset_to_listen(now, false);
+                        } else {
+                            self.state = EngineState::Synced;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_lyrics(&mut self, id: String, res: Result<Option<Lyrics>, LyricsError>) {
+        let Some(cur) = self.current.as_mut() else {
+            return;
+        };
+        if cur.lyrics_id != id {
+            return;
+        }
+        cur.lyrics_loading = false;
+        match res {
+            Ok(opt) => {
+                cur.lyrics = opt.map(|mut l| {
+                    if cur.untimed {
+                        l.drop_timings();
+                    }
+                    Arc::new(l)
+                });
+            }
+            Err(err) => {
+                log::warn!("获取歌词失败: {err}");
+            }
+        }
+        self.content_rev += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use lyrics_provider::{parse_lrc, LyricsProvider};
+    use recognizer::Recognizer;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct MockSource {
+        active: AtomicBool,
+        level: Mutex<f32>,
+        device_id: Mutex<String>,
+    }
+
+    impl MockSource {
+        fn new() -> Self {
+            Self {
+                active: AtomicBool::new(false),
+                level: Mutex::new(0.0),
+                device_id: Mutex::new("speaker-1".to_string()),
+            }
+        }
+        fn set_playing(&self, playing: bool) {
+            self.active.store(playing, Ordering::SeqCst);
+            *self.level.lock().unwrap() = if playing { 0.15 } else { 0.0 };
+        }
+    }
+
+    impl AudioSource for MockSource {
+        fn latest(&self, secs: f64) -> Option<AudioClip> {
+            let n = (secs * 16_000.0).max(160.0) as usize;
+            let amp = if self.active.load(Ordering::SeqCst) {
+                0.15
+            } else {
+                0.0
+            };
+            let samples: Vec<f32> = (0..n)
+                .map(|i| (i as f32 * 0.2).sin() * amp)
+                .collect();
+            let now = Instant::now();
+            Some(AudioClip {
+                samples,
+                start: now - Duration::from_secs_f64(secs),
+                end: now,
+                device_id: self.active_device_id(),
+                is_microphone: false,
+            })
+        }
+
+        fn level(&self) -> f32 {
+            *self.level.lock().unwrap()
+        }
+
+        fn activity(&self) -> f32 {
+            if self.active.load(Ordering::SeqCst) {
+                0.18
+            } else {
+                0.0
+            }
+        }
+
+        fn active_device_id(&self) -> String {
+            self.device_id.lock().unwrap().clone()
+        }
+    }
+
+    struct MockRecognizer {
+        current_song: Mutex<Option<(String, String, f64, f64)>>,
+        offset_bias: Mutex<f64>,
+    }
+
+    #[async_trait]
+    impl Recognizer for MockRecognizer {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn recognize(
+            &self,
+            clip: &AudioClip,
+        ) -> Result<Option<RecognitionResult>, RecognizerError> {
+            let _ = clip;
+            let guard = self.current_song.lock().unwrap().clone();
+            let bias = *self.offset_bias.lock().unwrap();
+            let Some((title, artist, base_offset, duration)) = guard else {
+                return Ok(None);
+            };
+            Ok(Some(RecognitionResult {
+                track: Track {
+                    title,
+                    artist,
+                    album: None,
+                    duration_secs: Some(duration),
+                    isrc: None,
+                    cover_url: None,
+                    provider: "mock".to_string(),
+                    provider_track_id: None,
+                },
+                offset_secs: base_offset + bias,
+                rate: 1.0,
+                alternatives: Vec::new(),
+                rtt_ms: 45,
+            }))
+        }
+    }
+
+    struct MockLyrics;
+
+    #[async_trait]
+    impl LyricsProvider for MockLyrics {
+        fn id(&self) -> &'static str {
+            "mock"
+        }
+        async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
+            let mut l = Lyrics {
+                synced: parse_lrc(&format!("[00:10.00]{} 第一句\n[00:25.00]{} 第二句", query.title, query.title)),
+                duration_secs: query.duration_secs,
+                source: "mock".into(),
+                ..Default::default()
+            };
+            l.recompute_flags();
+            Ok(Some(l))
+        }
+    }
+
+    fn fast_cfg() -> EngineConfig {
+        EngineConfig {
+            first_clip_secs: 0.08,
+            max_clip_secs: 0.2,
+            retry_delays_secs: vec![0.05],
+            not_found_cooldown_secs: 0.2,
+            resync_interval_secs: 0.15,
+            smtc_resync_interval_secs: 0.5,
+            resync_clip_secs: 0.05,
+            quick_confirm_clip_secs: 0.05,
+            gap_trigger_secs: 0.05,
+            min_check_spacing_secs: 0.05,
+            pause_after_secs: 0.10,
+            forget_after_secs: 0.25,
+            tick_interval: Duration::from_millis(15),
+            lead_secs: 0.0,
+            output_latency_secs: 0.0,
+            bluetooth_latency_secs: 0.2,
+            ..EngineConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn full_fsm_lifecycle_idle_sync_resync_switch_and_stop_fallback() {
+        let source = Arc::new(MockSource::new());
+        let rec = Arc::new(MockRecognizer {
+            current_song: Mutex::new(Some(("晴天".into(), "周杰伦".into(), 20.0, 260.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let engine = SyncEngine::new(
+            fast_cfg(),
+            CaptureMode::SystemLoopback,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec.clone()],
+            },
+            lyrics_svc,
+            Some(store.clone()),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        // 1. 初始静音应保持 Idle
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(snap_rx.borrow().state, EngineState::Idle);
+
+        // 2. 播放歌曲 A -> Listening -> Recognizing -> Synced
+        source.set_playing(true);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        {
+            let s = snap_rx.borrow();
+            assert!(matches!(s.state, EngineState::Synced | EngineState::Resyncing));
+            assert_eq!(s.track.as_ref().unwrap().title, "晴天");
+            assert!(s.lyrics.as_ref().is_some_and(|l| l.is_synced()));
+        }
+
+        // 3. 模拟发生 600ms 漂移 -> Resyncing 自动纠偏但不换歌
+        *rec.offset_bias.lock().unwrap() = 0.65;
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "晴天");
+
+        // 4. 切换至歌曲 B -> 经防抖确认后自动平滑切歌并入库历史
+        *rec.current_song.lock().unwrap() = Some(("稻香".into(), "周杰伦".into(), 12.0, 223.0));
+        *rec.offset_bias.lock().unwrap() = 0.0;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        {
+            let s = snap_rx.borrow();
+            assert_eq!(s.track.as_ref().unwrap().title, "稻香");
+            let history = store.list_history(10);
+            assert!(history.iter().any(|h| h.title == "晴天"));
+            assert!(history.iter().any(|h| h.title == "稻香"));
+        }
+
+        // 5. 手动调整设备偏移并验证持久化
+        cmd_tx.send(EngineCommand::AdjustOffsetMs(100)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(snap_rx.borrow().manual_offset_ms, 100);
+        assert_eq!(store.get_device_offset_ms("speaker-1"), 100);
+
+        // 6. 音乐停止超时 -> 自动暂停并回退至 Idle
+        source.set_playing(false);
+        tokio::time::sleep(Duration::from_millis(420)).await;
+        {
+            let s = snap_rx.borrow();
+            assert_eq!(s.state, EngineState::Idle);
+            assert!(s.track.is_none());
+        }
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switches_offset_per_audio_device_and_handles_track_end() {
+        let source = Arc::new(MockSource::new());
+        let rec = Arc::new(MockRecognizer {
+            // 歌曲当前在 9.95s，总时长 10.0s，很快将播完并触发自动结束重置
+            current_song: Mutex::new(Some(("短曲测试".into(), "歌手甲".into(), 9.95, 10.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        store.set_device_offset_ms("bt-earbuds", "AirPods", 250);
+        store.set_device_offset_ms("speaker-1", "扬声器", -100);
+
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let engine = SyncEngine::new(
+            fast_cfg(),
+            CaptureMode::SystemLoopback,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec.clone()],
+            },
+            lyrics_svc,
+            Some(store.clone()),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        assert_eq!(snap_rx.borrow().manual_offset_ms, -100);
+
+        // 切换至蓝牙输出设备后自动加载蓝牙设备的 +250ms 偏移
+        *source.device_id.lock().unwrap() = "bt-earbuds".to_string();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(snap_rx.borrow().manual_offset_ms, 250);
+
+        // 播放短曲，超过总时长 + 1.5s 后应自动重置并准备识别下一首
+        source.set_playing(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "短曲测试");
+
+        // 切至新曲（模拟下一首即将播放），等待原曲播完超时自动重置并识别到新曲
+        *rec.current_song.lock().unwrap() = Some(("下一首歌".into(), "歌手乙".into(), 5.0, 200.0));
+        tokio::time::sleep(Duration::from_millis(1850)).await;
+        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "下一首歌");
+
+        // 验证手动暂停监听切入 Idle，停止采集源时保留当前曲目与蓝牙设备偏移，恢复后无缝续接
+        cmd_tx.send(EngineCommand::SetMonitoringPaused(true)).await.unwrap();
+        cmd_tx
+            .send(EngineCommand::SetCapture {
+                mode: CaptureMode::SystemLoopback,
+                source: Arc::new(audio_capture::NoAudio),
+                preserve_track: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let snap = snap_rx.borrow();
+            assert_eq!(snap.state, EngineState::Idle);
+            assert!(snap.monitoring_paused);
+            assert_eq!(snap.track.as_ref().unwrap().title, "下一首歌");
+            assert_eq!(snap.manual_offset_ms, 250);
+        }
+
+        cmd_tx
+            .send(EngineCommand::SetCapture {
+                mode: CaptureMode::SystemLoopback,
+                source: source.clone(),
+                preserve_track: true,
+            })
+            .await
+            .unwrap();
+        cmd_tx.send(EngineCommand::SetMonitoringPaused(false)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let snap = snap_rx.borrow();
+            assert!(!snap.monitoring_paused);
+            assert_eq!(snap.track.as_ref().unwrap().title, "下一首歌");
+            assert_eq!(snap.manual_offset_ms, 250);
+        }
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+}
