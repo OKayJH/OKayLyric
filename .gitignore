@@ -6,7 +6,7 @@
 # Node / Svelte / Vite
 node_modules/
 **/node_modules/
-ui/dist/
+app/dist/
 .vite/
 
 # Build & Release artifacts
