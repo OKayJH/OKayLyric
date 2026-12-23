@@ -1,0 +1,189 @@
+//! 应用偏好设置、多屏窗口位置与自定义快捷键持久化。
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sync_engine::CaptureMode;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutMode {
+    Single,
+    Compact,
+    #[default]
+    Multi,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    /// Cadence 风格深色封面流光磨砂底。
+    #[default]
+    Ambient,
+    /// 浅色磨砂玻璃，适配浅色壁纸与文档场景。
+    FrostLight,
+    /// 极净无底悬浮歌词（悬停才显现控制底板）。
+    Minimal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShortcutSettings {
+    pub toggle_window: String,
+    pub toggle_pause: String,
+    pub toggle_click_through: String,
+    pub offset_minus: String,
+    pub offset_plus: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            toggle_window: "Ctrl+Alt+L".to_string(),
+            toggle_pause: "Ctrl+Alt+P".to_string(),
+            toggle_click_through: "Ctrl+Alt+K".to_string(),
+            offset_minus: "Ctrl+Alt+Left".to_string(),
+            offset_plus: "Ctrl+Alt+Right".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub audio_mode: CaptureMode,
+    pub playback_device_id: Option<String>,
+    pub microphone_device_id: Option<String>,
+    pub layout: LayoutMode,
+    pub theme: ThemeMode,
+    pub font_family: String,
+    pub font_size: u32,
+    pub opacity: f32,
+    pub show_translation: bool,
+    pub chinese_lyrics_enabled: bool,
+    pub always_on_top: bool,
+    pub click_through: bool,
+    pub launch_at_startup: bool,
+    pub shortcuts: ShortcutSettings,
+    pub multi_bounds: Option<WindowBounds>,
+    pub compact_bounds: Option<WindowBounds>,
+    pub single_bounds: Option<WindowBounds>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            audio_mode: CaptureMode::Auto,
+            playback_device_id: None,
+            microphone_device_id: None,
+            layout: LayoutMode::Multi,
+            theme: ThemeMode::Ambient,
+            font_family: "default".to_string(),
+            font_size: 26,
+            opacity: 0.88,
+            show_translation: true,
+            chinese_lyrics_enabled: true,
+            always_on_top: true,
+            click_through: false,
+            launch_at_startup: false,
+            shortcuts: ShortcutSettings::default(),
+            multi_bounds: None,
+            compact_bounds: None,
+            single_bounds: None,
+        }
+    }
+}
+
+pub struct AppPaths {
+    pub settings_file: PathBuf,
+    pub db_file: PathBuf,
+    pub log_dir: PathBuf,
+    pub log_file: PathBuf,
+}
+
+impl AppPaths {
+    /// 默认落盘 `%APPDATA%\okay\OKayLyric`，支持 `OKAYLYRIC_DATA_DIR` 覆盖用于隔离验证。
+    pub fn resolve() -> Self {
+        let data_dir = if let Ok(custom) = std::env::var("OKAYLYRIC_DATA_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                PathBuf::from(trimmed)
+            } else {
+                default_data_dir()
+            }
+        } else {
+            default_data_dir()
+        };
+
+        let log_dir = data_dir.join("logs");
+        Self {
+            settings_file: data_dir.join("settings.json"),
+            db_file: data_dir.join("okaylyric.db"),
+            log_file: log_dir.join("okaylyric.log"),
+            log_dir,
+        }
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("okay").join("OKayLyric")
+    } else {
+        std::env::temp_dir().join("OKayLyric")
+    }
+}
+
+impl AppSettings {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(mut s) => {
+                s.font_size = s.font_size.clamp(16, 44);
+                s.opacity = s.opacity.clamp(0.25, 1.0);
+                s
+            }
+            Err(err) => {
+                log::warn!("读取配置文件失败，已恢复默认值: {err}");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body)?;
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(tmp, path)
+    }
+
+    pub fn bounds_for(&self, layout: LayoutMode) -> Option<&WindowBounds> {
+        match layout {
+            LayoutMode::Multi => self.multi_bounds.as_ref(),
+            LayoutMode::Compact => self.compact_bounds.as_ref(),
+            LayoutMode::Single => self.single_bounds.as_ref(),
+        }
+    }
+
+    pub fn set_bounds_for(&mut self, layout: LayoutMode, bounds: WindowBounds) {
+        match layout {
+            LayoutMode::Multi => self.multi_bounds = Some(bounds),
+            LayoutMode::Compact => self.compact_bounds = Some(bounds),
+            LayoutMode::Single => self.single_bounds = Some(bounds),
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "sync-engine"
+description = "Five-state recognition and lyrics synchronization finite state machine, VAD, monotonic clock and drift calibration."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+audio-capture.workspace = true
+recognizer.workspace = true
+lyrics-provider.workspace = true
+serde.workspace = true
+log.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

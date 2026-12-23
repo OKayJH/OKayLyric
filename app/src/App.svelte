@@ -1,0 +1,1007 @@
+<script>
+  import { onMount } from "svelte";
+  import {
+    invoke,
+    onState,
+    onOpenSettings,
+    onOpenHistory,
+    windowAction,
+  } from "./lib/bridge.js";
+  import Lyrics from "./Lyrics.svelte";
+  import HistoryModal from "./HistoryModal.svelte";
+  import SettingsModal from "./SettingsModal.svelte";
+
+  let ui = $state(null);
+  let clockBase = { pos: 0, t: 0, rate: 0 };
+  let pos = $state(0);
+  let hover = $state(
+    typeof location !== "undefined" && new URLSearchParams(location.search).get("hover") === "1",
+  );
+  let hideTimer;
+  let activeModal = $state(null); // null | "settings" | "history"
+  let quickStyleOpen = $state(false);
+
+  onMount(() => {
+    let unState;
+    let unSettings;
+    let unHistory;
+
+    onState((next) => {
+      ui = next;
+      if (next.positionSecs != null) {
+        clockBase = {
+          pos: next.positionSecs,
+          t: performance.now(),
+          rate: next.rate ?? 0,
+        };
+      }
+      const colors = next.palette?.colors;
+      const root = document.documentElement.style;
+      if (colors?.length >= 3) {
+        root.setProperty("--c1", colors[0]);
+        root.setProperty("--c2", colors[1]);
+        root.setProperty("--c3", colors[2]);
+      } else {
+        root.setProperty("--c1", "#e0566f");
+        root.setProperty("--c2", "#6a2f7a");
+        root.setProperty("--c3", "#f0a35e");
+      }
+    }).then((u) => (unState = u));
+
+    onOpenSettings(() => openModal("settings")).then((u) => (unSettings = u));
+    onOpenHistory(() => openModal("history")).then((u) => (unHistory = u));
+
+    let rafId;
+    const frame = (now) => {
+      pos = Math.max(0, clockBase.pos + (clockBase.rate * (now - clockBase.t)) / 1000);
+      rafId = requestAnimationFrame(frame);
+    };
+    rafId = requestAnimationFrame(frame);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      unState?.();
+      unSettings?.();
+      unHistory?.();
+    };
+  });
+
+  const engineState = $derived(ui?.state ?? "idle");
+  const settings = $derived(ui?.settings ?? {});
+  const layout = $derived(settings.layout ?? "multi");
+  const theme = $derived(settings.theme ?? "ambient");
+  const lines = $derived(ui?.lyrics?.synced ?? []);
+  const hasSynced = $derived(lines.length > 0);
+  const hasTrack = $derived(!!ui?.track && (engineState === "synced" || engineState === "resyncing"));
+  const noSyncedLyrics = $derived(hasTrack && !hasSynced && !ui?.lyricsLoading);
+  const isCompact = $derived(layout === "compact");
+  const isSingle = $derived(layout === "single");
+  const fontSize = $derived(settings.fontSize ?? 26);
+  const opacity = $derived(settings.opacity ?? 0.88);
+  const showTranslation = $derived(settings.showTranslation ?? true);
+  const clickThrough = $derived(!!settings.clickThrough);
+
+  const fontStack = $derived.by(() => {
+    switch (settings.fontFamily) {
+      case "harmony":
+        return '"HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif';
+      case "yahei":
+        return '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      case "noto":
+        return '"Noto Sans SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif';
+      default:
+        return 'var(--font-default)';
+    }
+  });
+
+  const currentLineText = $derived.by(() => {
+    if (!lines.length) return "";
+    let lo = 0;
+    let hi = lines.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (lines[mid].time <= pos) lo = mid + 1;
+      else hi = mid;
+    }
+    const idx = lo - 1;
+    return idx >= 0 ? lines[idx]?.text ?? "" : "";
+  });
+
+  const stateMeta = $derived.by(() => {
+    if (ui?.monitoringPaused) return { label: "已暂停", cls: "idle" };
+    switch (engineState) {
+      case "listening":
+        return { label: "监听中", cls: "listening" };
+      case "recognizing":
+        return { label: "识别中", cls: "recognizing" };
+      case "synced":
+        return ui?.playbackPaused
+          ? { label: "已暂停", cls: "idle" }
+          : { label: "已同步", cls: "synced" };
+      case "resyncing":
+        return { label: "纠偏中", cls: "resyncing" };
+      default:
+        return { label: "待机", cls: "idle" };
+    }
+  });
+
+  const modeLabel = $derived.by(() => {
+    switch (ui?.mode) {
+      case "system-loopback":
+        return "内录";
+      case "microphone":
+        return "麦克风";
+      default:
+        return "智能";
+    }
+  });
+
+  function openModal(kind) {
+    quickStyleOpen = false;
+    activeModal = kind;
+    invoke("set_modal_expanded", { expanded: true });
+  }
+
+  function closeModal() {
+    activeModal = null;
+    invoke("set_modal_expanded", { expanded: false });
+  }
+
+  function wakeHover() {
+    if (clickThrough) return;
+    hover = true;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (!activeModal && !quickStyleOpen) hover = false;
+    }, 2400);
+  }
+
+  function onMouseLeave() {
+    if (!activeModal && !quickStyleOpen) {
+      hover = false;
+    }
+  }
+
+  function cycleMode() {
+    const order = ["auto", "system-loopback", "microphone"];
+    const idx = order.indexOf(ui?.mode ?? "auto");
+    const next = order[(idx + 1) % order.length];
+    invoke("set_capture_mode", { mode: next });
+  }
+
+  function cycleLayout() {
+    const order = ["multi", "compact", "single"];
+    const idx = order.indexOf(layout);
+    invoke("set_layout", { layout: order[(idx + 1) % order.length] });
+  }
+
+  function adjustOffset(deltaMs) {
+    invoke("adjust_offset", { deltaMs });
+  }
+
+  function fmtOffset(ms) {
+    if (!ms) return "0.0s";
+    return `${ms > 0 ? "+" : "−"}${(Math.abs(ms) / 1000).toFixed(1)}s`;
+  }
+
+  function onQuickFontChange(e) {
+    invoke("set_appearance", {
+      fontFamily: settings.fontFamily ?? "default",
+      fontSize: Number(e.currentTarget.value),
+      opacity: Number(opacity),
+    });
+  }
+
+  function onQuickOpacityChange(e) {
+    invoke("set_appearance", {
+      fontFamily: settings.fontFamily ?? "default",
+      fontSize: Number(fontSize),
+      opacity: Number(e.currentTarget.value),
+    });
+  }
+
+  function onWindowKeydown(e) {
+    if (activeModal) return;
+    if (e.code === "BracketLeft" || e.key === "[" || e.key === "{") {
+      adjustOffset(e.shiftKey ? -500 : -100);
+    }
+    if (e.code === "BracketRight" || e.key === "]" || e.key === "}") {
+      adjustOffset(e.shiftKey ? 500 : 100);
+    }
+    if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      invoke("retry_recognition");
+    }
+  }
+
+  function onMainMousedown(e) {
+    if (e.button !== 0 || activeModal) return;
+    if (e.target.closest("button, input, select, .quick-pop")) return;
+    windowAction("drag");
+  }
+</script>
+
+<svelte:window onkeydown={onWindowKeydown} />
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<main
+  class={[
+    theme === "ambient" && "theme-ambient",
+    theme === "frost-light" && "theme-frost",
+    theme === "minimal" && "theme-minimal",
+    layout === "multi" && "layout-multi",
+    isCompact && "layout-compact",
+    isSingle && "layout-single",
+    (hover || !!activeModal || quickStyleOpen) && !clickThrough && "awake",
+    (ui?.playbackPaused || ui?.monitoringPaused) && "still",
+  ]}
+  style="--bg-alpha:{opacity}; font-family:{fontStack}"
+  onmousemove={wakeHover}
+  onmouseleave={onMouseLeave}
+  onmousedown={onMainMousedown}
+>
+  <!-- Cadence 风格封面三主色慢漂移流光底 -->
+  <div class="bg-layer" aria-hidden="true">
+    <div class="glow"><i></i><i></i><i></i></div>
+    <div class="veil"></div>
+  </div>
+
+  <!-- 悬停才显露的极简顶部曲目栏与状态呼吸点 -->
+  <header class={["topbar", !!activeModal && "behind-modal"]} data-tauri-drag-region>
+    <div class="track-pill" data-tauri-drag-region>
+      <span class="status-dot {stateMeta.cls}" title={stateMeta.label}></span>
+      {#if ui?.track}
+        {#if ui.track.coverUrl}
+          <img class="mini-cover" src={ui.track.coverUrl} alt="" />
+        {/if}
+        <span class="track-name" data-tauri-drag-region>
+          {ui.track.title}{ui.track.artist ? ` - ${ui.track.artist}` : ""}
+        </span>
+      {:else}
+        <span class="track-name muted" data-tauri-drag-region>{stateMeta.label}</span>
+      {/if}
+    </div>
+
+    <div class="caption">
+      <button onclick={() => windowAction("minimize")} aria-label="最小化" title="最小化">
+        <svg viewBox="0 0 10 10"><path d="M1.5 5h7" /></svg>
+      </button>
+      <button onclick={() => windowAction("close")} aria-label="隐藏到托盘" title="隐藏到托盘">
+        <svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6" /></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 核心歌词舞台 -->
+  <section class={["stage", !!activeModal && "behind-modal"]}>
+    {#if hasTrack && hasSynced}
+      <Lyrics {lines} {pos} {layout} {fontSize} {showTranslation} {theme} />
+    {:else if hasTrack && ui?.lyricsLoading}
+      <div class="center">
+        <div class="wave busy"><i></i><i></i><i></i><i></i><i></i></div>
+        {#if layout === "multi"}
+          <p class="sub">正在获取歌词…</p>
+        {/if}
+      </div>
+    {:else if noSyncedLyrics}
+      <!-- 识别到歌名但暂无同步歌词：柔和单行克制呈现，绝不弹打断式报错 -->
+      <div class="center nolyrics">
+        <p class="soft-line">
+          ♪ {ui.track.title}{ui.track.artist ? ` - ${ui.track.artist}` : ""}（暂无同步歌词）
+        </p>
+      </div>
+    {:else}
+      <div class="center">
+        <div
+          class={["wave", (engineState === "recognizing" || engineState === "listening") && "busy"]}
+          style="--lvl:{Math.min(1, (ui?.level ?? 0) * 8)}"
+        >
+          <i></i><i></i><i></i><i></i><i></i>
+        </div>
+        <p class="lead">
+          {#if ui?.monitoringPaused}
+            已暂停监听
+          {:else if engineState === "recognizing"}
+            正在识别曲目…
+          {:else if engineState === "listening"}
+            正在监听音频…
+          {:else}
+            等待播放音乐
+          {/if}
+        </p>
+        {#if layout === "multi"}
+          <p class="sub">
+            {#if ui?.monitoringPaused}
+              点击下方恢复监听或通过托盘菜单重新开启
+            {:else if ui?.notFoundHint}
+              暂未匹配到曲目，将在持续播放时自动再次识别
+            {:else if ui?.mode === "microphone"}
+              正在监听环境音乐，播放外放歌曲即可自动同步
+            {:else}
+              播放电脑任意音乐或视频背景声，自动识别并滚动歌词
+            {/if}
+          </p>
+        {/if}
+      </div>
+    {/if}
+  </section>
+
+  <!-- 克制的非侵入状态/提示条 -->
+  {#if ui?.toast || ui?.notice}
+    <div class="toast">{ui.toast ?? ui.notice}</div>
+  {/if}
+
+  <!-- 字号与透明度快捷微调气泡 -->
+  {#if quickStyleOpen && !activeModal}
+    <div class="quick-pop">
+      <div class="q-row">
+        <span>字号</span>
+        <input type="range" min="16" max="42" step="1" value={fontSize} oninput={onQuickFontChange} />
+        <span class="q-val">{fontSize}</span>
+      </div>
+      <div class="q-row">
+        <span>透明</span>
+        <input
+          type="range"
+          min="0.25"
+          max="1"
+          step="0.05"
+          value={opacity}
+          oninput={onQuickOpacityChange}
+        />
+        <span class="q-val">{Math.round(opacity * 100)}%</span>
+      </div>
+    </div>
+  {/if}
+
+  <!-- 悬停微控制条 -->
+  <footer class={["controls", !!activeModal && "behind-modal"]}>
+    <button
+      class="pill-btn"
+      onclick={cycleMode}
+      title={`切换音频源（当前：${modeLabel} · ${ui?.activeDeviceName || "默认设备"}）`}
+    >
+      {modeLabel}
+    </button>
+
+    <button
+      class={["icon", ui?.monitoringPaused && "on"]}
+      onclick={() => invoke("toggle_monitoring_paused")}
+      aria-label={ui?.monitoringPaused ? "恢复监听" : "暂停监听"}
+      title={ui?.monitoringPaused ? "恢复监听" : "暂停监听"}
+    >
+      {#if ui?.monitoringPaused}
+        <svg viewBox="0 0 16 16"><path d="M5 3.5l8 4.5-8 4.5z" fill="currentColor" stroke="none" /></svg>
+      {:else}
+        <svg viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9" /></svg>
+      {/if}
+    </button>
+
+    {#if hasTrack}
+      <button
+        class="icon"
+        onclick={() => invoke("retry_recognition")}
+        aria-label="重新识别"
+        title="重新识别 (R)"
+      >
+        <svg viewBox="0 0 16 16">
+          <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.2v2.6h-2.6" />
+        </svg>
+      </button>
+    {/if}
+
+    {#if hasSynced && !isSingle}
+      <div class="nudge" title="时间偏移微调（点击数值归零）">
+        <button onclick={() => adjustOffset(-100)} aria-label="延迟 0.1 秒">−</button>
+        <button class="nudge-val" onclick={() => invoke("reset_offset")}>
+          {fmtOffset(ui?.manualOffsetMs ?? 0)}
+        </button>
+        <button onclick={() => adjustOffset(100)} aria-label="提前 0.1 秒">+</button>
+      </div>
+    {/if}
+
+    <button
+      class={["icon", quickStyleOpen && "on"]}
+      onclick={() => (quickStyleOpen = !quickStyleOpen)}
+      aria-label="字号与透明度"
+      title="字号与透明度"
+    >
+      <svg viewBox="0 0 16 16">
+        <path d="M3 12L6.5 4h1L11 12M4.4 9.2h5.2M12.5 5v6M11 8h3" />
+      </svg>
+    </button>
+
+    <button
+      class="icon"
+      onclick={cycleLayout}
+      aria-label="切换显示布局"
+      title="切换单行 / 双行 / 多行"
+    >
+      <svg viewBox="0 0 16 16">
+        <rect x="2.5" y="3" width="11" height="10" rx="2" />
+        <path d="M5 7h6M5 9.8h4" />
+      </svg>
+    </button>
+
+    <button
+      class={["icon", clickThrough && "on"]}
+      onclick={() => invoke("set_click_through", { locked: !clickThrough })}
+      aria-label="锁定鼠标穿透"
+      title={`锁定鼠标穿透 (${settings.shortcuts?.toggleClickThrough ?? "Ctrl+Alt+K"} 解锁)`}
+    >
+      <svg viewBox="0 0 16 16">
+        <rect x="3.5" y="7" width="9" height="6.5" rx="1.6" />
+        <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" />
+      </svg>
+    </button>
+
+    <button
+      class="icon"
+      onclick={() => openModal("history")}
+      aria-label="听歌历史"
+      title="听歌历史"
+    >
+      <svg viewBox="0 0 16 16">
+        <circle cx="8" cy="8" r="5.5" />
+        <path d="M8 5v3.2l2.2 1.3" />
+      </svg>
+    </button>
+
+    <button
+      class="icon"
+      onclick={() => openModal("settings")}
+      aria-label="偏好设置"
+      title="偏好设置"
+    >
+      <svg viewBox="0 0 16 16">
+        <path d="M2.5 5h6.5M12 5h1.5M2.5 11h2M7.5 11h6" />
+        <circle cx="10.5" cy="5" r="1.5" />
+        <circle cx="6" cy="11" r="1.5" />
+      </svg>
+    </button>
+  </footer>
+
+  {#if activeModal === "history"}
+    <HistoryModal {currentLineText} onclose={closeModal} />
+  {:else if activeModal === "settings" && ui}
+    <SettingsModal {ui} onclose={closeModal} />
+  {/if}
+</main>
+
+<style>
+  main {
+    position: relative;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 三种主题颜色变量切换 */
+  main.theme-frost {
+    --ink: #16141d;
+    --ink-2: rgba(22, 20, 29, 0.68);
+    --ink-3: rgba(22, 20, 29, 0.36);
+    --surface-control: rgba(255, 255, 255, 0.72);
+    --surface-control-hover: rgba(22, 20, 29, 0.1);
+    --surface-card: rgba(22, 20, 29, 0.06);
+    --surface-card-active: rgba(22, 20, 29, 0.13);
+    --border-subtle: rgba(22, 20, 29, 0.12);
+    --sheet-bg: rgba(246, 245, 249, 0.96);
+    --active-shadow: 0 0 18px rgba(255, 255, 255, 0.65);
+    color-scheme: light;
+  }
+
+  main.theme-minimal {
+    --active-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+  }
+
+  .bg-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    overflow: hidden;
+    opacity: var(--bg-alpha, 0.88);
+    transition: opacity 0.28s ease;
+  }
+
+  main.theme-ambient .bg-layer {
+    background: var(--base);
+  }
+
+  main.theme-frost .bg-layer {
+    background: rgba(244, 243, 248, 0.92);
+  }
+
+  /* 极净悬浮主题：未悬停完全隐藏背景底板，悬停浮现轻柔暗底 */
+  main.theme-minimal .bg-layer {
+    background: rgba(18, 14, 24, 0.76);
+    opacity: 0;
+  }
+
+  main.theme-minimal.awake .bg-layer {
+    opacity: calc(var(--bg-alpha, 0.85) * 0.72);
+  }
+
+  .glow {
+    position: absolute;
+    inset: -30%;
+    filter: blur(68px) saturate(1.25);
+    opacity: 0.78;
+  }
+
+  main.theme-frost .glow {
+    opacity: 0.24;
+  }
+
+  main.theme-minimal .glow {
+    opacity: 0.35;
+  }
+
+  .glow i {
+    position: absolute;
+    width: 70%;
+    height: 70%;
+    border-radius: 50%;
+    mix-blend-mode: screen;
+    transition: background 2.4s ease;
+  }
+
+  .glow i:nth-child(1) {
+    background: var(--c1);
+    left: 0;
+    top: 4%;
+    animation: drift1 38s ease-in-out infinite alternate;
+  }
+  .glow i:nth-child(2) {
+    background: var(--c2);
+    right: 0;
+    bottom: 0;
+    animation: drift2 46s ease-in-out infinite alternate;
+  }
+  .glow i:nth-child(3) {
+    background: var(--c3);
+    left: 30%;
+    top: 35%;
+    width: 45%;
+    height: 45%;
+    opacity: 0.52;
+    animation: drift3 52s ease-in-out infinite alternate;
+  }
+
+  .veil {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(10, 4, 12, 0.22), rgba(10, 4, 12, 0.52));
+  }
+
+  main.theme-frost .veil {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.42), rgba(242, 240, 248, 0.65));
+  }
+
+  .still .glow i {
+    animation-play-state: paused;
+  }
+
+  .behind-modal {
+    visibility: hidden !important;
+    pointer-events: none !important;
+  }
+
+  @keyframes drift1 {
+    to {
+      transform: translate(16%, 12%) scale(1.1);
+    }
+  }
+  @keyframes drift2 {
+    to {
+      transform: translate(-15%, -10%) scale(0.92);
+    }
+  }
+  @keyframes drift3 {
+    to {
+      transform: translate(-18%, 16%) scale(1.18);
+    }
+  }
+
+  /* 默认极净态隐藏顶部栏与控制条，悬停平滑显露 */
+  .topbar {
+    position: relative;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px 4px 18px;
+    opacity: 0;
+    transform: translateY(-4px);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    pointer-events: none;
+  }
+
+  .awake .topbar {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  .layout-single .topbar {
+    position: absolute;
+    top: 4px;
+    left: 10px;
+    right: 10px;
+    padding: 0;
+  }
+
+  .track-pill {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    max-width: 78%;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+    background: rgba(255, 255, 255, 0.45);
+  }
+
+  .status-dot.synced {
+    background: #4ade80;
+    box-shadow: 0 0 8px rgba(74, 222, 128, 0.7);
+  }
+  .status-dot.listening {
+    background: #38bdf8;
+    animation: dotPulse 1.8s ease-in-out infinite;
+  }
+  .status-dot.recognizing {
+    background: #fbbf24;
+    animation: dotPulse 0.9s ease-in-out infinite;
+  }
+  .status-dot.resyncing {
+    background: #a78bfa;
+    animation: dotPulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes dotPulse {
+    50% {
+      opacity: 0.35;
+      transform: scale(0.8);
+    }
+  }
+
+  .mini-cover {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    object-fit: cover;
+    flex: none;
+  }
+
+  .track-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .track-name.muted {
+    color: var(--ink-2);
+    font-weight: 500;
+  }
+
+  .caption {
+    display: flex;
+    gap: 2px;
+    flex: none;
+  }
+
+  .caption button {
+    width: 26px;
+    height: 24px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    color: var(--ink);
+  }
+
+  .caption button:hover {
+    background: var(--surface-control-hover);
+  }
+
+  .caption svg {
+    width: 9px;
+    height: 9px;
+    stroke: currentColor;
+    stroke-width: 1.25;
+    fill: none;
+  }
+
+  .stage {
+    position: relative;
+    z-index: 2;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .center {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 0 30px 36px;
+    gap: 6px;
+  }
+
+  .layout-compact .center,
+  .layout-single .center {
+    padding: 0 24px;
+    align-items: center;
+    text-align: center;
+    gap: 3px;
+  }
+
+  .center.nolyrics {
+    align-items: center;
+    text-align: center;
+    padding: 0 24px;
+  }
+
+  .soft-line {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+
+  .lead {
+    margin: 8px 0 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .layout-compact .lead,
+  .layout-single .lead {
+    margin: 0;
+    font-size: 17px;
+  }
+
+  .sub {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--ink-2);
+    max-width: 30ch;
+  }
+
+  .wave {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+  }
+
+  .layout-compact .wave,
+  .layout-single .wave {
+    display: none;
+  }
+
+  .wave i {
+    width: 4.5px;
+    border-radius: 3px;
+    background: var(--ink);
+    height: calc(7px + var(--lvl, 0) * 22px);
+    opacity: 0.85;
+    animation: breathe 2.6s ease-in-out infinite;
+    transition: height 0.16s ease;
+  }
+
+  .wave i:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+  .wave i:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+  .wave i:nth-child(4) {
+    animation-delay: 0.6s;
+  }
+  .wave i:nth-child(5) {
+    animation-delay: 0.8s;
+  }
+  .wave.busy i {
+    animation: pulse 0.9s ease-in-out infinite;
+  }
+
+  @keyframes breathe {
+    50% {
+      transform: scaleY(1.45);
+      opacity: 0.55;
+    }
+  }
+  @keyframes pulse {
+    0%,
+    100% {
+      transform: scaleY(0.6);
+    }
+    50% {
+      transform: scaleY(2.2);
+    }
+  }
+
+  .toast {
+    position: absolute;
+    left: 50%;
+    bottom: 52px;
+    transform: translateX(-50%);
+    z-index: 6;
+    max-width: 90%;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: var(--surface-control);
+    color: var(--ink);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    backdrop-filter: blur(10px);
+  }
+
+  .layout-single .toast {
+    bottom: 6px;
+  }
+
+  .quick-pop {
+    position: absolute;
+    right: 14px;
+    bottom: 50px;
+    z-index: 8;
+    width: 204px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--sheet-bg);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .q-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+
+  .q-row input {
+    flex: 1;
+    accent-color: #e0566f;
+    cursor: pointer;
+  }
+
+  .q-val {
+    width: 32px;
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .controls {
+    position: absolute;
+    z-index: 5;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 5px;
+    opacity: 0;
+    transform: translateY(5px);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    pointer-events: none;
+  }
+
+  .awake .controls {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  .pill-btn {
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--surface-control);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+  }
+
+  .pill-btn:hover {
+    background: var(--surface-control-hover);
+  }
+
+  .icon {
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--surface-control);
+    color: var(--ink);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+  }
+
+  .icon:hover {
+    background: var(--surface-control-hover);
+  }
+
+  .icon.on {
+    background: var(--ink);
+    color: var(--sheet-bg);
+  }
+
+  .icon svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .nudge {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    border-radius: 999px;
+    background: var(--surface-control);
+    backdrop-filter: blur(8px);
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+  }
+
+  .nudge button {
+    border: 0;
+    background: none;
+    height: 28px;
+    padding: 0 7px;
+    cursor: pointer;
+    border-radius: 999px;
+    color: var(--ink);
+  }
+
+  .nudge button:hover {
+    background: var(--surface-control-hover);
+  }
+
+  .nudge .nudge-val {
+    min-width: 44px;
+    padding: 0 4px;
+    color: var(--ink-2);
+  }
+</style>
