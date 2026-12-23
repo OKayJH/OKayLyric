@@ -1,0 +1,14 @@
+[package]
+name = "audio-capture"
+description = "Windows multi-source audio capture (WASAPI loopback, microphone, hot-plug, SMTC) and 16 kHz resampler."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
