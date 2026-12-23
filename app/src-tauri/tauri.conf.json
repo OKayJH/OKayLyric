@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OKayLyric",
+  "version": "0.1.0",
+  "identifier": "com.okayjh.okaylyric",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OKayLyric",
+        "width": 440,
+        "height": 620,
+        "minWidth": 300,
+        "minHeight": 72,
+        "transparent": true,
+        "decorations": false,
+        "shadow": true,
+        "center": true,
+        "resizable": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": false,
+        "windowEffects": {
+          "effects": ["mica"]
+        }
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "category": "Music",
+    "shortDescription": "Windows 实时识曲与持续同步悬浮歌词",
+    "longDescription": "实时识别电脑播放音频或环境音乐，并在桌面以极简悬浮窗精准同步滚动歌词。",
+    "copyright": "GPL-3.0-or-later",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      }
+    }
+  }
+}
