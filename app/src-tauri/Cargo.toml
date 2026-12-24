@@ -42,6 +42,7 @@ uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+windows.workspace = true
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

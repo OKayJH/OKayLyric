@@ -55,13 +55,24 @@ const MODAL_EXPANDED_SIZE: (f64, f64) = (440.0, 560.0);
 #[cfg(mobile)]
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LanAddressOption {
+    pub ip: String,
+    pub label: String,
+    pub is_virtual: bool,
+}
+
+#[cfg(mobile)]
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CompanionStatus {
     pub running: bool,
+    pub host: String,
     pub url: String,
     pub token: String,
     pub port: u16,
     pub qr_svg: String,
     pub client_count: usize,
+    pub candidates: Vec<LanAddressOption>,
 }
 
 #[cfg(desktop)]
@@ -519,10 +530,10 @@ async fn apply_companion_enabled(
     state: &Arc<AppState>,
     enabled: bool,
 ) -> Result<CompanionStatus, String> {
-    let port = {
+    let (port, preferred_host) = {
         let mut s = state.settings.lock().unwrap();
         s.companion_enabled = enabled;
-        s.companion_port
+        (s.companion_port, s.companion_host.clone())
     };
     state.save_settings();
 
@@ -535,6 +546,7 @@ async fn apply_companion_enabled(
         let mut srv = state.companion_srv.lock().await;
         srv.start(
             port,
+            preferred_host.as_deref(),
             state.companion_tx.subscribe(),
             state.companion_action_tx.clone(),
             Some(notify),
@@ -1308,6 +1320,32 @@ async fn refresh_companion_token(
 }
 
 #[tauri::command]
+async fn set_companion_host(
+    host: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CompanionStatus, String> {
+    #[cfg(desktop)]
+    {
+        let trimmed = host.trim().to_string();
+        let chosen = (!trimmed.is_empty()).then_some(trimmed);
+        state.settings.lock().unwrap().companion_host = chosen.clone();
+        state.save_settings();
+        let status = {
+            let srv = state.companion_srv.lock().await;
+            srv.set_host(chosen.as_deref())
+        };
+        push_state(&app, &state);
+        Ok(status)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (host, app, state);
+        Ok(CompanionStatus::default())
+    }
+}
+
+#[tauri::command]
 async fn get_mobile_permissions(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1822,6 +1860,7 @@ pub fn run() {
             get_companion_status,
             set_companion_enabled,
             refresh_companion_token,
+            set_companion_host,
             get_mobile_permissions,
             request_mobile_permission,
             set_mobile_overlay,

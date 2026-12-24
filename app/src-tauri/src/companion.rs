@@ -17,16 +17,27 @@ use tokio::sync::{mpsc, watch};
 const COMPANION_HTML: &str = include_str!("companion_page.html");
 const DEFAULT_PORT: u16 = 18765;
 
-/// 无线副屏运行状态（供设置界面展示二维码与局域网访问链接）。
+/// 局域网可选访问地址（网卡名称 + IPv4）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanAddressOption {
+    pub ip: String,
+    pub label: String,
+    pub is_virtual: bool,
+}
+
+/// 无线副屏运行状态（供设置界面展示二维码、网卡选择与局域网访问链接）。
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionStatus {
     pub running: bool,
+    pub host: String,
     pub url: String,
     pub token: String,
     pub port: u16,
     pub qr_svg: String,
     pub client_count: usize,
+    pub candidates: Vec<LanAddressOption>,
 }
 
 /// 手机副屏发回的远程控制动作。
@@ -73,10 +84,27 @@ impl CompanionServer {
         }
     }
 
+    /// 切换二维码与访问链接所使用的局域网 IP（无需重启监听端口）。
+    pub fn set_host(&self, preferred_host: Option<&str>) -> CompanionStatus {
+        let candidates = enumerate_lan_ipv4_candidates();
+        let chosen = pick_host_ip(&candidates, preferred_host);
+        if let Ok(mut st) = self.status.lock() {
+            st.candidates = candidates;
+            if st.running {
+                st.host = chosen.clone();
+                st.url = format!("http://{}:{}/?token={}", chosen, st.port, st.token);
+                st.qr_svg = render_qr_svg(&st.url).unwrap_or_default();
+            }
+            return st.clone();
+        }
+        self.status()
+    }
+
     /// 启动局域网 HTTP + SSE 服务并返回绑定地址、口令与二维码 SVG。
     pub async fn start(
         &mut self,
         preferred_port: u16,
+        preferred_host: Option<&str>,
         state_rx: JsonBroadcastRx,
         action_tx: mpsc::UnboundedSender<CompanionAction>,
         on_clients_changed: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -102,17 +130,20 @@ impl CompanionServer {
         let listener = listener.ok_or_else(|| "局域网副屏端口均被占用，启动失败".to_string())?;
 
         let token = generate_pairing_token();
-        let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let url = format!("http://{lan_ip}:{bound_port}/?token={token}");
+        let candidates = enumerate_lan_ipv4_candidates();
+        let chosen_host = pick_host_ip(&candidates, preferred_host);
+        let url = format!("http://{chosen_host}:{bound_port}/?token={token}");
         let qr_svg = render_qr_svg(&url).unwrap_or_default();
 
         let info = CompanionStatus {
             running: true,
+            host: chosen_host,
             url,
             token: token.clone(),
             port: bound_port,
             qr_svg,
             client_count: 0,
+            candidates,
         };
         *self.status.lock().unwrap() = info.clone();
 
@@ -168,12 +199,267 @@ pub fn generate_pairing_token() -> String {
     raw[..12].to_string()
 }
 
-/// 探测本机主要局域网 IPv4 地址。
-pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+#[derive(Clone, Debug)]
+struct RawAdapterAddr {
+    ip: Ipv4Addr,
+    name: String,
+    description: String,
+    is_wifi_or_eth: bool,
+    has_gateway: bool,
+    oper_up: bool,
+}
+
+fn is_benchmark_or_tun_ip(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 198.18.0.0/15：Clash / Mihomo / Sing-box 等代理 TUN 虚拟网段
+    octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+fn is_cgnat_ip(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 100.64.0.0/10：运营商级 NAT 及 Tailscale / ZeroTier 等覆盖网络
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn is_rfc1918_private(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+fn is_virtual_adapter(name: &str, description: &str, is_wifi_or_eth: bool, ip: Ipv4Addr) -> bool {
+    if !is_wifi_or_eth || is_cgnat_ip(ip) {
+        return true;
+    }
+    let combined = format!("{} {}", name.to_lowercase(), description.to_lowercase());
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "virtual",
+        "tunnel",
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "meta",
+        "sing-box",
+        "tap-windows",
+        "openvpn",
+        "radmin",
+        "hamachi",
+        "docker",
+        "loopback",
+        "bluetooth",
+        "蓝牙",
+        "vpn",
+    ];
+    VIRTUAL_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+fn rank_lan_candidates(adapters: &[RawAdapterAddr]) -> Vec<LanAddressOption> {
+    let mut scored: Vec<(i32, LanAddressOption)> = Vec::new();
+    for ad in adapters {
+        if !ad.oper_up
+            || ad.ip.is_loopback()
+            || ad.ip.is_link_local()
+            || ad.ip.is_unspecified()
+            || ad.ip.is_multicast()
+            || ad.ip.is_broadcast()
+            || is_benchmark_or_tun_ip(ad.ip)
+        {
+            continue;
+        }
+        let virtual_flag = is_virtual_adapter(&ad.name, &ad.description, ad.is_wifi_or_eth, ad.ip);
+        let mut score: i32 = 0;
+        if !virtual_flag {
+            score += 1000;
+        }
+        if ad.has_gateway {
+            score += 300;
+        }
+        let octets = ad.ip.octets();
+        if octets[0] == 192 && octets[1] == 168 {
+            score += 200;
+        } else if octets[0] == 10 {
+            score += 150;
+        } else if octets[0] == 172 && (16..=31).contains(&octets[1]) {
+            score += 100;
+        } else if is_cgnat_ip(ad.ip) {
+            score += 40;
+        }
+        if ad.is_wifi_or_eth {
+            score += 50;
+        }
+
+        let clean_name = if ad.name.trim().is_empty() {
+            ad.description.trim()
+        } else {
+            ad.name.trim()
+        };
+        let label = if virtual_flag {
+            format!("{} · {}（虚拟）", ad.ip, clean_name)
+        } else if !clean_name.is_empty() {
+            format!("{} · {}", ad.ip, clean_name)
+        } else {
+            ad.ip.to_string()
+        };
+
+        scored.push((
+            score,
+            LanAddressOption {
+                ip: ad.ip.to_string(),
+                label,
+                is_virtual: virtual_flag,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.ip.cmp(&b.1.ip)));
+
+    let mut unique: Vec<LanAddressOption> = Vec::new();
+    for (_, opt) in scored {
+        if !unique.iter().any(|existing| existing.ip == opt.ip) {
+            unique.push(opt);
+        }
+    }
+    unique
+}
+
+fn pick_host_ip(candidates: &[LanAddressOption], preferred: Option<&str>) -> String {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if candidates.iter().any(|c| c.ip == pref) {
+            return pref.to_string();
+        }
+    }
+    if let Some(first_physical) = candidates.iter().find(|c| !c.is_virtual) {
+        return first_physical.ip.clone();
+    }
+    if let Some(first_any) = candidates.first() {
+        return first_any.ip.clone();
+    }
+    detect_lan_ipv4_fallback()
+        .unwrap_or(Ipv4Addr::LOCALHOST)
+        .to_string()
+}
+
+/// 枚举本机可用的局域网 IPv4 地址，自动过滤代理 TUN、回环与链路本地网段，并将物理以太网/WLAN 置顶。
+pub fn enumerate_lan_ipv4_candidates() -> Vec<LanAddressOption> {
+    #[cfg(windows)]
+    {
+        let raw = enumerate_windows_adapters();
+        let ranked = rank_lan_candidates(&raw);
+        if !ranked.is_empty() {
+            return ranked;
+        }
+    }
+    if let Some(ip) = detect_lan_ipv4_fallback() {
+        return vec![LanAddressOption {
+            ip: ip.to_string(),
+            label: ip.to_string(),
+            is_virtual: false,
+        }];
+    }
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn enumerate_windows_adapters() -> Vec<RawAdapterAddr> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD,
+        IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let mut out = Vec::new();
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    unsafe {
+        let mut ret = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            GAA_FLAG_INCLUDE_GATEWAYS,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut buf_len,
+        );
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(buf_len as usize, 0);
+            ret = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            );
+        }
+        if ret != NO_ERROR.0 {
+            return out;
+        }
+
+        let mut cursor = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cursor.is_null() {
+            let adapter = &*cursor;
+            let oper_up = adapter.OperStatus == IfOperStatusUp;
+            let is_wifi_or_eth = adapter.IfType == IF_TYPE_ETHERNET_CSMACD
+                || adapter.IfType == IF_TYPE_IEEE80211;
+            let has_gateway = !adapter.FirstGatewayAddress.is_null();
+            let name = if !adapter.FriendlyName.is_null() {
+                adapter.FriendlyName.to_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let description = if !adapter.Description.is_null() {
+                adapter.Description.to_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let u = &*unicast;
+                let sa = u.Address.lpSockaddr;
+                if !sa.is_null() && (*sa).sa_family == AF_INET {
+                    let sin = &*(sa as *const SOCKADDR_IN);
+                    let b = sin.sin_addr.S_un.S_un_b;
+                    let ip = Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4);
+                    out.push(RawAdapterAddr {
+                        ip,
+                        name: name.clone(),
+                        description: description.clone(),
+                        is_wifi_or_eth,
+                        has_gateway,
+                        oper_up,
+                    });
+                }
+                unicast = u.Next;
+            }
+            cursor = adapter.Next;
+        }
+    }
+    out
+}
+
+fn detect_lan_ipv4_fallback() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     match sock.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+        IpAddr::V4(ip)
+            if !ip.is_loopback()
+                && !ip.is_link_local()
+                && !is_benchmark_or_tun_ip(ip)
+                && is_rfc1918_private(ip) =>
+        {
+            Some(ip)
+        }
         _ => None,
     }
 }
@@ -427,7 +713,7 @@ mod tests {
         let (tx, rx) = watch::channel(r#"{"state":"synced","track":{"title":"晴天"}}"#.to_string());
         let (act_tx, mut act_rx) = mpsc::unbounded_channel();
         let mut srv = CompanionServer::new();
-        let info = srv.start(29876, rx, act_tx, None).await.unwrap();
+        let info = srv.start(29876, None, rx, act_tx, None).await.unwrap();
         assert!(info.running);
         assert!(info.qr_svg.contains("<svg"));
 
@@ -492,5 +778,63 @@ mod tests {
 
         drop(tx);
         srv.stop();
+    }
+
+    #[test]
+    fn filters_tun_proxy_and_ranks_physical_lan_first() {
+        let adapters = vec![
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                name: "Meta".to_string(),
+                description: "Meta Tunnel".to_string(),
+                is_wifi_or_eth: false,
+                has_gateway: true,
+                oper_up: true,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(172, 26, 208, 1),
+                name: "vEthernet (WSL)".to_string(),
+                description: "Hyper-V Virtual Ethernet Adapter".to_string(),
+                is_wifi_or_eth: true,
+                has_gateway: false,
+                oper_up: true,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(100, 64, 0, 10),
+                name: "Tailscale".to_string(),
+                description: "Tailscale Tunnel".to_string(),
+                is_wifi_or_eth: false,
+                has_gateway: false,
+                oper_up: true,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(169, 254, 179, 165),
+                name: "WLAN".to_string(),
+                description: "Intel Wi-Fi 6".to_string(),
+                is_wifi_or_eth: true,
+                has_gateway: false,
+                oper_up: false,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(192, 168, 1, 28),
+                name: "以太网".to_string(),
+                description: "Realtek PCIe 2.5GbE Family Controller".to_string(),
+                is_wifi_or_eth: true,
+                has_gateway: true,
+                oper_up: true,
+            },
+        ];
+
+        let ranked = rank_lan_candidates(&adapters);
+        assert!(!ranked.iter().any(|c| c.ip == "198.18.0.1"));
+        assert!(!ranked.iter().any(|c| c.ip.starts_with("169.254.")));
+        assert_eq!(ranked[0].ip, "192.168.1.28");
+        assert!(!ranked[0].is_virtual);
+        assert_eq!(pick_host_ip(&ranked, None), "192.168.1.28");
+        assert_eq!(pick_host_ip(&ranked, Some("100.64.0.10")), "100.64.0.10");
+
+        // 实时探测本机网卡：结果绝不应落入 198.18.0.0/15 代理 TUN 网段
+        let live = enumerate_lan_ipv4_candidates();
+        assert!(!live.iter().any(|c| c.ip.starts_with("198.18.") || c.ip.starts_with("198.19.")));
     }
 }

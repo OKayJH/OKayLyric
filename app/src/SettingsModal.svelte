@@ -88,6 +88,18 @@
     }
   }
 
+  async function selectCompanionHost(host) {
+    companionBusy = true;
+    companionError = "";
+    try {
+      await invoke("set_companion_host", { host });
+    } catch (err) {
+      companionError = String(err);
+    } finally {
+      companionBusy = false;
+    }
+  }
+
   async function requestMobilePerm(kind) {
     mobileNotice = "";
     try {
@@ -462,6 +474,21 @@
               <img src={qrDataUrl} alt="手机扫码连接二维码" />
             </div>
           {/if}
+          {#if (ui.companion.candidates ?? []).length > 1}
+            <div class="field">
+              <label class="label" for="lan-host-select">局域网网卡地址</label>
+              <select
+                id="lan-host-select"
+                value={ui.companion.host}
+                disabled={companionBusy}
+                onchange={(e) => selectCompanionHost(e.currentTarget.value)}
+              >
+                {#each ui.companion.candidates as opt (opt.ip)}
+                  <option value={opt.ip}>{opt.label}</option>
+                {/each}
+              </select>
+            </div>
+          {/if}
           <div class="url-box" title={ui.companion.url}>{ui.companion.url}</div>
           <div class="qr-actions">
             <button class="action-btn" onclick={copyCompanionUrl}>
@@ -788,12 +815,12 @@
 
   .card,
   .qr-card {
-    padding: 10px 12px;
+    padding: 9px 11px;
     border-radius: 10px;
     background: var(--surface-card);
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 7px;
   }
 
   .conn-pill {
@@ -806,16 +833,16 @@
 
   .qr-box {
     align-self: center;
-    padding: 8px;
-    border-radius: 12px;
+    padding: 6px;
+    border-radius: 10px;
     background: #ffffff;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
   }
 
   .qr-box img {
     display: block;
-    width: 164px;
-    height: 164px;
+    width: 132px;
+    height: 132px;
   }
 
   .url-box {

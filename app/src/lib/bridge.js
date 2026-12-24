@@ -215,11 +215,16 @@ const previewHarness = {
     platformKind: "windows",
     companion: {
       running: true,
+      host: "192.168.1.28",
       url: "http://192.168.1.28:18765/?token=9f2a4c8e1b0d",
       token: "9f2a4c8e1b0d",
       port: 18765,
       qrSvg: DEMO_QR_SVG,
       clientCount: 1,
+      candidates: [
+        { ip: "192.168.1.28", label: "192.168.1.28 · 以太网", isVirtual: false },
+        { ip: "100.64.0.10", label: "100.64.0.10 · 隧道网络（虚拟）", isVirtual: true },
+      ],
     },
     mobilePermissions: {
       microphone: "granted",
@@ -369,7 +374,13 @@ const previewHarness = {
     if (cmd === "refresh_companion_token") {
       const nextTok = Math.random().toString(16).slice(2, 14);
       this.state.companion.token = nextTok;
-      this.state.companion.url = `http://192.168.1.28:18765/?token=${nextTok}`;
+      this.state.companion.url = `http://${this.state.companion.host}:18765/?token=${nextTok}`;
+      this.emit();
+      return structuredClone(this.state.companion);
+    }
+    if (cmd === "set_companion_host") {
+      this.state.companion.host = args.host;
+      this.state.companion.url = `http://${args.host}:18765/?token=${this.state.companion.token}`;
       this.emit();
       return structuredClone(this.state.companion);
     }
