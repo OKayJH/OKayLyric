@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::lrc::{parse_lrc, Lyrics};
-use crate::normalize::{artists_overlap, clean_title, normalize_text, version_compatible};
+use crate::normalize::{
+    artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
+    version_compatible,
+};
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
 const PROVIDER_ID: &str = "lrclib";
@@ -134,17 +137,21 @@ pub fn select_best_record(query: &TrackQuery, records: &[LrclibRecord]) -> Optio
     let cands: Vec<&LrclibRecord> = records
         .iter()
         .filter(|r| {
-            let rt = normalize_text(&r.track_name);
-            let title_ok = !target_title.is_empty()
-                && !rt.is_empty()
-                && (rt == target_title
-                    || rt.starts_with(&target_title)
-                    || target_title.starts_with(&rt));
+            if !title_matches(&query.title, &r.track_name) {
+                return false;
+            }
+            if !version_compatible(&query.title, query.duration_secs, &r.track_name, r.duration) {
+                return false;
+            }
+            let artist_ok = artists_overlap(&query.artist, &r.artist_name);
             let same_duration = matches!(
                 (query.duration_secs, r.duration),
-                (Some(a), Some(b)) if (a - b).abs() <= 2.0
+                (Some(a), Some(b)) if (a - b).abs() <= 2.5
             );
-            title_ok && (artists_overlap(&query.artist, &r.artist_name) || same_duration)
+            let allow_cross = is_cross_script_artist_pair(&query.artist, &r.artist_name)
+                && normalize_text(&r.track_name) == target_title
+                && same_duration;
+            artist_ok || allow_cross
         })
         .collect();
 

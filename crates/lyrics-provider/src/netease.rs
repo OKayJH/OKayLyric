@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::lrc::{merge_translation, parse_lrc, parse_yrc, Lyrics};
-use crate::normalize::{artists_overlap, clean_title, normalize_text, version_compatible};
+use crate::normalize::{
+    artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
+    version_compatible,
+};
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
 const PROVIDER_ID: &str = "netease";
@@ -152,25 +155,20 @@ impl NeteaseProvider {
     }
 }
 
-/// 根据清洗后的歌名、歌手重叠与时长误差（< 3s 强优先）挑选最佳网易云曲目候选。
-pub fn select_best_netease_song<'a>(
+/// 根据清洗后的歌名、歌手一致性、版本标签与时长误差对网易云候选曲目严格排序。
+pub fn rank_netease_songs<'a>(
     query: &TrackQuery,
     songs: &'a [NeteaseSong],
-) -> Option<&'a NeteaseSong> {
+) -> Vec<&'a NeteaseSong> {
     let target_title = normalize_text(&query.title);
     let mut scored: Vec<(&NeteaseSong, f64)> = Vec::new();
 
     for song in songs {
+        if !title_matches(&query.title, &song.name) {
+            continue;
+        }
         let cand_title = normalize_text(&song.name);
-        if cand_title.is_empty() || target_title.is_empty() {
-            continue;
-        }
         let title_exact = cand_title == target_title;
-        let title_prefix =
-            cand_title.starts_with(&target_title) || target_title.starts_with(&cand_title);
-        if !title_exact && !title_prefix {
-            continue;
-        }
 
         let cand_artists = song
             .artists
@@ -180,30 +178,39 @@ pub fn select_best_netease_song<'a>(
             .join(", ");
         let cand_dur = (song.duration > 0).then_some(song.duration as f64 / 1000.0);
 
+        if !version_compatible(&query.title, query.duration_secs, &song.name, cand_dur) {
+            continue;
+        }
+
         let artist_ok = artists_overlap(&query.artist, &cand_artists);
+        let cross_script = is_cross_script_artist_pair(&query.artist, &cand_artists);
         let dur_diff = match (query.duration_secs, cand_dur) {
             (Some(a), Some(b)) => Some((a - b).abs()),
             _ => None,
         };
-        let dur_exact = dur_diff.is_some_and(|d| d <= 3.0);
 
-        // 歌手不匹配且时长未严格命中时跳过
-        if !artist_ok && !dur_exact {
-            continue;
+        // 同语种必须歌手一致，防止命中不同歌手的同名/翻唱曲目；
+        // 仅在跨语种（如英文艺名对中文名）且歌名精确匹配 + 时长误差 ≤ 2.5s 时放行。
+        if !artist_ok {
+            let allow_cross = cross_script && title_exact && dur_diff.is_some_and(|d| d <= 2.5);
+            if !allow_cross {
+                continue;
+            }
         }
-        // 若已知目标时长但候选差值超过 8 秒，直接拒绝 Live / 混剪错配
-        if dur_diff.is_some_and(|d| d > 8.0) {
+        if dur_diff.is_some_and(|d| d > 4.0) {
             continue;
         }
 
         let mut score = 0.0f64;
         if title_exact {
-            score += 50.0;
+            score += 55.0;
         } else {
             score += 25.0;
         }
         if artist_ok {
-            score += 35.0;
+            score += 40.0;
+        } else {
+            score += 15.0;
         }
         if let Some(diff) = dur_diff {
             if diff <= 3.0 {
@@ -214,20 +221,23 @@ pub fn select_best_netease_song<'a>(
         }
         if let (Some(qa), Some(ca)) = (&query.album, song.album.as_ref().map(|a| &a.name)) {
             if normalize_text(qa) == normalize_text(ca) {
-                score += 10.0;
+                score += 12.0;
             }
-        }
-        if !version_compatible(&query.title, query.duration_secs, &song.name, cand_dur) {
-            score -= 30.0;
         }
 
         scored.push((song, score));
     }
 
-    scored
-        .into_iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(song, _)| song)
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.into_iter().map(|(song, _)| song).collect()
+}
+
+/// 挑选最佳网易云曲目候选。
+pub fn select_best_netease_song<'a>(
+    query: &TrackQuery,
+    songs: &'a [NeteaseSong],
+) -> Option<&'a NeteaseSong> {
+    rank_netease_songs(query, songs).into_iter().next()
 }
 
 #[async_trait]
@@ -238,74 +248,82 @@ impl LyricsProvider for NeteaseProvider {
 
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
         let songs = self.search_songs(query).await?;
-        let Some(best) = select_best_netease_song(query, &songs) else {
-            return Ok(None);
-        };
-        let cand_dur = (best.duration > 0).then_some(best.duration as f64 / 1000.0);
-        let lyric_resp = self.fetch_lyric_by_id(best.id).await?;
+        let ranked = rank_netease_songs(query, &songs);
+        let mut fallback_instrumental: Option<Lyrics> = None;
 
-        if lyric_resp.nolyric {
-            return Ok(Some(Lyrics {
-                synced: Vec::new(),
-                plain: None,
-                instrumental: true,
+        // 依次尝试前 3 个高匹配候选，避免首条无歌词或版权空壳直接放弃
+        for best in ranked.into_iter().take(3) {
+            let cand_dur = (best.duration > 0).then_some(best.duration as f64 / 1000.0);
+            let Ok(lyric_resp) = self.fetch_lyric_by_id(best.id).await else {
+                continue;
+            };
+
+            if lyric_resp.nolyric {
+                if fallback_instrumental.is_none() {
+                    fallback_instrumental = Some(Lyrics {
+                        synced: Vec::new(),
+                        plain: None,
+                        instrumental: true,
+                        has_word_timing: false,
+                        has_translation: false,
+                        duration_secs: cand_dur,
+                        source: PROVIDER_ID.to_string(),
+                    });
+                }
+                continue;
+            }
+
+            let yrc_text = lyric_resp
+                .yrc
+                .and_then(|f| f.lyric)
+                .filter(|s| !s.trim().is_empty());
+            let lrc_text = lyric_resp
+                .lrc
+                .and_then(|f| f.lyric)
+                .filter(|s| !s.trim().is_empty());
+            let tlyric_text = lyric_resp
+                .tlyric
+                .and_then(|f| f.lyric)
+                .filter(|s| !s.trim().is_empty());
+
+            let mut lines = if let Some(ref yrc) = yrc_text {
+                let parsed = parse_yrc(yrc);
+                if !parsed.is_empty() {
+                    parsed
+                } else {
+                    lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+                }
+            } else {
+                lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+            };
+
+            if let Some(ref tl) = tlyric_text {
+                merge_translation(&mut lines, tl);
+            }
+
+            let mut lyrics = Lyrics {
+                synced: lines,
+                plain: lrc_text.map(|raw| {
+                    parse_lrc(&raw)
+                        .into_iter()
+                        .map(|l| l.text)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }),
+                instrumental: false,
                 has_word_timing: false,
                 has_translation: false,
                 duration_secs: cand_dur,
                 source: PROVIDER_ID.to_string(),
-            }));
-        }
+            };
+            lyrics.recompute_flags();
 
-        let yrc_text = lyric_resp
-            .yrc
-            .and_then(|f| f.lyric)
-            .filter(|s| !s.trim().is_empty());
-        let lrc_text = lyric_resp
-            .lrc
-            .and_then(|f| f.lyric)
-            .filter(|s| !s.trim().is_empty());
-        let tlyric_text = lyric_resp
-            .tlyric
-            .and_then(|f| f.lyric)
-            .filter(|s| !s.trim().is_empty());
-
-        let mut lines = if let Some(ref yrc) = yrc_text {
-            let parsed = parse_yrc(yrc);
-            if !parsed.is_empty() {
-                parsed
-            } else {
-                lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+            if lyrics.is_synced() {
+                return Ok(Some(lyrics));
             }
-        } else {
-            lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
-        };
-
-        if let Some(ref tl) = tlyric_text {
-            merge_translation(&mut lines, tl);
         }
 
-        let compatible = version_compatible(&query.title, query.duration_secs, &best.name, cand_dur);
-        let mut lyrics = Lyrics {
-            synced: if compatible { lines } else { Vec::new() },
-            plain: lrc_text.map(|raw| {
-                parse_lrc(&raw)
-                    .into_iter()
-                    .map(|l| l.text)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }),
-            instrumental: false,
-            has_word_timing: false,
-            has_translation: false,
-            duration_secs: cand_dur,
-            source: PROVIDER_ID.to_string(),
-        };
-        lyrics.recompute_flags();
-
-        if !lyrics.is_synced() && lyrics.plain.as_deref().is_none_or(|p| p.trim().is_empty()) {
-            return Ok(None);
-        }
-        Ok(Some(lyrics))
+        Ok(fallback_instrumental)
     }
 }
 

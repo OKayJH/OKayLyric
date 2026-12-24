@@ -4,16 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::kugou::KugouProvider;
 use crate::lrc::Lyrics;
 use crate::lrclib::LrclibProvider;
 use crate::netease::NeteaseProvider;
 use crate::store::{CacheLookup, LocalStore};
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
-/// 多源歌词调度器，支持中文源开关、并发拉取、择优评分与本地 SQLite 缓存。
+/// 多源歌词调度器，支持三源并发拉取（LRCLIB + 网易云 + 酷狗）、中文源开关、择优评分与本地缓存。
 pub struct MultiSourceLyricsService {
     lrclib: Arc<dyn LyricsProvider>,
     netease: Arc<dyn LyricsProvider>,
+    kugou: Option<Arc<dyn LyricsProvider>>,
     store: Option<Arc<LocalStore>>,
     chinese_source_enabled: Arc<AtomicBool>,
     per_source_timeout: Duration,
@@ -24,6 +26,7 @@ impl MultiSourceLyricsService {
         Self {
             lrclib: Arc::new(LrclibProvider::new("https://lrclib.net")),
             netease: Arc::new(NeteaseProvider::new()),
+            kugou: Some(Arc::new(KugouProvider::new())),
             store,
             chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
             per_source_timeout: Duration::from_secs(5),
@@ -39,6 +42,24 @@ impl MultiSourceLyricsService {
         Self {
             lrclib,
             netease,
+            kugou: None,
+            store,
+            chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
+            per_source_timeout: Duration::from_secs(5),
+        }
+    }
+
+    pub fn with_three_providers(
+        lrclib: Arc<dyn LyricsProvider>,
+        netease: Arc<dyn LyricsProvider>,
+        kugou: Arc<dyn LyricsProvider>,
+        store: Option<Arc<LocalStore>>,
+        chinese_source_enabled: bool,
+    ) -> Self {
+        Self {
+            lrclib,
+            netease,
+            kugou: Some(kugou),
             store,
             chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
             per_source_timeout: Duration::from_secs(5),
@@ -71,7 +92,7 @@ impl MultiSourceLyricsService {
         let use_cn = self.is_chinese_source_enabled();
         let timeout_dur = self.per_source_timeout;
 
-        let (lrc_res, ne_res) = if use_cn {
+        let (lrc_res, ne_res, kg_res) = if use_cn {
             let f1 = async {
                 match tokio::time::timeout(timeout_dur, self.lrclib.fetch(query)).await {
                     Ok(res) => res,
@@ -81,17 +102,26 @@ impl MultiSourceLyricsService {
             let f2 = async {
                 match tokio::time::timeout(timeout_dur, self.netease.fetch(query)).await {
                     Ok(res) => res,
-                    Err(_) => Err(LyricsError::Network("中文歌词源请求超时".into())),
+                    Err(_) => Err(LyricsError::Network("网易云歌词源请求超时".into())),
                 }
             };
-            let (a, b) = tokio::join!(f1, f2);
-            (a, Some(b))
+            let f3 = async {
+                let Some(kg) = &self.kugou else {
+                    return None;
+                };
+                Some(match tokio::time::timeout(timeout_dur, kg.fetch(query)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(LyricsError::Network("酷狗歌词源请求超时".into())),
+                })
+            };
+            let (a, b, c) = tokio::join!(f1, f2, f3);
+            (a, Some(b), c)
         } else {
             let res = match tokio::time::timeout(timeout_dur, self.lrclib.fetch(query)).await {
                 Ok(r) => r,
                 Err(_) => Err(LyricsError::Network("LRCLIB 请求超时".into())),
             };
-            (res, None)
+            (res, None, None)
         };
 
         let mut candidates: Vec<Lyrics> = Vec::new();
@@ -110,7 +140,19 @@ impl MultiSourceLyricsService {
                 Ok(Some(l)) => candidates.push(l),
                 Ok(None) => {}
                 Err(e) => {
-                    log::warn!("中文歌词源拉取失败（已自动降级）: {e}");
+                    log::warn!("网易云歌词源拉取失败（已自动降级）: {e}");
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(res) = kg_res {
+            match res {
+                Ok(Some(l)) => candidates.push(l),
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("酷狗歌词源拉取失败（已自动降级）: {e}");
                     if last_err.is_none() {
                         last_err = Some(e);
                     }
@@ -121,7 +163,7 @@ impl MultiSourceLyricsService {
         let chosen = pick_best_lyrics(query, candidates);
         if let Some(mut lyrics) = chosen {
             if let (Some(a), Some(b)) = (query.duration_secs, lyrics.duration_secs) {
-                if (a - b).abs() > 3.0 && lyrics.is_synced() {
+                if (a - b).abs() > 3.5 && lyrics.is_synced() {
                     lyrics.drop_timings();
                 }
             }
@@ -170,10 +212,10 @@ fn score_lyrics(query: &TrackQuery, lyrics: &Lyrics) -> f64 {
         }
     }
     let cjk = contains_cjk(&query.title) || contains_cjk(&query.artist);
-    if cjk && lyrics.source == "netease" {
-        score += 12.0;
+    if cjk && (lyrics.source == "netease" || lyrics.source == "kugou") {
+        score += 14.0;
     } else if !cjk && lyrics.source == "lrclib" {
-        score += 8.0;
+        score += 10.0;
     }
     score
 }

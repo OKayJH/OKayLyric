@@ -125,10 +125,10 @@ impl MicProcessor {
             self.noise_floor = (self.noise_floor * 0.9995 + frame_rms * 0.0005).clamp(0.0001, 0.015);
         }
 
-        let gate_level = (self.noise_floor * self.gate_threshold_ratio).max(0.00035);
+        let gate_level = (self.noise_floor * self.gate_threshold_ratio).max(0.0002);
         if frame_rms < gate_level {
-            // 软门限衰减而非硬截断，保留极弱音频轮廓同时压低底噪
-            let atten = (frame_rms / gate_level).powi(2).clamp(0.05, 1.0);
+            // 软门限衰减而非硬截断，保留轻柔演唱段落同时压低持续环境底噪
+            let atten = (frame_rms / gate_level).powi(2).clamp(0.18, 1.0);
             for s in samples.iter_mut() {
                 *s *= atten;
             }
