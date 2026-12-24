@@ -743,13 +743,14 @@ fn enumerate_unix_adapters() -> Vec<RawAdapterAddr> {
             } else {
                 iface.name.clone()
             };
+            let oper_up = !iface.is_loopback();
             out.push(RawAdapterAddr {
                 ip,
                 name: friendly,
                 description: iface.name,
                 is_wifi_or_eth,
                 has_gateway: is_wifi_or_eth && is_rfc1918_private(ip),
-                oper_up: !iface.is_loopback(),
+                oper_up,
             });
         }
     }
