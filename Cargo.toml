@@ -5,6 +5,7 @@ members = [
     "crates/recognizer",
     "crates/sync-engine",
     "crates/lyrics-provider",
+    "plugins/tauri-plugin-mobile-bridge",
     "app/src-tauri",
 ]
 
@@ -18,17 +19,19 @@ audio-capture = { path = "crates/audio-capture" }
 recognizer = { path = "crates/recognizer" }
 sync-engine = { path = "crates/sync-engine" }
 lyrics-provider = { path = "crates/lyrics-provider" }
+tauri-plugin-mobile-bridge = { path = "plugins/tauri-plugin-mobile-bridge" }
 
 async-trait = "0.1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 log = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+qrcode = "0.14"
 realfft = "3.5"
 rustfft = "6.4"
 byteorder = "1.5"
