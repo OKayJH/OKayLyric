@@ -206,6 +206,7 @@ fn push_state(app: &AppHandle, state: &AppState) {
     let _ = app.emit("okaylyric://state", ui);
 }
 
+#[cfg(desktop)]
 fn show_brief_toast(app: &AppHandle, state: &Arc<AppState>, text: impl Into<String>) {
     *state.toast_text.lock().unwrap() = Some(text.into());
     push_state(app, state);
@@ -1481,6 +1482,7 @@ pub fn run() {
             current_platform_kind()
         );
 
+        #[cfg_attr(mobile, allow(unused_mut))]
         let mut settings = AppSettings::load(&paths.settings_file);
         #[cfg(desktop)]
         {

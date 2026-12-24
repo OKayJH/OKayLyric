@@ -112,6 +112,7 @@ impl Default for AppSettings {
 pub struct AppPaths {
     pub settings_file: PathBuf,
     pub db_file: PathBuf,
+    #[cfg_attr(mobile, allow(dead_code))]
     pub log_dir: PathBuf,
     pub log_file: PathBuf,
 }
@@ -187,6 +188,7 @@ impl AppSettings {
         std::fs::rename(tmp, path)
     }
 
+    #[cfg(desktop)]
     pub fn bounds_for(&self, layout: LayoutMode) -> Option<&WindowBounds> {
         match layout {
             LayoutMode::Multi => self.multi_bounds.as_ref(),
@@ -195,6 +197,7 @@ impl AppSettings {
         }
     }
 
+    #[cfg(desktop)]
     pub fn set_bounds_for(&mut self, layout: LayoutMode, bounds: WindowBounds) {
         match layout {
             LayoutMode::Multi => self.multi_bounds = Some(bounds),

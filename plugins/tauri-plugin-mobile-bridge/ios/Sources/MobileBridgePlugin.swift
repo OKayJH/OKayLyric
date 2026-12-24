@@ -79,7 +79,17 @@ class MobileBridgePlugin: Plugin {
   private var lastMediaKey: String = ""
   private var currentMode: String = "auto"
 
-  private lazy var pipController: PipLyricsController = PipLyricsController()
+  private var pipControllerBox: AnyObject?
+
+  @available(iOS 15.0, *)
+  private func getPipController() -> PipLyricsController {
+    if let existing = pipControllerBox as? PipLyricsController {
+      return existing
+    }
+    let created = PipLyricsController()
+    pipControllerBox = created
+    return created
+  }
 
   @objc public func registerEventChannel(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(RegisterChannelArgs.self)
@@ -178,14 +188,18 @@ class MobileBridgePlugin: Plugin {
   @objc public func setOverlayEnabled(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(OverlayToggleArgs.self)
     DispatchQueue.main.async {
-      let ok = self.pipController.setEnabled(
-        args.enabled,
-        rootView: self.manager.viewController?.view
-      )
-      if ok {
-        invoke.resolve(["enabled": args.enabled] as JsonObject)
+      if #available(iOS 15.0, *) {
+        let ok = self.getPipController().setEnabled(
+          args.enabled,
+          rootView: self.manager.viewController?.view
+        )
+        if ok {
+          invoke.resolve(["enabled": args.enabled] as JsonObject)
+        } else {
+          invoke.reject("当前设备暂不支持画中画悬浮歌词")
+        }
       } else {
-        invoke.reject("当前设备暂不支持画中画悬浮歌词")
+        invoke.reject("画中画悬浮歌词需要 iOS 15 及以上系统")
       }
     }
   }
@@ -193,13 +207,15 @@ class MobileBridgePlugin: Plugin {
   @objc public func updateOverlayLyric(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(OverlayLyricArgs.self)
     DispatchQueue.main.async {
-      self.pipController.updateLyric(
-        title: args.title,
-        artist: args.artist,
-        currentLine: args.currentLine,
-        nextLine: args.nextLine,
-        translation: args.translation
-      )
+      if #available(iOS 15.0, *) {
+        self.getPipController().updateLyric(
+          title: args.title,
+          artist: args.artist,
+          currentLine: args.currentLine,
+          nextLine: args.nextLine,
+          translation: args.translation
+        )
+      }
       invoke.resolve(["ok": true] as JsonObject)
     }
   }
@@ -249,14 +265,19 @@ class MobileBridgePlugin: Plugin {
       musicState = "prompt"
     }
 
+    var pipSupported = false
+    if #available(iOS 15.0, *) {
+      pipSupported = getPipController().isSupported()
+    }
+
     return PermissionsResponse(
       microphone: micState,
-      overlay: pipController.isSupported() ? "granted" : "unsupported",
+      overlay: pipSupported ? "granted" : "unsupported",
       mediaListener: "unsupported",
       appleMusic: musicState,
       playbackCaptureSupported: false,
       playbackCaptureGranted: false,
-      pipSupported: pipController.isSupported()
+      pipSupported: pipSupported
     )
   }
 
