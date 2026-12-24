@@ -12,17 +12,15 @@ fn main() {
                 "NSAppleMusicUsageDescription".into(),
                 "用于读取本机音乐当前播放曲目与进度，辅助实时同步歌词".into(),
             );
-            let bg_modes = dict
-                .entry("UIBackgroundModes".into())
-                .or_insert_with(|| plist::Value::Array(Vec::new()));
-            if let Some(arr) = bg_modes.as_array_mut() {
-                let has_audio = arr
-                    .iter()
-                    .any(|item| item.as_string() == Some("audio"));
-                if !has_audio {
-                    arr.push(plist::Value::String("audio".to_string()));
-                }
+            let mut modes = dict
+                .get("UIBackgroundModes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !modes.iter().any(|item| item.as_string() == Some("audio")) {
+                modes.push(plist::Value::String("audio".to_string()));
             }
+            dict.insert("UIBackgroundModes".into(), plist::Value::Array(modes));
         }) {
             println!("cargo:warning=更新 iOS Info.plist 失败: {err}");
         }
