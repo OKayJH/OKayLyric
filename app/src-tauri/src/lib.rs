@@ -1,36 +1,70 @@
-//! OKayLyric 桌面壳：连接音频采集、同步状态机、多源歌词与 Tauri v2 悬浮窗/系统托盘。
+//! OKayLyric 跨端应用壳：连接音频采集、同步状态机、多源歌词、桌面悬浮窗/系统托盘/无线副屏及移动端原生桥接。
 
+#[cfg(desktop)]
 mod autostart;
+#[cfg(desktop)]
+mod companion;
 mod logging;
 mod palette;
 mod settings;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use audio_capture::{
-    enumerate_devices, watch_media_session, AudioCaptureHandle, AudioDeviceInfo, AudioInputKind,
-    AudioSource, NoAudio,
-};
+use audio_capture::{AudioDeviceInfo, AudioInputKind, AudioSource, NoAudio};
 use lyrics_provider::{HistoryItem, LocalStore, MultiSourceLyricsService};
 use recognizer::{RecognizerChain, ShazamRecognizer};
 use serde::Serialize;
-use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode, WindowBounds};
+use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode};
 use sync_engine::{CaptureMode, EngineCommand, EngineConfig, EngineSnapshot, SyncEngine};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow,
-};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_mobile_bridge::{MobileBridgeExt, MobilePermissions};
 use tokio::sync::{mpsc, watch};
 
+#[cfg(desktop)]
+use std::collections::HashMap;
+#[cfg(desktop)]
+use audio_capture::{enumerate_devices, watch_media_session, AudioCaptureHandle};
+#[cfg(desktop)]
+use companion::{CompanionAction, CompanionServer, CompanionStatus};
+#[cfg(desktop)]
+use settings::WindowBounds;
+#[cfg(desktop)]
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+#[cfg(desktop)]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(desktop)]
+use tauri::{LogicalSize, PhysicalPosition, PhysicalSize, WebviewWindow};
+#[cfg(desktop)]
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+#[cfg(mobile)]
+use audio_capture::ExternalAudioHandle;
+#[cfg(mobile)]
+use tauri_plugin_mobile_bridge::OverlayLyricPayload;
+
+#[cfg(desktop)]
 const MULTI_DEFAULT_SIZE: (f64, f64) = (440.0, 620.0);
+#[cfg(desktop)]
 const COMPACT_DEFAULT_SIZE: (f64, f64) = (480.0, 134.0);
+#[cfg(desktop)]
 const SINGLE_DEFAULT_SIZE: (f64, f64) = (480.0, 86.0);
+#[cfg(desktop)]
 const MODAL_EXPANDED_SIZE: (f64, f64) = (440.0, 560.0);
 
+#[cfg(mobile)]
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionStatus {
+    pub running: bool,
+    pub url: String,
+    pub token: String,
+    pub port: u16,
+    pub qr_svg: String,
+    pub client_count: usize,
+}
+
+#[cfg(desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortcutAction {
     ToggleWindow,
@@ -40,20 +74,44 @@ enum ShortcutAction {
     OffsetPlus,
 }
 
+#[cfg(desktop)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionPayload {
+    #[serde(flatten)]
+    snap: EngineSnapshot,
+    palette: Option<palette::CoverPalette>,
+}
+
 struct AppState {
     cmd: mpsc::Sender<EngineCommand>,
+    #[cfg(desktop)]
     capture: Mutex<Option<AudioCaptureHandle>>,
+    #[cfg(mobile)]
+    external_audio: ExternalAudioHandle,
     settings: Mutex<AppSettings>,
     paths: AppPaths,
     store: Arc<LocalStore>,
     latest: watch::Receiver<EngineSnapshot>,
     palette: Mutex<Option<palette::CoverPalette>>,
     devices: Mutex<Vec<AudioDeviceInfo>>,
+    #[cfg(desktop)]
     shortcut_map: Mutex<HashMap<u32, ShortcutAction>>,
+    #[cfg(desktop)]
     modal_expanded: Mutex<bool>,
     toast_text: Mutex<Option<String>>,
+    #[cfg(desktop)]
+    companion_srv: tokio::sync::Mutex<CompanionServer>,
+    #[cfg(desktop)]
+    companion_status: Arc<Mutex<CompanionStatus>>,
+    #[cfg(desktop)]
+    companion_tx: watch::Sender<String>,
+    #[cfg(desktop)]
+    companion_action_tx: mpsc::UnboundedSender<CompanionAction>,
+    mobile_permissions: Mutex<MobilePermissions>,
 }
 
+#[cfg(desktop)]
 struct SmtcWatchHolder(#[allow(dead_code)] Mutex<Option<std::sync::mpsc::Sender<()>>>);
 
 #[derive(Clone, Serialize)]
@@ -66,6 +124,33 @@ struct UiState {
     devices: Vec<AudioDeviceInfo>,
     toast: Option<String>,
     app_version: &'static str,
+    platform_kind: &'static str,
+    companion: CompanionStatus,
+    mobile_permissions: MobilePermissions,
+}
+
+fn current_platform_kind() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "ios"
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        "windows"
+    }
+}
+
+#[cfg(mobile)]
+fn mode_wire_name(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Auto => "auto",
+        CaptureMode::SystemLoopback => "system-loopback",
+        CaptureMode::Microphone => "microphone",
+    }
 }
 
 impl AppState {
@@ -75,6 +160,11 @@ impl AppState {
         let palette = self.palette.lock().unwrap().clone();
         let devices = self.devices.lock().unwrap().clone();
         let toast = self.toast_text.lock().unwrap().clone();
+        let mobile_permissions = self.mobile_permissions.lock().unwrap().clone();
+        #[cfg(desktop)]
+        let companion = self.companion_status.lock().unwrap().clone();
+        #[cfg(mobile)]
+        let companion = CompanionStatus::default();
         UiState {
             snap,
             settings,
@@ -82,6 +172,9 @@ impl AppState {
             devices,
             toast,
             app_version: env!("CARGO_PKG_VERSION"),
+            platform_kind: current_platform_kind(),
+            companion,
+            mobile_permissions,
         }
     }
 
@@ -93,12 +186,24 @@ impl AppState {
     }
 }
 
+#[cfg(desktop)]
 fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window("main")
 }
 
 fn push_state(app: &AppHandle, state: &AppState) {
-    let _ = app.emit("okaylyric://state", state.ui_state());
+    let ui = state.ui_state();
+    #[cfg(desktop)]
+    {
+        let payload = CompanionPayload {
+            snap: ui.snap.clone(),
+            palette: ui.palette.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let _ = state.companion_tx.send(json);
+        }
+    }
+    let _ = app.emit("okaylyric://state", ui);
 }
 
 fn show_brief_toast(app: &AppHandle, state: &Arc<AppState>, text: impl Into<String>) {
@@ -113,6 +218,7 @@ fn show_brief_toast(app: &AppHandle, state: &Arc<AppState>, text: impl Into<Stri
     });
 }
 
+#[cfg(desktop)]
 fn input_kind_for(mode: CaptureMode) -> AudioInputKind {
     match mode {
         CaptureMode::Auto | CaptureMode::SystemLoopback => AudioInputKind::SystemLoopback,
@@ -120,6 +226,7 @@ fn input_kind_for(mode: CaptureMode) -> AudioInputKind {
     }
 }
 
+#[cfg(desktop)]
 fn selected_device_for(settings: &AppSettings) -> Option<String> {
     match settings.audio_mode {
         CaptureMode::Auto | CaptureMode::SystemLoopback => settings.playback_device_id.clone(),
@@ -127,6 +234,7 @@ fn selected_device_for(settings: &AppSettings) -> Option<String> {
     }
 }
 
+#[cfg(desktop)]
 fn start_audio_capture(
     app: &AppHandle,
     state: Option<Arc<AppState>>,
@@ -160,6 +268,7 @@ fn start_audio_capture(
     }
 }
 
+#[cfg(desktop)]
 async fn restart_capture(
     app: &AppHandle,
     state: Arc<AppState>,
@@ -197,6 +306,39 @@ async fn restart_capture(
     Ok(())
 }
 
+#[cfg(mobile)]
+async fn restart_capture(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    paused: bool,
+    preserve_track: bool,
+) -> Result<(), String> {
+    let mode = state.settings.lock().unwrap().audio_mode;
+    let source: Arc<dyn AudioSource> = if paused {
+        let _ = app.mobile_bridge().stop_capture().await;
+        Arc::new(NoAudio)
+    } else {
+        if let Err(err) = app.mobile_bridge().start_capture(mode_wire_name(mode)).await {
+            log::warn!("启动移动端音频采集失败: {err}");
+            state.external_audio.set_error(err);
+        }
+        state.external_audio.source()
+    };
+
+    state
+        .cmd
+        .send(EngineCommand::SetCapture {
+            mode,
+            source,
+            preserve_track,
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    push_state(app, &state);
+    Ok(())
+}
+
+#[cfg(desktop)]
 fn default_size_for(layout: LayoutMode) -> (f64, f64) {
     match layout {
         LayoutMode::Multi => MULTI_DEFAULT_SIZE,
@@ -205,6 +347,7 @@ fn default_size_for(layout: LayoutMode) -> (f64, f64) {
     }
 }
 
+#[cfg(desktop)]
 fn min_size_for(layout: LayoutMode) -> (f64, f64) {
     match layout {
         LayoutMode::Multi => (320.0, 340.0),
@@ -213,6 +356,7 @@ fn min_size_for(layout: LayoutMode) -> (f64, f64) {
     }
 }
 
+#[cfg(desktop)]
 fn is_bounds_visible_on_any_monitor(w: &WebviewWindow, bounds: &WindowBounds) -> bool {
     let Ok(monitors) = w.available_monitors() else {
         return false;
@@ -229,6 +373,7 @@ fn is_bounds_visible_on_any_monitor(w: &WebviewWindow, bounds: &WindowBounds) ->
     })
 }
 
+#[cfg(desktop)]
 fn apply_layout_geometry(w: &WebviewWindow, settings: &AppSettings, layout: LayoutMode) {
     let (min_w, min_h) = min_size_for(layout);
     let _ = w.set_min_size(Some(LogicalSize::new(min_w, min_h)));
@@ -243,6 +388,7 @@ fn apply_layout_geometry(w: &WebviewWindow, settings: &AppSettings, layout: Layo
     let _ = w.set_size(LogicalSize::new(dw, dh));
 }
 
+#[cfg(desktop)]
 fn apply_click_through(app: &AppHandle, state: &Arc<AppState>, locked: bool) -> Result<(), String> {
     if let Some(w) = main_window(app) {
         w.set_ignore_cursor_events(locked)
@@ -263,6 +409,7 @@ fn apply_click_through(app: &AppHandle, state: &Arc<AppState>, locked: bool) -> 
     Ok(())
 }
 
+#[cfg(desktop)]
 fn apply_always_on_top(app: &AppHandle, state: &AppState, pinned: bool) -> Result<(), String> {
     if let Some(w) = main_window(app) {
         w.set_always_on_top(pinned).map_err(|e| e.to_string())?;
@@ -275,26 +422,33 @@ fn apply_always_on_top(app: &AppHandle, state: &AppState, pinned: bool) -> Resul
 }
 
 fn apply_layout(app: &AppHandle, state: &AppState, layout: LayoutMode) -> Result<(), String> {
+    #[allow(unused_variables)]
     let snapshot_settings = {
         let mut s = state.settings.lock().unwrap();
         s.layout = layout;
         s.clone()
     };
     state.save_settings();
-    if let Some(w) = main_window(app) {
-        if !*state.modal_expanded.lock().unwrap() {
-            apply_layout_geometry(&w, &snapshot_settings, layout);
+    #[cfg(desktop)]
+    {
+        if let Some(w) = main_window(app) {
+            if !*state.modal_expanded.lock().unwrap() {
+                apply_layout_geometry(&w, &snapshot_settings, layout);
+            }
         }
+        let _ = rebuild_tray_menu(app, state);
     }
-    let _ = rebuild_tray_menu(app, state);
     push_state(app, state);
     Ok(())
 }
 
+#[cfg(desktop)]
 fn toggle_window_visibility(app: &AppHandle, from_tray: bool) {
     if let Some(w) = main_window(app) {
         let visible = w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false);
-        let in_front = from_tray || w.is_focused().unwrap_or(false) || w.is_always_on_top().unwrap_or(false);
+        let in_front = from_tray
+            || w.is_focused().unwrap_or(false)
+            || w.is_always_on_top().unwrap_or(false);
         if visible && in_front {
             let _ = w.hide();
         } else {
@@ -305,6 +459,7 @@ fn toggle_window_visibility(app: &AppHandle, from_tray: bool) {
     }
 }
 
+#[cfg(desktop)]
 fn open_panel_in_window(app: &AppHandle, state: &Arc<AppState>, event_name: &str) {
     if state.settings.lock().unwrap().click_through {
         let _ = apply_click_through(app, state, false);
@@ -317,6 +472,7 @@ fn open_panel_in_window(app: &AppHandle, state: &Arc<AppState>, event_name: &str
     let _ = app.emit(event_name, ());
 }
 
+#[cfg(desktop)]
 fn register_all_shortcuts(app: &AppHandle, state: &AppState) -> Vec<String> {
     let shortcuts = state.settings.lock().unwrap().shortcuts.clone();
     let _ = app.global_shortcut().unregister_all();
@@ -356,6 +512,44 @@ fn register_all_shortcuts(app: &AppHandle, state: &AppState) -> Vec<String> {
     warnings
 }
 
+#[cfg(desktop)]
+async fn apply_companion_enabled(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    enabled: bool,
+) -> Result<CompanionStatus, String> {
+    let port = {
+        let mut s = state.settings.lock().unwrap();
+        s.companion_enabled = enabled;
+        s.companion_port
+    };
+    state.save_settings();
+
+    let status = if enabled {
+        let app_cb = app.clone();
+        let st_cb = state.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            push_state(&app_cb, &st_cb);
+        });
+        let mut srv = state.companion_srv.lock().await;
+        srv.start(
+            port,
+            state.companion_tx.subscribe(),
+            state.companion_action_tx.clone(),
+            Some(notify),
+        )
+        .await?
+    } else {
+        let mut srv = state.companion_srv.lock().await;
+        srv.stop();
+        srv.status()
+    };
+
+    push_state(app, state);
+    Ok(status)
+}
+
+#[cfg(desktop)]
 fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     let s = state.settings.lock().unwrap().clone();
     let snap = state.latest.borrow().clone();
@@ -520,6 +714,13 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
         &[&lay_single, &lay_compact, &lay_multi],
     )?;
 
+    let companion_item = MenuItem::with_id(
+        app,
+        "open-companion",
+        "手机扫码副屏…",
+        true,
+        None::<&str>,
+    )?;
     let history = MenuItem::with_id(app, "open-history", "听歌历史…", true, None::<&str>)?;
     let prefs = MenuItem::with_id(app, "open-settings", "偏好设置…", true, None::<&str>)?;
     let startup = CheckMenuItem::with_id(
@@ -551,6 +752,7 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
             &click_through,
             &layout_sub,
             &sep3,
+            &companion_item,
             &history,
             &prefs,
             &startup,
@@ -560,6 +762,7 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
     )
 }
 
+#[cfg(desktop)]
 fn rebuild_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
     if let Some(tray) = app.tray_by_id("main") {
         let menu = build_tray_menu(app, state)?;
@@ -568,6 +771,7 @@ fn rebuild_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
 fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
     let menu = build_tray_menu(app, state)?;
     let st = state.clone();
@@ -599,7 +803,8 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
                                 .await;
                             let _ = restart_capture(&app_clone, st_clone, true, true).await;
                         } else {
-                            let _ = restart_capture(&app_clone, st_clone.clone(), false, true).await;
+                            let _ =
+                                restart_capture(&app_clone, st_clone.clone(), false, true).await;
                             let _ = st_clone
                                 .cmd
                                 .send(EngineCommand::SetMonitoringPaused(false))
@@ -637,6 +842,7 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
                 "layout-multi" => {
                     let _ = apply_layout(app, &st, LayoutMode::Multi);
                 }
+                "open-companion" => open_panel_in_window(app, &st, "okaylyric://open-companion"),
                 "open-history" => open_panel_in_window(app, &st, "okaylyric://open-history"),
                 "open-settings" => open_panel_in_window(app, &st, "okaylyric://open-settings"),
                 "autostart" => {
@@ -694,6 +900,76 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
         })
         .build(app)?;
     Ok(())
+}
+
+#[cfg(mobile)]
+fn compute_overlay_payload(
+    snap: &EngineSnapshot,
+    at_pos: f64,
+    show_translation: bool,
+) -> OverlayLyricPayload {
+    let title = snap
+        .track
+        .as_ref()
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+    let artist = snap
+        .track
+        .as_ref()
+        .map(|t| t.artist.clone())
+        .unwrap_or_default();
+    let playing = !snap.monitoring_paused && !snap.playback_paused && snap.rate > 0.0;
+    let state_label = format!("{:?}", snap.state).to_lowercase();
+
+    if let Some(lyrics) = snap.lyrics.as_ref() {
+        let lines = &lyrics.synced;
+        if !lines.is_empty() {
+            let idx = lines.partition_point(|line| line.time <= at_pos);
+            let active = idx.saturating_sub(1);
+            let current_line = if idx > 0 {
+                lines[active].text.clone()
+            } else {
+                lines[0].text.clone()
+            };
+            let translation = if show_translation && idx > 0 {
+                lines[active].translation.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let next_line = if idx > 0 && active + 1 < lines.len() {
+                lines[active + 1].text.clone()
+            } else {
+                String::new()
+            };
+            return OverlayLyricPayload {
+                title,
+                artist,
+                current_line,
+                next_line,
+                translation,
+                playing,
+                state: state_label,
+            };
+        }
+    }
+
+    let current_line = if !title.is_empty() {
+        format!("♪ {title}（暂无同步歌词）")
+    } else if snap.monitoring_paused {
+        "已暂停监听".to_string()
+    } else {
+        "等待播放音乐".to_string()
+    };
+
+    OverlayLyricPayload {
+        title,
+        artist,
+        current_line,
+        next_line: String::new(),
+        translation: String::new(),
+        playing,
+        state: state_label,
+    }
 }
 
 // ---------------- Tauri IPC Commands ----------------
@@ -791,11 +1067,19 @@ fn refresh_audio_devices(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Vec<AudioDeviceInfo> {
-    let list = enumerate_devices();
-    *state.devices.lock().unwrap() = list.clone();
-    let _ = rebuild_tray_menu(&app, &state);
-    push_state(&app, &state);
-    list
+    #[cfg(desktop)]
+    {
+        let list = enumerate_devices();
+        *state.devices.lock().unwrap() = list.clone();
+        let _ = rebuild_tray_menu(&app, &state);
+        push_state(&app, &state);
+        list
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, state);
+        Vec::new()
+    }
 }
 
 #[tauri::command]
@@ -866,7 +1150,15 @@ fn set_always_on_top(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    apply_always_on_top(&app, &state, pinned)
+    #[cfg(desktop)]
+    {
+        apply_always_on_top(&app, &state, pinned)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (pinned, app, state);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -875,7 +1167,24 @@ fn set_click_through(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    apply_click_through(&app, state.inner(), locked)
+    #[cfg(desktop)]
+    {
+        apply_click_through(&app, state.inner(), locked)
+    }
+    #[cfg(mobile)]
+    {
+        state.settings.lock().unwrap().click_through = locked;
+        state.save_settings();
+        let enabled = state.settings.lock().unwrap().mobile_overlay_enabled;
+        if enabled {
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = app_c.mobile_bridge().set_overlay_enabled(true, locked).await;
+            });
+        }
+        push_state(&app, &state);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -884,12 +1193,20 @@ fn set_launch_at_startup(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    autostart::set_autostart(enabled)?;
-    state.settings.lock().unwrap().launch_at_startup = enabled;
-    state.save_settings();
-    let _ = rebuild_tray_menu(&app, &state);
-    push_state(&app, &state);
-    Ok(())
+    #[cfg(desktop)]
+    {
+        autostart::set_autostart(enabled)?;
+        state.settings.lock().unwrap().launch_at_startup = enabled;
+        state.save_settings();
+        let _ = rebuild_tray_menu(&app, &state);
+        push_state(&app, &state);
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (enabled, app, state);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -898,12 +1215,20 @@ fn update_shortcuts(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
-    state.settings.lock().unwrap().shortcuts = shortcuts;
-    state.save_settings();
-    let warnings = register_all_shortcuts(&app, &state);
-    let _ = rebuild_tray_menu(&app, &state);
-    push_state(&app, &state);
-    Ok(warnings)
+    #[cfg(desktop)]
+    {
+        state.settings.lock().unwrap().shortcuts = shortcuts;
+        state.save_settings();
+        let warnings = register_all_shortcuts(&app, &state);
+        let _ = rebuild_tray_menu(&app, &state);
+        push_state(&app, &state);
+        Ok(warnings)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (shortcuts, app, state);
+        Ok(Vec::new())
+    }
 }
 
 #[tauri::command]
@@ -912,19 +1237,122 @@ fn set_modal_expanded(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    *state.modal_expanded.lock().unwrap() = expanded;
-    let s = state.settings.lock().unwrap().clone();
-    if let Some(w) = main_window(&app) {
-        if expanded {
-            if s.layout != LayoutMode::Multi {
-                let _ = w.set_min_size(Some(LogicalSize::new(360.0, 440.0)));
-                let _ = w.set_size(LogicalSize::new(MODAL_EXPANDED_SIZE.0, MODAL_EXPANDED_SIZE.1));
+    #[cfg(desktop)]
+    {
+        *state.modal_expanded.lock().unwrap() = expanded;
+        let s = state.settings.lock().unwrap().clone();
+        if let Some(w) = main_window(&app) {
+            if expanded {
+                if s.layout != LayoutMode::Multi {
+                    let _ = w.set_min_size(Some(LogicalSize::new(360.0, 440.0)));
+                    let _ =
+                        w.set_size(LogicalSize::new(MODAL_EXPANDED_SIZE.0, MODAL_EXPANDED_SIZE.1));
+                }
+            } else {
+                apply_layout_geometry(&w, &s, s.layout);
             }
-        } else {
-            apply_layout_geometry(&w, &s, s.layout);
         }
     }
+    #[cfg(mobile)]
+    {
+        let _ = (expanded, app, state);
+    }
     Ok(())
+}
+
+#[tauri::command]
+fn get_companion_status(state: State<'_, Arc<AppState>>) -> CompanionStatus {
+    #[cfg(desktop)]
+    {
+        state.companion_status.lock().unwrap().clone()
+    }
+    #[cfg(mobile)]
+    {
+        let _ = state;
+        CompanionStatus::default()
+    }
+}
+
+#[tauri::command]
+async fn set_companion_enabled(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CompanionStatus, String> {
+    #[cfg(desktop)]
+    {
+        apply_companion_enabled(&app, state.inner(), enabled).await
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (enabled, app, state);
+        Ok(CompanionStatus::default())
+    }
+}
+
+#[tauri::command]
+async fn refresh_companion_token(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CompanionStatus, String> {
+    #[cfg(desktop)]
+    {
+        apply_companion_enabled(&app, state.inner(), true).await
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, state);
+        Ok(CompanionStatus::default())
+    }
+}
+
+#[tauri::command]
+async fn get_mobile_permissions(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<MobilePermissions, String> {
+    let perms = app.mobile_bridge().get_permissions().await?;
+    *state.mobile_permissions.lock().unwrap() = perms.clone();
+    push_state(&app, &state);
+    Ok(perms)
+}
+
+#[tauri::command]
+async fn request_mobile_permission(
+    kind: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<MobilePermissions, String> {
+    let perms = app.mobile_bridge().request_permission(&kind).await?;
+    *state.mobile_permissions.lock().unwrap() = perms.clone();
+    #[cfg(mobile)]
+    {
+        let paused = state.latest.borrow().monitoring_paused;
+        if (kind == "microphone" || kind == "playback")
+            && perms.microphone == "granted"
+            && !paused
+        {
+            let _ = restart_capture(&app, state.inner().clone(), false, true).await;
+        }
+    }
+    push_state(&app, &state);
+    Ok(perms)
+}
+
+#[tauri::command]
+async fn set_mobile_overlay(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let click_through = state.settings.lock().unwrap().click_through;
+    app.mobile_bridge()
+        .set_overlay_enabled(enabled, click_through)
+        .await?;
+    state.settings.lock().unwrap().mobile_overlay_enabled = enabled;
+    state.save_settings();
+    push_state(&app, &state);
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -949,19 +1377,29 @@ fn clear_lyrics_cache(state: State<'_, Arc<AppState>>) {
 
 #[tauri::command]
 fn open_log_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let _ = std::fs::create_dir_all(&state.paths.log_dir);
-    app.opener()
-        .open_path(state.paths.log_dir.to_string_lossy(), None::<&str>)
-        .map_err(|e| e.to_string())
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = std::fs::create_dir_all(&state.paths.log_dir);
+        app.opener()
+            .open_path(state.paths.log_dir.to_string_lossy(), None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, state);
+        Ok(())
+    }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let paths = AppPaths::resolve();
-    logging::init_rotating_logger(paths.log_file.clone());
-    log::info!("OKayLyric {} 启动", env!("CARGO_PKG_VERSION"));
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_mobile_bridge::init());
 
-    tauri::Builder::default()
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let _ = (args, cwd);
             log::info!("检测到重复启动，唤起已运行实例");
@@ -971,7 +1409,6 @@ pub fn run() {
                 let _ = w.set_focus();
             }
         }))
-        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, sc: &Shortcut, event| {
@@ -1032,59 +1469,108 @@ pub fn run() {
                     }
                 })
                 .build(),
-        )
-        .setup(move |app| {
-            let mut settings = AppSettings::load(&paths.settings_file);
+        );
+
+    let builder = builder.setup(move |app| {
+        let app_data_dir = app.path().app_data_dir().ok();
+        let paths = AppPaths::resolve(app_data_dir);
+        logging::init_rotating_logger(paths.log_file.clone());
+        log::info!(
+            "OKayLyric {} 启动 ({})",
+            env!("CARGO_PKG_VERSION"),
+            current_platform_kind()
+        );
+
+        let mut settings = AppSettings::load(&paths.settings_file);
+        #[cfg(desktop)]
+        {
             settings.launch_at_startup = autostart::is_autostart_enabled();
+        }
 
-            let store = Arc::new(
-                LocalStore::open(&paths.db_file)
-                    .or_else(|err| {
-                        log::error!("打开持久化数据库失败，降级内存存储: {err}");
-                        LocalStore::open_in_memory()
-                    })
-                    .expect("初始化存储"),
-            );
+        let store = Arc::new(
+            LocalStore::open(&paths.db_file)
+                .or_else(|err| {
+                    log::error!("打开持久化数据库失败，降级内存存储: {err}");
+                    LocalStore::open_in_memory()
+                })
+                .expect("初始化存储"),
+        );
 
-            let initial_devices = enumerate_devices();
-            let lyrics_service = Arc::new(MultiSourceLyricsService::new(
-                Some(store.clone()),
-                settings.chinese_lyrics_enabled,
-            ));
+        #[cfg(desktop)]
+        let initial_devices = enumerate_devices();
+        #[cfg(mobile)]
+        let initial_devices = Vec::new();
 
-            let recognizers = RecognizerChain {
-                recognizers: vec![Arc::new(ShazamRecognizer::new())],
-            };
+        let lyrics_service = Arc::new(MultiSourceLyricsService::new(
+            Some(store.clone()),
+            settings.chinese_lyrics_enabled,
+        ));
 
-            let engine = SyncEngine::new(
-                EngineConfig::default(),
-                settings.audio_mode,
-                Arc::new(NoAudio),
-                recognizers,
-                lyrics_service,
-                Some(store.clone()),
-            );
+        let recognizers = RecognizerChain {
+            recognizers: vec![Arc::new(ShazamRecognizer::new())],
+        };
 
-            let (cmd_tx, cmd_rx) = mpsc::channel(32);
-            let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
-            tauri::async_runtime::spawn(engine.run(cmd_rx, snap_tx));
+        #[cfg(mobile)]
+        let external_audio = ExternalAudioHandle::new(16_000, 1, true);
+        #[cfg(mobile)]
+        let initial_source: Arc<dyn AudioSource> = external_audio.source();
+        #[cfg(desktop)]
+        let initial_source: Arc<dyn AudioSource> = Arc::new(NoAudio);
 
-            let state = Arc::new(AppState {
-                cmd: cmd_tx.clone(),
-                capture: Mutex::new(None),
-                settings: Mutex::new(settings.clone()),
-                paths,
-                store,
-                latest: snap_rx.clone(),
-                palette: Mutex::new(None),
-                devices: Mutex::new(initial_devices),
-                shortcut_map: Mutex::new(HashMap::new()),
-                modal_expanded: Mutex::new(false),
-                toast_text: Mutex::new(None),
-            });
-            app.manage(state.clone());
+        let engine = SyncEngine::new(
+            EngineConfig::default(),
+            settings.audio_mode,
+            initial_source,
+            recognizers,
+            lyrics_service,
+            Some(store.clone()),
+        );
 
-            // 单次启动音频采集并绑定设备热插拔回调
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        tauri::async_runtime::spawn(engine.run(cmd_rx, snap_tx));
+
+        #[cfg(desktop)]
+        let companion_srv = CompanionServer::new();
+        #[cfg(desktop)]
+        let companion_status = companion_srv.status_handle();
+        #[cfg(desktop)]
+        let (companion_tx, _) = watch::channel(String::new());
+        #[cfg(desktop)]
+        let (companion_action_tx, mut companion_action_rx) = mpsc::unbounded_channel();
+
+        let state = Arc::new(AppState {
+            cmd: cmd_tx.clone(),
+            #[cfg(desktop)]
+            capture: Mutex::new(None),
+            #[cfg(mobile)]
+            external_audio: external_audio.clone(),
+            settings: Mutex::new(settings.clone()),
+            paths,
+            store,
+            latest: snap_rx.clone(),
+            palette: Mutex::new(None),
+            devices: Mutex::new(initial_devices),
+            #[cfg(desktop)]
+            shortcut_map: Mutex::new(HashMap::new()),
+            #[cfg(desktop)]
+            modal_expanded: Mutex::new(false),
+            toast_text: Mutex::new(None),
+            #[cfg(desktop)]
+            companion_srv: tokio::sync::Mutex::new(companion_srv),
+            #[cfg(desktop)]
+            companion_status,
+            #[cfg(desktop)]
+            companion_tx,
+            #[cfg(desktop)]
+            companion_action_tx,
+            mobile_permissions: Mutex::new(MobilePermissions::default()),
+        });
+        app.manage(state.clone());
+
+        #[cfg(desktop)]
+        {
+            // 启动桌面音频采集并绑定设备热插拔回调
             let app_hot = app.handle().clone();
             let st_hot = state.clone();
             tauri::async_runtime::spawn(async move {
@@ -1092,55 +1578,174 @@ pub fn run() {
             });
 
             // 启动 Windows SMTC 监听线程
-            let smtc_tx = cmd_tx;
+            let smtc_tx = cmd_tx.clone();
             let stop_smtc = watch_media_session(move |info| {
                 let _ = smtc_tx.blocking_send(EngineCommand::MediaSession(info));
             });
             app.manage(SmtcWatchHolder(Mutex::new(Some(stop_smtc))));
 
-            // 监听引擎快照，提取封面主色并推送给前端
-            let handle = app.handle().clone();
-            let st_watch = state.clone();
-            let mut rx = snap_rx;
+            // 若上次开启了局域网手机副屏则自动恢复
+            if settings.companion_enabled {
+                let app_comp = app.handle().clone();
+                let st_comp = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = apply_companion_enabled(&app_comp, &st_comp, true).await {
+                        log::warn!("自动启动局域网无线副屏失败: {err}");
+                    }
+                });
+            }
+
+            // 处理手机副屏发回的远程控制动作
+            let app_act = app.handle().clone();
+            let st_act = state.clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_cover: Option<String> = None;
-                let mut last_paused = false;
-                let http = reqwest::Client::new();
-                while rx.changed().await.is_ok() {
-                    let snap = rx.borrow_and_update().clone();
-                    if snap.monitoring_paused != last_paused {
-                        last_paused = snap.monitoring_paused;
-                        let _ = rebuild_tray_menu(&handle, &st_watch);
-                    }
-                    let cover = snap.track.as_ref().and_then(|t| t.cover_url.clone());
-                    if cover != last_cover {
-                        last_cover = cover.clone();
-                        *st_watch.palette.lock().unwrap() = None;
-                        if let Some(url) = cover {
-                            let h2 = handle.clone();
-                            let s2 = st_watch.clone();
-                            let client = http.clone();
-                            tauri::async_runtime::spawn(async move {
-                                if let Some(pal) = palette::extract_from_url(&client, &url).await {
-                                    let still_same = s2
-                                        .latest
-                                        .borrow()
-                                        .track
-                                        .as_ref()
-                                        .and_then(|t| t.cover_url.clone())
-                                        == Some(url);
-                                    if still_same {
-                                        *s2.palette.lock().unwrap() = Some(pal);
-                                        push_state(&h2, &s2);
-                                    }
-                                }
-                            });
+                while let Some(act) = companion_action_rx.recv().await {
+                    match act.action.as_str() {
+                        "togglePause" => {
+                            let next = !st_act.latest.borrow().monitoring_paused;
+                            if next {
+                                let _ = st_act
+                                    .cmd
+                                    .send(EngineCommand::SetMonitoringPaused(true))
+                                    .await;
+                                let _ = restart_capture(&app_act, st_act.clone(), true, true).await;
+                            } else {
+                                let _ =
+                                    restart_capture(&app_act, st_act.clone(), false, true).await;
+                                let _ = st_act
+                                    .cmd
+                                    .send(EngineCommand::SetMonitoringPaused(false))
+                                    .await;
+                            }
                         }
+                        "retry" => {
+                            let _ = st_act.cmd.send(EngineCommand::RetryNow).await;
+                        }
+                        "adjustOffset" => {
+                            let delta = act.delta_ms.clamp(-2000, 2000);
+                            let _ = st_act.cmd.send(EngineCommand::AdjustOffsetMs(delta)).await;
+                        }
+                        "resetOffset" => {
+                            let _ = st_act.cmd.send(EngineCommand::ResetOffset).await;
+                        }
+                        _ => {}
                     }
-                    push_state(&handle, &st_watch);
                 }
             });
+        }
 
+        #[cfg(mobile)]
+        {
+            // 绑定移动端原生音频通道与媒体会话，查询权限并在授权后自动开始监听
+            let app_mob = app.handle().clone();
+            let st_mob = state.clone();
+            let ext_audio = external_audio;
+            let media_tx = cmd_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                let on_media: Arc<dyn Fn(Option<audio_capture::MediaSessionInfo>) + Send + Sync> =
+                    Arc::new(move |info| {
+                        let _ = media_tx.try_send(EngineCommand::MediaSession(info));
+                    });
+                if let Err(err) = app_mob
+                    .mobile_bridge()
+                    .attach_stream(ext_audio, on_media)
+                    .await
+                {
+                    log::error!("绑定移动端音频通道失败: {err}");
+                }
+                if let Ok(perms) = app_mob.mobile_bridge().get_permissions().await {
+                    *st_mob.mobile_permissions.lock().unwrap() = perms.clone();
+                    push_state(&app_mob, &st_mob);
+                }
+                let _ = restart_capture(&app_mob, st_mob.clone(), false, false).await;
+            });
+
+            // 移动端原生悬浮窗 / 画中画歌词定时同步（不依赖前台界面渲染）
+            let app_ov = app.handle().clone();
+            let st_ov = state.clone();
+            let mut rx_ov = snap_rx.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut anchor_snap = rx_ov.borrow().clone();
+                let mut anchor_at = Instant::now();
+                let mut last_sent = OverlayLyricPayload::default();
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        changed = rx_ov.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            anchor_snap = rx_ov.borrow_and_update().clone();
+                            anchor_at = Instant::now();
+                        }
+                        _ = ticker.tick() => {}
+                    }
+                    let (overlay_on, show_trans) = {
+                        let s = st_ov.settings.lock().unwrap();
+                        (s.mobile_overlay_enabled, s.show_translation)
+                    };
+                    if !overlay_on {
+                        continue;
+                    }
+                    let pos = anchor_snap.position_secs.unwrap_or(0.0)
+                        + anchor_snap.rate * anchor_at.elapsed().as_secs_f64();
+                    let payload = compute_overlay_payload(&anchor_snap, pos.max(0.0), show_trans);
+                    if payload != last_sent {
+                        if app_ov.mobile_bridge().update_overlay_lyric(&payload).await.is_ok() {
+                            last_sent = payload;
+                        }
+                    }
+                }
+            });
+        }
+
+        // 监听引擎快照，提取封面主色并推送给前端与无线副屏
+        let handle = app.handle().clone();
+        let st_watch = state.clone();
+        let mut rx = snap_rx;
+        tauri::async_runtime::spawn(async move {
+            let mut last_cover: Option<String> = None;
+            #[cfg(desktop)]
+            let mut last_paused = false;
+            let http = reqwest::Client::new();
+            while rx.changed().await.is_ok() {
+                let snap = rx.borrow_and_update().clone();
+                #[cfg(desktop)]
+                if snap.monitoring_paused != last_paused {
+                    last_paused = snap.monitoring_paused;
+                    let _ = rebuild_tray_menu(&handle, &st_watch);
+                }
+                let cover = snap.track.as_ref().and_then(|t| t.cover_url.clone());
+                if cover != last_cover {
+                    last_cover = cover.clone();
+                    *st_watch.palette.lock().unwrap() = None;
+                    if let Some(url) = cover {
+                        let h2 = handle.clone();
+                        let s2 = st_watch.clone();
+                        let client = http.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(pal) = palette::extract_from_url(&client, &url).await {
+                                let still_same = s2
+                                    .latest
+                                    .borrow()
+                                    .track
+                                    .as_ref()
+                                    .and_then(|t| t.cover_url.clone())
+                                    == Some(url);
+                                if still_same {
+                                    *s2.palette.lock().unwrap() = Some(pal);
+                                    push_state(&h2, &s2);
+                                }
+                            }
+                        });
+                    }
+                }
+                push_state(&handle, &st_watch);
+            }
+        });
+
+        #[cfg(desktop)]
+        {
             setup_tray(app.handle(), &state)?;
             let _ = register_all_shortcuts(app.handle(), &state);
 
@@ -1151,44 +1756,49 @@ pub fn run() {
                     let _ = w.set_ignore_cursor_events(true);
                 }
             }
+        }
 
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            let Some(state) = window.app_handle().try_state::<Arc<AppState>>() else {
-                return;
-            };
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    // 关闭按钮隐藏至托盘，保持后台持续识曲
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    if *state.modal_expanded.lock().unwrap() {
-                        return;
-                    }
-                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
-                        if size.width >= 200 && size.height >= 60 {
-                            let mut s = state.settings.lock().unwrap();
-                            let layout = s.layout;
-                            s.set_bounds_for(
-                                layout,
-                                WindowBounds {
-                                    x: pos.x,
-                                    y: pos.y,
-                                    width: size.width,
-                                    height: size.height,
-                                },
-                            );
-                            drop(s);
-                            state.save_settings();
-                        }
-                    }
-                }
-                _ => {}
+        Ok(())
+    });
+
+    #[cfg(desktop)]
+    let builder = builder.on_window_event(|window, event| {
+        let Some(state) = window.app_handle().try_state::<Arc<AppState>>() else {
+            return;
+        };
+        match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                // 关闭按钮隐藏至托盘，保持后台持续识曲
+                api.prevent_close();
+                let _ = window.hide();
             }
-        })
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                if *state.modal_expanded.lock().unwrap() {
+                    return;
+                }
+                if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+                    if size.width >= 200 && size.height >= 60 {
+                        let mut s = state.settings.lock().unwrap();
+                        let layout = s.layout;
+                        s.set_bounds_for(
+                            layout,
+                            WindowBounds {
+                                x: pos.x,
+                                y: pos.y,
+                                width: size.width,
+                                height: size.height,
+                            },
+                        );
+                        drop(s);
+                        state.save_settings();
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_ui_state,
             toggle_monitoring_paused,
@@ -1207,6 +1817,12 @@ pub fn run() {
             set_launch_at_startup,
             update_shortcuts,
             set_modal_expanded,
+            get_companion_status,
+            set_companion_enabled,
+            refresh_companion_token,
+            get_mobile_permissions,
+            request_mobile_permission,
+            set_mobile_overlay,
             list_history,
             delete_history_item,
             clear_history,

@@ -1,0 +1,626 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="OKayLyric" />
+    <meta name="theme-color" content="#1c1020" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>OKayLyric 无线副屏</title>
+    <style>
+      :root {
+        --ink: #ffffff;
+        --ink-2: rgba(255, 255, 255, 0.66);
+        --ink-3: rgba(255, 255, 255, 0.36);
+        --c1: #e0566f;
+        --c2: #6a2f7a;
+        --c3: #f0a35e;
+        --base: #1c1020;
+        --ctrl-bg: rgba(16, 12, 22, 0.56);
+        --font: "HarmonyOS Sans SC", -apple-system, "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+        --mono: "Cascadia Mono", ui-monospace, "SF Mono", Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--base);
+        color: var(--ink);
+        font-family: var(--font);
+        user-select: none;
+      }
+      body.light {
+        --ink: #16141d;
+        --ink-2: rgba(22, 20, 29, 0.66);
+        --ink-3: rgba(22, 20, 29, 0.34);
+        --base: #f4f3f8;
+        --ctrl-bg: rgba(255, 255, 255, 0.78);
+      }
+      .bg {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      .glow {
+        position: absolute;
+        inset: -30%;
+        filter: blur(72px) saturate(1.25);
+        opacity: 0.8;
+      }
+      body.light .glow {
+        opacity: 0.25;
+      }
+      .glow i {
+        position: absolute;
+        width: 72%;
+        height: 72%;
+        border-radius: 50%;
+        mix-blend-mode: screen;
+        transition: background 2.4s ease;
+      }
+      .glow i:nth-child(1) {
+        background: var(--c1);
+        left: 0;
+        top: 4%;
+        animation: drift1 36s ease-in-out infinite alternate;
+      }
+      .glow i:nth-child(2) {
+        background: var(--c2);
+        right: 0;
+        bottom: 0;
+        animation: drift2 44s ease-in-out infinite alternate;
+      }
+      .glow i:nth-child(3) {
+        background: var(--c3);
+        left: 30%;
+        top: 34%;
+        width: 48%;
+        height: 48%;
+        opacity: 0.52;
+        animation: drift3 50s ease-in-out infinite alternate;
+      }
+      .veil {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(180deg, rgba(10, 4, 12, 0.22), rgba(10, 4, 12, 0.56));
+      }
+      body.light .veil {
+        background: linear-gradient(180deg, rgba(255, 255, 255, 0.45), rgba(242, 240, 248, 0.68));
+      }
+      @keyframes drift1 {
+        to {
+          transform: translate(14%, 10%) scale(1.08);
+        }
+      }
+      @keyframes drift2 {
+        to {
+          transform: translate(-14%, -10%) scale(0.92);
+        }
+      }
+      @keyframes drift3 {
+        to {
+          transform: translate(-16%, 14%) scale(1.16);
+        }
+      }
+
+      .app {
+        position: relative;
+        z-index: 2;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+        padding-left: env(safe-area-inset-left);
+        padding-right: env(safe-area-inset-right);
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 14px 20px 6px;
+        min-height: 54px;
+      }
+      .now {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex: none;
+        background: rgba(255, 255, 255, 0.45);
+      }
+      .dot.synced {
+        background: #4ade80;
+        box-shadow: 0 0 8px rgba(74, 222, 128, 0.7);
+      }
+      .dot.busy {
+        background: #fbbf24;
+      }
+      .dot.offline {
+        background: #f87171;
+      }
+      .cover {
+        width: 34px;
+        height: 34px;
+        border-radius: 7px;
+        object-fit: cover;
+        flex: none;
+        display: none;
+      }
+      .meta {
+        min-width: 0;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 700;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .artist {
+        font-size: 12.5px;
+        color: var(--ink-2);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .conn {
+        font-size: 11.5px;
+        color: var(--ink-2);
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--ctrl-bg);
+        flex: none;
+      }
+
+      .stage {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+        -webkit-mask: linear-gradient(transparent, #000 13%, #000 78%, transparent);
+        mask: linear-gradient(transparent, #000 13%, #000 78%, transparent);
+      }
+      .track {
+        padding: 0 26px;
+        transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+        will-change: transform;
+      }
+      .line {
+        padding: 10px 0;
+        transform-origin: left center;
+        opacity: calc(0.42 - var(--d, 2) * 0.055);
+        filter: blur(calc(var(--d, 2) * 0.45px));
+        transition: opacity 0.45s ease, filter 0.45s ease, transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .line.past {
+        opacity: calc(0.3 - var(--d, 2) * 0.045);
+      }
+      .line.on {
+        opacity: 1;
+        filter: none;
+        transform: scale(1.03);
+      }
+      .main-text {
+        margin: 0;
+        font-size: clamp(24px, 6.2vw, 38px);
+        line-height: 1.26;
+        font-weight: 700;
+        letter-spacing: -0.012em;
+        overflow-wrap: anywhere;
+      }
+      .trans-text {
+        margin: 4px 0 0;
+        font-size: clamp(13px, 3.4vw, 20px);
+        line-height: 1.38;
+        font-weight: 500;
+        color: var(--ink-2);
+      }
+      .word {
+        background-image: linear-gradient(
+          90deg,
+          var(--ink) 0%,
+          var(--ink) var(--w, 0%),
+          var(--ink-3) var(--w, 0%),
+          var(--ink-3) 100%
+        );
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        -webkit-text-fill-color: transparent;
+      }
+
+      .center {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        align-items: center;
+        text-align: center;
+        padding: 0 28px;
+        gap: 8px;
+      }
+      .lead {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 700;
+      }
+      .sub {
+        margin: 0;
+        font-size: 14px;
+        color: var(--ink-2);
+        max-width: 30ch;
+        line-height: 1.5;
+      }
+
+      footer {
+        position: fixed;
+        left: 14px;
+        right: 14px;
+        bottom: calc(14px + env(safe-area-inset-bottom));
+        z-index: 6;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        opacity: 0;
+        transform: translateY(10px);
+        pointer-events: none;
+        transition: opacity 0.24s ease, transform 0.24s ease;
+      }
+      body.controls-open footer {
+        opacity: 1;
+        transform: none;
+        pointer-events: auto;
+      }
+      footer button {
+        border: 0;
+        height: 34px;
+        padding: 0 11px;
+        border-radius: 999px;
+        background: var(--ctrl-bg);
+        color: var(--ink);
+        font-size: 12.5px;
+        font-weight: 600;
+        backdrop-filter: blur(12px);
+        cursor: pointer;
+      }
+      footer .nudge {
+        display: inline-flex;
+        align-items: center;
+        height: 34px;
+        border-radius: 999px;
+        background: var(--ctrl-bg);
+        backdrop-filter: blur(12px);
+        font-family: var(--mono);
+      }
+      footer .nudge button {
+        background: none;
+        backdrop-filter: none;
+        padding: 0 8px;
+      }
+      footer .nudge .nudge-val {
+        min-width: 48px;
+        padding: 0 4px;
+        color: var(--ink-2);
+        font-size: 12px;
+      }
+
+      @media (orientation: landscape) and (max-height: 520px) {
+        header {
+          padding: 8px 20px 2px;
+          min-height: 42px;
+        }
+        .main-text {
+          font-size: clamp(26px, 4.6vw, 40px);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="bg" aria-hidden="true">
+      <div class="glow"><i></i><i></i><i></i></div>
+      <div class="veil"></div>
+    </div>
+
+    <div class="app" id="appRoot">
+      <header>
+        <div class="now">
+          <span class="dot" id="statusDot"></span>
+          <img class="cover" id="coverImg" alt="" />
+          <div class="meta">
+            <div class="title" id="songTitle">OKayLyric 无线副屏</div>
+            <div class="artist" id="songArtist">正在连接桌面端…</div>
+          </div>
+        </div>
+        <span class="conn" id="connBadge">连接中</span>
+      </header>
+
+      <section class="stage" id="stage">
+        <div class="track" id="lyricTrack"></div>
+        <div class="center" id="emptyState">
+          <p class="lead" id="emptyLead">等待播放音乐</p>
+          <p class="sub" id="emptySub">电脑端播放任意音乐或视频背景声，手机屏幕将实时同步滚动歌词</p>
+        </div>
+      </section>
+    </div>
+
+    <footer id="controlBar">
+      <button id="btnPause">暂停</button>
+      <button id="btnRetry">重识</button>
+      <div class="nudge">
+        <button id="btnMinus" aria-label="延迟 0.1 秒">−</button>
+        <button class="nudge-val" id="btnOffset" title="点击归零">0.0s</button>
+        <button id="btnPlus" aria-label="提前 0.1 秒">+</button>
+      </div>
+      <button id="btnTrans">双语</button>
+      <button id="btnTheme">风格</button>
+    </footer>
+
+    <script>
+      const params = new URLSearchParams(location.search);
+      const token = params.get("token") || "";
+      let state = null;
+      let base = { pos: 0, t: 0, rate: 0 };
+      let showTrans = true;
+      let lastContentRev = -1;
+      let hideTimer = null;
+      let wakeLock = null;
+
+      const stage = document.getElementById("stage");
+      const trackEl = document.getElementById("lyricTrack");
+      const emptyEl = document.getElementById("emptyState");
+      const emptyLead = document.getElementById("emptyLead");
+      const emptySub = document.getElementById("emptySub");
+      const statusDot = document.getElementById("statusDot");
+      const coverImg = document.getElementById("coverImg");
+      const songTitle = document.getElementById("songTitle");
+      const songArtist = document.getElementById("songArtist");
+      const connBadge = document.getElementById("connBadge");
+      const btnPause = document.getElementById("btnPause");
+      const btnOffset = document.getElementById("btnOffset");
+
+      async function keepAwake() {
+        try {
+          if ("wakeLock" in navigator && !wakeLock) {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeLock.addEventListener("release", () => { wakeLock = null; });
+          }
+        } catch {}
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") keepAwake();
+      });
+
+      function revealControls() {
+        keepAwake();
+        document.body.classList.add("controls-open");
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          document.body.classList.remove("controls-open");
+        }, 3600);
+      }
+      document.getElementById("appRoot").addEventListener("click", revealControls);
+
+      async function sendAction(action, deltaMs = 0) {
+        revealControls();
+        try {
+          await fetch("/api/action", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Pairing-Token": token,
+            },
+            body: JSON.stringify({ action, deltaMs, token }),
+          });
+        } catch {}
+      }
+
+      document.getElementById("btnPause").onclick = () => sendAction("togglePause");
+      document.getElementById("btnRetry").onclick = () => sendAction("retry");
+      document.getElementById("btnMinus").onclick = () => sendAction("adjustOffset", -100);
+      document.getElementById("btnPlus").onclick = () => sendAction("adjustOffset", 100);
+      document.getElementById("btnOffset").onclick = () => sendAction("resetOffset");
+      document.getElementById("btnTrans").onclick = () => {
+        showTrans = !showTrans;
+        lastContentRev = -1;
+        renderLines();
+        revealControls();
+      };
+      document.getElementById("btnTheme").onclick = () => {
+        document.body.classList.toggle("light");
+        revealControls();
+      };
+
+      function fmtOffset(ms) {
+        if (!ms) return "0.0s";
+        return `${ms > 0 ? "+" : "−"}${(Math.abs(ms) / 1000).toFixed(1)}s`;
+      }
+
+      function applyPalette(colors) {
+        const root = document.documentElement.style;
+        if (colors && colors.length >= 3) {
+          root.setProperty("--c1", colors[0]);
+          root.setProperty("--c2", colors[1]);
+          root.setProperty("--c3", colors[2]);
+        } else {
+          root.setProperty("--c1", "#e0566f");
+          root.setProperty("--c2", "#6a2f7a");
+          root.setProperty("--c3", "#f0a35e");
+        }
+      }
+
+      function renderLines() {
+        const lines = state?.lyrics?.synced || [];
+        const hasTrack = !!(state?.track && (state.state === "synced" || state.state === "resyncing"));
+        if (!hasTrack || !lines.length) {
+          trackEl.innerHTML = "";
+          emptyEl.style.display = "flex";
+          if (hasTrack && !state.lyricsLoading) {
+            emptyLead.textContent = `♪ ${state.track.title}${state.track.artist ? " - " + state.track.artist : ""}`;
+            emptySub.textContent = "暂无同步歌词，将在切歌后自动切换";
+          } else if (state?.monitoringPaused) {
+            emptyLead.textContent = "已暂停监听";
+            emptySub.textContent = "轻触屏幕点击「恢复」可继续实时识曲";
+          } else if (state?.state === "recognizing") {
+            emptyLead.textContent = "正在识别曲目…";
+            emptySub.textContent = "请稍候片刻";
+          } else if (state?.state === "listening") {
+            emptyLead.textContent = "正在监听音频…";
+            emptySub.textContent = "电脑端正在分析声音特征";
+          } else {
+            emptyLead.textContent = "等待播放音乐";
+            emptySub.textContent = "电脑端播放任意音乐或视频背景声，手机屏幕将实时同步滚动歌词";
+          }
+          return;
+        }
+        emptyEl.style.display = "none";
+        trackEl.innerHTML = "";
+        lines.forEach((line, idx) => {
+          const wrap = document.createElement("div");
+          wrap.className = "line";
+          wrap.dataset.idx = String(idx);
+          const main = document.createElement("p");
+          main.className = "main-text";
+          if (line.words && line.words.length > 0) {
+            line.words.forEach((w, wi) => {
+              const sp = document.createElement("span");
+              sp.className = "word";
+              sp.dataset.widx = String(wi);
+              sp.textContent = w.text;
+              main.appendChild(sp);
+            });
+          } else {
+            main.textContent = line.text || "\u00a0";
+          }
+          wrap.appendChild(main);
+          if (showTrans && line.translation) {
+            const tr = document.createElement("p");
+            tr.className = "trans-text";
+            tr.textContent = line.translation;
+            wrap.appendChild(tr);
+          }
+          trackEl.appendChild(wrap);
+        });
+      }
+
+      function onPayload(next) {
+        state = next;
+        if (next.positionSecs != null) {
+          base = { pos: next.positionSecs, t: performance.now(), rate: next.rate || 0 };
+        }
+        applyPalette(next.palette?.colors);
+        btnPause.textContent = next.monitoringPaused ? "恢复" : "暂停";
+        btnOffset.textContent = fmtOffset(next.manualOffsetMs || 0);
+
+        statusDot.className = "dot " + (
+          next.state === "synced" ? "synced" :
+          next.state === "recognizing" || next.state === "listening" || next.state === "resyncing" ? "busy" : ""
+        );
+
+        if (next.track) {
+          songTitle.textContent = next.track.title;
+          songArtist.textContent = next.track.artist || "";
+          if (next.track.coverUrl) {
+            coverImg.src = next.track.coverUrl;
+            coverImg.style.display = "block";
+          } else {
+            coverImg.style.display = "none";
+          }
+        } else {
+          songTitle.textContent = "OKayLyric 无线副屏";
+          songArtist.textContent = next.monitoringPaused ? "监听已暂停" : "等待播放";
+          coverImg.style.display = "none";
+        }
+
+        const key = `${next.contentRev}:${next.state}:${next.lyricsLoading}:${next.monitoringPaused}`;
+        if (key !== lastContentRev) {
+          lastContentRev = key;
+          renderLines();
+        }
+      }
+
+      function tick(now) {
+        if (state && state.lyrics?.synced?.length) {
+          const pos = Math.max(0, base.pos + (base.rate * (now - base.t)) / 1000);
+          const lines = state.lyrics.synced;
+          let lo = 0, hi = lines.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (lines[mid].time <= pos) lo = mid + 1;
+            else hi = mid;
+          }
+          const activeIdx = Math.max(0, lo - 1);
+          const nodes = trackEl.children;
+          for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            const dist = Math.min(5, Math.abs(i - activeIdx));
+            el.style.setProperty("--d", String(dist));
+            el.classList.toggle("on", i === activeIdx && lo > 0);
+            el.classList.toggle("past", i < activeIdx);
+            if (i === activeIdx && lines[i].words && lines[i].words.length > 0) {
+              const spans = el.querySelectorAll(".word");
+              lines[i].words.forEach((w, wi) => {
+                const sp = spans[wi];
+                if (!sp) return;
+                let pct = 0;
+                if (pos >= w.end) pct = 100;
+                else if (pos > w.start) pct = ((pos - w.start) / Math.max(0.03, w.end - w.start)) * 100;
+                sp.style.setProperty("--w", pct.toFixed(1) + "%");
+              });
+            }
+          }
+          const targetEl = nodes[activeIdx];
+          if (targetEl) {
+            const center = targetEl.offsetTop + targetEl.offsetHeight / 2;
+            const shift = stage.clientHeight * 0.42 - center;
+            trackEl.style.transform = `translateY(${shift}px)`;
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+
+      function connectSse() {
+        connBadge.textContent = "连接中";
+        const es = new EventSource(`/events?token=${encodeURIComponent(token)}`);
+        es.onopen = () => {
+          connBadge.textContent = "已同步";
+        };
+        es.onmessage = (ev) => {
+          try {
+            onPayload(JSON.parse(ev.data));
+          } catch {}
+        };
+        es.onerror = () => {
+          connBadge.textContent = "重连中";
+          statusDot.className = "dot offline";
+        };
+      }
+      connectSse();
+    </script>
+  </body>
+</html>

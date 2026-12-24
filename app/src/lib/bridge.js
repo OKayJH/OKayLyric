@@ -1,4 +1,4 @@
-// 前后端通信封装：在 Tauri 桌面环境中走原生 IPC，在独立预览模式下提供静态预览数据便于界面核验。
+// 前后端通信封装：在原生桌面/移动壳中走 IPC，在独立预览模式下提供静态预览数据便于界面核验。
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -26,6 +26,17 @@ export async function onOpenSettings(cb) {
     return listen("okaylyric://open-settings", () => cb());
   }
   if (new URLSearchParams(location.search).has("settings")) {
+    setTimeout(cb, 20);
+  }
+  return () => {};
+}
+
+export async function onOpenCompanion(cb) {
+  if (inTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen("okaylyric://open-companion", () => cb());
+  }
+  if (new URLSearchParams(location.search).has("companion")) {
     setTimeout(cb, 20);
   }
   return () => {};
@@ -67,7 +78,9 @@ export async function copyToClipboard(text) {
   }
 }
 
-// 浏览器预览测试数据（非 Tauri 环境使用）
+const DEMO_QR_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 29 29" width="180" height="180"><rect width="29" height="29" fill="#ffffff"/><path fill="#16141d" d="M2 2h7v7H2zm1 1v5h5V3zm1 1h3v3H4zm16-2h7v7h-7zm1 1v5h5V3zm1 1h3v3h-3zM2 20h7v7H2zm1 1v5h5v-5zm1 1h3v3H4zm8-19h2v2h-2zm3 0h2v4h-2zm-3 4h2v2h-2zm4 2h2v2h-2zm-6 2h3v2h-3zm5 1h4v2h-4zm-9 2h3v2H6zm5 0h2v3h-2zm4 1h3v2h-3zm5 0h4v2h-4zm-14 3h2v3h-2zm4 1h4v2h-4zm6 0h2v4h-2zm4 1h3v2h-3zm-12 3h3v2h-3zm5 1h2v3h-2zm4 0h4v2h-4zm5 1h2v3h-2zm-7 2h3v2h-3z"/></svg>';
+
 const DEMO_LINES = [
   {
     time: 8.0,
@@ -199,6 +212,24 @@ const previewHarness = {
     notFoundHint: false,
     notice: null,
     contentRev: 1,
+    platformKind: "windows",
+    companion: {
+      running: true,
+      url: "http://192.168.1.28:18765/?token=9f2a4c8e1b0d",
+      token: "9f2a4c8e1b0d",
+      port: 18765,
+      qrSvg: DEMO_QR_SVG,
+      clientCount: 1,
+    },
+    mobilePermissions: {
+      microphone: "granted",
+      overlay: "granted",
+      mediaListener: "prompt",
+      appleMusic: "unsupported",
+      playbackCaptureSupported: true,
+      playbackCaptureGranted: false,
+      pipSupported: false,
+    },
     settings: {
       audioMode: "auto",
       playbackDeviceId: null,
@@ -213,6 +244,9 @@ const previewHarness = {
       alwaysOnTop: true,
       clickThrough: false,
       launchAtStartup: false,
+      companionEnabled: true,
+      companionPort: 18765,
+      mobileOverlayEnabled: false,
       shortcuts: {
         toggleWindow: "Ctrl+Alt+L",
         togglePause: "Ctrl+Alt+P",
@@ -236,6 +270,33 @@ const previewHarness = {
     if (q.get("layout")) this.state.settings.layout = q.get("layout");
     if (q.get("theme")) this.state.settings.theme = q.get("theme");
     if (q.get("state")) this.state.state = q.get("state");
+    if (q.get("platform")) {
+      const p = q.get("platform");
+      this.state.platformKind = p;
+      if (p === "android") {
+        this.state.activeDeviceName = "手机麦克风";
+        this.state.mobilePermissions = {
+          microphone: "granted",
+          overlay: "granted",
+          mediaListener: "prompt",
+          appleMusic: "unsupported",
+          playbackCaptureSupported: true,
+          playbackCaptureGranted: false,
+          pipSupported: false,
+        };
+      } else if (p === "ios") {
+        this.state.activeDeviceName = "iPhone 麦克风";
+        this.state.mobilePermissions = {
+          microphone: "granted",
+          overlay: "granted",
+          mediaListener: "unsupported",
+          appleMusic: "prompt",
+          playbackCaptureSupported: false,
+          playbackCaptureGranted: false,
+          pipSupported: true,
+        };
+      }
+    }
     if (q.get("nolyrics") === "1") {
       this.state.lyrics = { synced: [], plain: null, instrumental: false, hasWordTiming: false, hasTranslation: false, source: "" };
     }
@@ -298,6 +359,39 @@ const previewHarness = {
     if (cmd === "set_click_through") {
       this.state.settings.clickThrough = args.locked;
       this.emit();
+    }
+    if (cmd === "set_companion_enabled") {
+      this.state.settings.companionEnabled = args.enabled;
+      this.state.companion.running = args.enabled;
+      this.emit();
+      return structuredClone(this.state.companion);
+    }
+    if (cmd === "refresh_companion_token") {
+      const nextTok = Math.random().toString(16).slice(2, 14);
+      this.state.companion.token = nextTok;
+      this.state.companion.url = `http://192.168.1.28:18765/?token=${nextTok}`;
+      this.emit();
+      return structuredClone(this.state.companion);
+    }
+    if (cmd === "get_companion_status") {
+      return structuredClone(this.state.companion);
+    }
+    if (cmd === "get_mobile_permissions") {
+      return structuredClone(this.state.mobilePermissions);
+    }
+    if (cmd === "request_mobile_permission") {
+      if (args.kind === "microphone") this.state.mobilePermissions.microphone = "granted";
+      if (args.kind === "overlay") this.state.mobilePermissions.overlay = "granted";
+      if (args.kind === "mediaListener") this.state.mobilePermissions.mediaListener = "granted";
+      if (args.kind === "appleMusic") this.state.mobilePermissions.appleMusic = "granted";
+      if (args.kind === "playback") this.state.mobilePermissions.playbackCaptureGranted = true;
+      this.emit();
+      return structuredClone(this.state.mobilePermissions);
+    }
+    if (cmd === "set_mobile_overlay") {
+      this.state.settings.mobileOverlayEnabled = args.enabled;
+      this.emit();
+      return args.enabled;
     }
     if (cmd === "update_shortcuts") {
       this.state.settings.shortcuts = args.shortcuts;

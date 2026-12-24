@@ -130,7 +130,7 @@
     z-index: 20;
     display: flex;
     flex-direction: column;
-    padding: 18px 18px 14px;
+    padding: calc(18px + env(safe-area-inset-top)) 18px calc(14px + env(safe-area-inset-bottom));
     background: var(--sheet-bg);
     border-radius: inherit;
     color: var(--ink);
