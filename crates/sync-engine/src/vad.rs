@@ -1,10 +1,12 @@
-//! 本地音频活跃度检测（VAD）与短时能量突变检测。
+//! 本地音频活跃度检测（VAD）与短时能量突变/骤降检测。
 
-/// 滑动窗口音频活跃度检测器，区分有效音乐播放、静音以及能量突变切歌信号。
+/// 滑动窗口音频活跃度检测器，区分有效音乐播放、静音、能量骤升以及相对基线的音量骤降。
 #[derive(Clone, Debug)]
 pub struct VadDetector {
     ema_rms: f32,
     baseline_ready: bool,
+    slow_rms: f32,
+    slow_ready: bool,
     consecutive_active: u32,
 }
 
@@ -19,6 +21,8 @@ impl Default for VadDetector {
 pub struct VadReading {
     pub is_active: bool,
     pub energy_jump: bool,
+    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -12 dB 以下），指示停播或换歌间隙。
+    pub dip: bool,
     pub rms: f32,
     pub activity: f32,
 }
@@ -28,6 +32,8 @@ impl VadDetector {
         Self {
             ema_rms: 0.0,
             baseline_ready: false,
+            slow_rms: 0.0,
+            slow_ready: false,
             consecutive_active: 0,
         }
     }
@@ -35,10 +41,12 @@ impl VadDetector {
     pub fn reset(&mut self) {
         self.ema_rms = 0.0;
         self.baseline_ready = false;
+        self.slow_rms = 0.0;
+        self.slow_ready = false;
         self.consecutive_active = 0;
     }
 
-    /// 评估当前 RMS 与频谱活跃度，判断是否存在有效音频以及是否出现显著能量突变。
+    /// 评估当前 RMS 与频谱活跃度，判断是否存在有效音频、能量骤升或相对基线骤降。
     pub fn evaluate(
         &mut self,
         rms: f32,
@@ -48,8 +56,12 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
+        let dip = is_active
+            && self.slow_ready
+            && self.slow_rms > rms_threshold * 4.0
+            && rms < self.slow_rms * 0.25;
 
-        if is_active {
+        if is_active && !dip {
             self.consecutive_active = self.consecutive_active.saturating_add(1);
             if self.baseline_ready && self.ema_rms > rms_threshold * 1.5 {
                 let ratio = rms / self.ema_rms;
@@ -64,14 +76,27 @@ impl VadDetector {
             } else {
                 self.ema_rms = self.ema_rms * 0.94 + rms * 0.06;
             }
+            if !self.slow_ready {
+                self.slow_rms = rms;
+                self.slow_ready = true;
+            } else {
+                self.slow_rms = self.slow_rms * 0.985 + rms * 0.015;
+            }
+        } else if dip {
+            // 骤降期间放缓慢基线衰减，既撑住停播探测窗口，又避免长期轻音被永久判为骤降
+            self.consecutive_active = 0;
+            self.ema_rms = self.ema_rms * 0.94 + rms * 0.06;
+            self.slow_rms *= 0.996;
         } else {
             self.consecutive_active = 0;
             self.ema_rms *= 0.92;
+            self.slow_rms *= 0.992;
         }
 
         VadReading {
             is_active,
             energy_jump,
+            dip,
             rms,
             activity: spectral_activity,
         }
@@ -89,22 +114,48 @@ mod tests {
         let silent = vad.evaluate(0.0001, 0.0, 0.002, 0.02);
         assert!(!silent.is_active);
         assert!(!silent.energy_jump);
+        assert!(!silent.dip);
 
         // 稳定音乐
         for _ in 0..20 {
             let r = vad.evaluate(0.05, 0.12, 0.002, 0.02);
             assert!(r.is_active);
             assert!(!r.energy_jump);
+            assert!(!r.dip);
         }
 
         // 常规副歌渐强（4 倍）不误触发切歌突变
         let chorus = vad.evaluate(0.20, 0.16, 0.002, 0.02);
         assert!(chorus.is_active);
         assert!(!chorus.energy_jump);
+        assert!(!chorus.dip);
 
         // 能量突然拉升 > 5.5 倍触发能量突变
         let jump = vad.evaluate(0.40, 0.22, 0.002, 0.02);
         assert!(jump.is_active);
         assert!(jump.energy_jump);
+        assert!(!jump.dip);
+    }
+
+    #[test]
+    fn detects_relative_dip_during_mic_stop_and_recovers() {
+        let mut vad = VadDetector::new();
+        for _ in 0..40 {
+            let r = vad.evaluate(0.16, 0.15, 0.0003, 0.008);
+            assert!(r.is_active);
+            assert!(!r.dip);
+        }
+
+        // 音乐停播跌至环境底噪：仍高于绝对静音门限，但相对基线骤降持续超过探测窗口
+        for _ in 0..120 {
+            let r = vad.evaluate(0.012, 0.08, 0.0003, 0.008);
+            assert!(r.is_active);
+            assert!(r.dip);
+        }
+
+        // 新歌响起立即退出骤降态
+        let resumed = vad.evaluate(0.12, 0.14, 0.0003, 0.008);
+        assert!(resumed.is_active);
+        assert!(!resumed.dip);
     }
 }
