@@ -52,6 +52,12 @@
       "webviewInstallMode": {
         "type": "embedBootstrapper"
       }
+    },
+    "android": {
+      "minSdkVersion": 26
+    },
+    "iOS": {
+      "minimumSystemVersion": "15.0"
     }
   }
 }

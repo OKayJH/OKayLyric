@@ -1861,6 +1861,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b2eeee38fef3aa9b4cc5f1beea8a2444fc00e7377cafae396de3f5c2065e24"
+dependencies = [
+ "libc",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2607,20 +2617,26 @@ version = "0.1.0"
 dependencies = [
  "audio-capture",
  "env_logger",
+ "if-addrs",
  "image",
  "log",
  "lyrics-provider",
+ "qrcode",
  "recognizer",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "socket2",
  "sync-engine",
  "tauri",
  "tauri-build",
  "tauri-plugin-global-shortcut",
+ "tauri-plugin-mobile-bridge",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tokio",
+ "uuid",
+ "windows 0.58.0",
  "winreg 0.52.0",
 ]
 
@@ -2905,6 +2921,15 @@ name = "pxfm"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+dependencies = [
+ "image",
+]
 
 [[package]]
 name = "quick-xml"
@@ -3952,6 +3977,20 @@ dependencies = [
  "tauri",
  "tauri-plugin",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "tauri-plugin-mobile-bridge"
+version = "0.1.0"
+dependencies = [
+ "audio-capture",
+ "base64 0.22.1",
+ "log",
+ "plist",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

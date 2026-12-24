@@ -73,6 +73,11 @@ pub struct AppSettings {
     pub always_on_top: bool,
     pub click_through: bool,
     pub launch_at_startup: bool,
+    pub companion_enabled: bool,
+    pub companion_port: u16,
+    pub companion_host: Option<String>,
+    pub device_name: Option<String>,
+    pub mobile_overlay_enabled: bool,
     pub shortcuts: ShortcutSettings,
     pub multi_bounds: Option<WindowBounds>,
     pub compact_bounds: Option<WindowBounds>,
@@ -95,6 +100,11 @@ impl Default for AppSettings {
             always_on_top: true,
             click_through: false,
             launch_at_startup: false,
+            companion_enabled: false,
+            companion_port: 18765,
+            companion_host: None,
+            device_name: None,
+            mobile_overlay_enabled: false,
             shortcuts: ShortcutSettings::default(),
             multi_bounds: None,
             compact_bounds: None,
@@ -106,22 +116,24 @@ impl Default for AppSettings {
 pub struct AppPaths {
     pub settings_file: PathBuf,
     pub db_file: PathBuf,
+    #[cfg_attr(mobile, allow(dead_code))]
     pub log_dir: PathBuf,
     pub log_file: PathBuf,
 }
 
 impl AppPaths {
-    /// 默认落盘 `%APPDATA%\okay\OKayLyric`，支持 `OKAYLYRIC_DATA_DIR` 覆盖用于隔离验证。
-    pub fn resolve() -> Self {
+    /// 解析数据存储目录：桌面端默认 `%APPDATA%\okay\OKayLyric`，移动端使用沙盒应用目录，
+    /// 并支持 `OKAYLYRIC_DATA_DIR` 覆盖用于隔离验证。
+    pub fn resolve(app_data_dir: Option<PathBuf>) -> Self {
         let data_dir = if let Ok(custom) = std::env::var("OKAYLYRIC_DATA_DIR") {
             let trimmed = custom.trim();
             if !trimmed.is_empty() {
                 PathBuf::from(trimmed)
             } else {
-                default_data_dir()
+                default_data_dir(app_data_dir)
             }
         } else {
-            default_data_dir()
+            default_data_dir(app_data_dir)
         };
 
         let log_dir = data_dir.join("logs");
@@ -134,12 +146,21 @@ impl AppPaths {
     }
 }
 
-fn default_data_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata).join("okay").join("OKayLyric")
-    } else {
-        std::env::temp_dir().join("OKayLyric")
+fn default_data_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
+    #[cfg(mobile)]
+    {
+        if let Some(dir) = app_data_dir {
+            return dir;
+        }
     }
+    #[cfg(not(mobile))]
+    {
+        let _ = app_data_dir;
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("okay").join("OKayLyric");
+        }
+    }
+    std::env::temp_dir().join("OKayLyric")
 }
 
 impl AppSettings {
@@ -147,7 +168,7 @@ impl AppSettings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        match serde_json::from_str::<AppSettings>(&raw) {
+        match serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')) {
             Ok(mut s) => {
                 s.font_size = s.font_size.clamp(16, 44);
                 s.opacity = s.opacity.clamp(0.25, 1.0);
@@ -171,6 +192,7 @@ impl AppSettings {
         std::fs::rename(tmp, path)
     }
 
+    #[cfg(desktop)]
     pub fn bounds_for(&self, layout: LayoutMode) -> Option<&WindowBounds> {
         match layout {
             LayoutMode::Multi => self.multi_bounds.as_ref(),
@@ -179,6 +201,7 @@ impl AppSettings {
         }
     }
 
+    #[cfg(desktop)]
     pub fn set_bounds_for(&mut self, layout: LayoutMode, bounds: WindowBounds) {
         match layout {
             LayoutMode::Multi => self.multi_bounds = Some(bounds),

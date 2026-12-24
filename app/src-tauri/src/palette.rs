@@ -1,8 +1,8 @@
 //! 从专辑封面提取 3 个主色用于 Cadence 风格流光背景。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoverPalette {
     pub colors: Vec<String>,
     pub light: bool,

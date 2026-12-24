@@ -4,6 +4,7 @@
     invoke,
     onState,
     onOpenSettings,
+    onOpenCompanion,
     onOpenHistory,
     windowAction,
   } from "./lib/bridge.js";
@@ -19,11 +20,13 @@
   );
   let hideTimer;
   let activeModal = $state(null); // null | "settings" | "history"
+  let settingsInitialTab = $state("display");
   let quickStyleOpen = $state(false);
 
   onMount(() => {
     let unState;
     let unSettings;
+    let unCompanion;
     let unHistory;
 
     onState((next) => {
@@ -48,7 +51,8 @@
       }
     }).then((u) => (unState = u));
 
-    onOpenSettings(() => openModal("settings")).then((u) => (unSettings = u));
+    onOpenSettings(() => openModal("settings", "display")).then((u) => (unSettings = u));
+    onOpenCompanion(() => openModal("settings", "companion")).then((u) => (unCompanion = u));
     onOpenHistory(() => openModal("history")).then((u) => (unHistory = u));
 
     let rafId;
@@ -62,13 +66,18 @@
       cancelAnimationFrame(rafId);
       unState?.();
       unSettings?.();
+      unCompanion?.();
       unHistory?.();
     };
   });
 
+  const platformKind = $derived(ui?.platformKind ?? "windows");
+  const isAndroid = $derived(platformKind === "android");
+  const isIos = $derived(platformKind === "ios");
+  const isMobile = $derived(isAndroid || isIos);
   const engineState = $derived(ui?.state ?? "idle");
   const settings = $derived(ui?.settings ?? {});
-  const layout = $derived(settings.layout ?? "multi");
+  const layout = $derived(isMobile ? "multi" : settings.layout ?? "multi");
   const theme = $derived(settings.theme ?? "ambient");
   const lines = $derived(ui?.lyrics?.synced ?? []);
   const hasSynced = $derived(lines.length > 0);
@@ -80,6 +89,25 @@
   const opacity = $derived(settings.opacity ?? 0.88);
   const showTranslation = $derived(settings.showTranslation ?? true);
   const clickThrough = $derived(!!settings.clickThrough);
+  const mobileOverlayOn = $derived(!!settings.mobileOverlayEnabled);
+  const remoteSync = $derived(
+    ui?.remoteSync ?? {
+      active: false,
+      connected: false,
+      peerName: "",
+      peerPlatform: "",
+      peerUrl: "",
+      error: null,
+    },
+  );
+  const isRemote = $derived(!!remoteSync.active);
+  const shareActive = $derived(!!ui?.companion?.running || isRemote);
+  const micNeedsPermission = $derived(
+    !isRemote &&
+      isMobile &&
+      ui?.mobilePermissions?.microphone &&
+      ui.mobilePermissions.microphone !== "granted",
+  );
 
   const fontStack = $derived.by(() => {
     switch (settings.fontFamily) {
@@ -90,7 +118,7 @@
       case "noto":
         return '"Noto Sans SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif';
       default:
-        return 'var(--font-default)';
+        return "var(--font-default)";
     }
   });
 
@@ -108,6 +136,7 @@
   });
 
   const stateMeta = $derived.by(() => {
+    if (isRemote && !remoteSync.connected) return { label: "连接中", cls: "recognizing" };
     if (ui?.monitoringPaused) return { label: "已暂停", cls: "idle" };
     switch (engineState) {
       case "listening":
@@ -136,8 +165,11 @@
     }
   });
 
-  function openModal(kind) {
+  function openModal(kind, tab = "display") {
     quickStyleOpen = false;
+    if (kind === "settings") {
+      settingsInitialTab = tab;
+    }
     activeModal = kind;
     invoke("set_modal_expanded", { expanded: true });
   }
@@ -148,22 +180,33 @@
   }
 
   function wakeHover() {
-    if (clickThrough) return;
+    if (clickThrough && !isMobile) return;
     hover = true;
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
       if (!activeModal && !quickStyleOpen) hover = false;
-    }, 2400);
+    }, isMobile ? 4200 : 2400);
   }
 
   function onMouseLeave() {
+    if (isMobile) return;
     if (!activeModal && !quickStyleOpen) {
       hover = false;
     }
   }
 
+  function onStageClick(e) {
+    if (!isMobile || activeModal) return;
+    if (e.target.closest("button, input, select, .quick-pop")) return;
+    if (hover && !quickStyleOpen) {
+      hover = false;
+    } else {
+      wakeHover();
+    }
+  }
+
   function cycleMode() {
-    const order = ["auto", "system-loopback", "microphone"];
+    const order = isIos ? ["auto", "microphone"] : ["auto", "system-loopback", "microphone"];
     const idx = order.indexOf(ui?.mode ?? "auto");
     const next = order[(idx + 1) % order.length];
     invoke("set_capture_mode", { mode: next });
@@ -173,6 +216,18 @@
     const order = ["multi", "compact", "single"];
     const idx = order.indexOf(layout);
     invoke("set_layout", { layout: order[(idx + 1) % order.length] });
+  }
+
+  async function toggleMobileOverlay() {
+    if (isAndroid && !mobileOverlayOn && ui?.mobilePermissions?.overlay !== "granted") {
+      await invoke("request_mobile_permission", { kind: "overlay" });
+      return;
+    }
+    try {
+      await invoke("set_mobile_overlay", { enabled: !mobileOverlayOn });
+    } catch {
+      openModal("settings", "mobile");
+    }
   }
 
   function adjustOffset(deltaMs) {
@@ -214,7 +269,7 @@
   }
 
   function onMainMousedown(e) {
-    if (e.button !== 0 || activeModal) return;
+    if (isMobile || e.button !== 0 || activeModal) return;
     if (e.target.closest("button, input, select, .quick-pop")) return;
     windowAction("drag");
   }
@@ -223,6 +278,7 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<!-- svelte-ignore a11y_click_events_have_key_events -->
 <main
   class={[
     theme === "ambient" && "theme-ambient",
@@ -231,21 +287,23 @@
     layout === "multi" && "layout-multi",
     isCompact && "layout-compact",
     isSingle && "layout-single",
-    (hover || !!activeModal || quickStyleOpen) && !clickThrough && "awake",
+    isMobile && "mobile",
+    (hover || !!activeModal || quickStyleOpen) && (!clickThrough || isMobile) && "awake",
     (ui?.playbackPaused || ui?.monitoringPaused) && "still",
   ]}
   style="--bg-alpha:{opacity}; font-family:{fontStack}"
-  onmousemove={wakeHover}
+  onmousemove={isMobile ? undefined : wakeHover}
   onmouseleave={onMouseLeave}
   onmousedown={onMainMousedown}
+  onclick={onStageClick}
 >
-  <!-- Cadence 风格封面三主色慢漂移流光底 -->
+  <!-- 封面三主色慢漂移流光底 -->
   <div class="bg-layer" aria-hidden="true">
     <div class="glow"><i></i><i></i><i></i></div>
     <div class="veil"></div>
   </div>
 
-  <!-- 悬停才显露的极简顶部曲目栏与状态呼吸点 -->
+  <!-- 顶部极简曲目栏与状态呼吸点 -->
   <header class={["topbar", !!activeModal && "behind-modal"]} data-tauri-drag-region>
     <div class="track-pill" data-tauri-drag-region>
       <span class="status-dot {stateMeta.cls}" title={stateMeta.label}></span>
@@ -259,16 +317,23 @@
       {:else}
         <span class="track-name muted" data-tauri-drag-region>{stateMeta.label}</span>
       {/if}
+      {#if isRemote}
+        <span class="remote-tag" title={`正在同步「${remoteSync.peerName || "远程设备"}」的实时歌词`}>
+          同步自 {remoteSync.peerName || "远程设备"}
+        </span>
+      {/if}
     </div>
 
-    <div class="caption">
-      <button onclick={() => windowAction("minimize")} aria-label="最小化" title="最小化">
-        <svg viewBox="0 0 10 10"><path d="M1.5 5h7" /></svg>
-      </button>
-      <button onclick={() => windowAction("close")} aria-label="隐藏到托盘" title="隐藏到托盘">
-        <svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6" /></svg>
-      </button>
-    </div>
+    {#if !isMobile}
+      <div class="caption">
+        <button onclick={() => windowAction("minimize")} aria-label="最小化" title="最小化">
+          <svg viewBox="0 0 10 10"><path d="M1.5 5h7" /></svg>
+        </button>
+        <button onclick={() => windowAction("close")} aria-label="隐藏到托盘" title="隐藏到托盘">
+          <svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6" /></svg>
+        </button>
+      </div>
+    {/if}
   </header>
 
   <!-- 核心歌词舞台 -->
@@ -283,7 +348,7 @@
         {/if}
       </div>
     {:else if noSyncedLyrics}
-      <!-- 识别到歌名但暂无同步歌词：柔和单行克制呈现，绝不弹打断式报错 -->
+      <!-- 识别到歌名但暂无同步歌词：柔和单行克制呈现 -->
       <div class="center nolyrics">
         <p class="soft-line">
           ♪ {ui.track.title}{ui.track.artist ? ` - ${ui.track.artist}` : ""}（暂无同步歌词）
@@ -298,28 +363,48 @@
           <i></i><i></i><i></i><i></i><i></i>
         </div>
         <p class="lead">
-          {#if ui?.monitoringPaused}
-            已暂停监听
+          {#if isRemote && !remoteSync.connected}
+            正在连接共享设备…
+          {:else if ui?.monitoringPaused}
+            {isRemote ? "对方已暂停监听" : "已暂停监听"}
+          {:else if micNeedsPermission}
+            需要麦克风权限
           {:else if engineState === "recognizing"}
-            正在识别曲目…
+            {isRemote ? "对方正在识别曲目…" : "正在识别曲目…"}
           {:else if engineState === "listening"}
-            正在监听音频…
+            {isRemote ? "对方正在监听音频…" : "正在监听音频…"}
           {:else}
-            等待播放音乐
+            {isRemote ? "等待对方播放音乐" : "等待播放音乐"}
           {/if}
         </p>
         {#if layout === "multi"}
           <p class="sub">
-            {#if ui?.monitoringPaused}
-              点击下方恢复监听或通过托盘菜单重新开启
+            {#if isRemote}
+              {remoteSync.error
+                ? remoteSync.error
+                : `正在同步「${remoteSync.peerName || "其他设备"}」的实时歌词，点击下方可随时断开并切回本机独立识曲`}
+            {:else if ui?.monitoringPaused}
+              {isMobile ? "轻触屏幕并点击下方按钮恢复持续监听" : "点击下方恢复监听或通过托盘菜单重新开启"}
+            {:else if micNeedsPermission}
+              授予麦克风权限后即可自动识别周围环境或扬声器播放的歌曲
             {:else if ui?.notFoundHint}
               暂未匹配到曲目，将在持续播放时自动再次识别
+            {:else if isMobile}
+              播放手机音乐或靠近声源，软件将自动识别并实时滚动歌词
             {:else if ui?.mode === "microphone"}
               正在监听环境音乐，播放外放歌曲即可自动同步
             {:else}
               播放电脑任意音乐或视频背景声，自动识别并滚动歌词
             {/if}
           </p>
+          {#if micNeedsPermission}
+            <button
+              class="perm-cta"
+              onclick={() => invoke("request_mobile_permission", { kind: "microphone" })}
+            >
+              授予麦克风权限
+            </button>
+          {/if}
         {/if}
       </div>
     {/if}
@@ -338,30 +423,52 @@
         <input type="range" min="16" max="42" step="1" value={fontSize} oninput={onQuickFontChange} />
         <span class="q-val">{fontSize}</span>
       </div>
-      <div class="q-row">
-        <span>透明</span>
-        <input
-          type="range"
-          min="0.25"
-          max="1"
-          step="0.05"
-          value={opacity}
-          oninput={onQuickOpacityChange}
-        />
-        <span class="q-val">{Math.round(opacity * 100)}%</span>
-      </div>
+      {#if !isMobile}
+        <div class="q-row">
+          <span>透明</span>
+          <input
+            type="range"
+            min="0.25"
+            max="1"
+            step="0.05"
+            value={opacity}
+            oninput={onQuickOpacityChange}
+          />
+          <span class="q-val">{Math.round(opacity * 100)}%</span>
+        </div>
+      {/if}
     </div>
   {/if}
 
-  <!-- 悬停微控制条 -->
+  <!-- 悬停 / 轻触控制条 -->
   <footer class={["controls", !!activeModal && "behind-modal"]}>
-    <button
-      class="pill-btn"
-      onclick={cycleMode}
-      title={`切换音频源（当前：${modeLabel} · ${ui?.activeDeviceName || "默认设备"}）`}
-    >
-      {modeLabel}
-    </button>
+    {#if isRemote}
+      <button
+        class="pill-btn on"
+        onclick={() => invoke("disconnect_remote_peer")}
+        title={`断开「${remoteSync.peerName || "其他设备"}」并恢复本机独立识曲`}
+      >
+        断开同步
+      </button>
+    {:else}
+      <button
+        class="pill-btn"
+        onclick={cycleMode}
+        title={`切换音频源（当前：${modeLabel} · ${ui?.activeDeviceName || "默认设备"}）`}
+      >
+        {modeLabel}
+      </button>
+    {/if}
+
+    {#if isMobile}
+      <button
+        class={["pill-btn", mobileOverlayOn && "on"]}
+        onclick={toggleMobileOverlay}
+        title={isAndroid ? "开启或关闭系统悬浮歌词窗" : "开启或关闭画中画悬浮歌词"}
+      >
+        {isAndroid ? (mobileOverlayOn ? "关闭悬浮" : "悬浮窗") : (mobileOverlayOn ? "退出画中画" : "画中画")}
+      </button>
+    {/if}
 
     <button
       class={["icon", ui?.monitoringPaused && "on"]}
@@ -403,34 +510,48 @@
       class={["icon", quickStyleOpen && "on"]}
       onclick={() => (quickStyleOpen = !quickStyleOpen)}
       aria-label="字号与透明度"
-      title="字号与透明度"
+      title={isMobile ? "调节字号" : "字号与透明度"}
     >
       <svg viewBox="0 0 16 16">
         <path d="M3 12L6.5 4h1L11 12M4.4 9.2h5.2M12.5 5v6M11 8h3" />
       </svg>
     </button>
 
-    <button
-      class="icon"
-      onclick={cycleLayout}
-      aria-label="切换显示布局"
-      title="切换单行 / 双行 / 多行"
-    >
-      <svg viewBox="0 0 16 16">
-        <rect x="2.5" y="3" width="11" height="10" rx="2" />
-        <path d="M5 7h6M5 9.8h4" />
-      </svg>
-    </button>
+    {#if !isMobile}
+      <button
+        class="icon"
+        onclick={cycleLayout}
+        aria-label="切换显示布局"
+        title="切换单行 / 双行 / 多行"
+      >
+        <svg viewBox="0 0 16 16">
+          <rect x="2.5" y="3" width="11" height="10" rx="2" />
+          <path d="M5 7h6M5 9.8h4" />
+        </svg>
+      </button>
+
+      <button
+        class={["icon", clickThrough && "on"]}
+        onclick={() => invoke("set_click_through", { locked: !clickThrough })}
+        aria-label="锁定鼠标穿透"
+        title={`锁定鼠标穿透 (${settings.shortcuts?.toggleClickThrough ?? "Ctrl+Alt+K"} 解锁)`}
+      >
+        <svg viewBox="0 0 16 16">
+          <rect x="3.5" y="7" width="9" height="6.5" rx="1.6" />
+          <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" />
+        </svg>
+      </button>
+    {/if}
 
     <button
-      class={["icon", clickThrough && "on"]}
-      onclick={() => invoke("set_click_through", { locked: !clickThrough })}
-      aria-label="锁定鼠标穿透"
-      title={`锁定鼠标穿透 (${settings.shortcuts?.toggleClickThrough ?? "Ctrl+Alt+K"} 解锁)`}
+      class={["icon", shareActive && "on"]}
+      onclick={() => openModal("settings", "companion")}
+      aria-label="设备共享"
+      title="设备共享（双向同步）"
     >
       <svg viewBox="0 0 16 16">
-        <rect x="3.5" y="7" width="9" height="6.5" rx="1.6" />
-        <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" />
+        <path d="M2.5 5.5h8M8 3l2.5 2.5L8 8" />
+        <path d="M13.5 10.5h-8M8 8l-2.5 2.5L8 13" />
       </svg>
     </button>
 
@@ -448,7 +569,7 @@
 
     <button
       class="icon"
-      onclick={() => openModal("settings")}
+      onclick={() => openModal("settings", "display")}
       aria-label="偏好设置"
       title="偏好设置"
     >
@@ -463,7 +584,7 @@
   {#if activeModal === "history"}
     <HistoryModal {currentLineText} onclose={closeModal} />
   {:else if activeModal === "settings" && ui}
-    <SettingsModal {ui} onclose={closeModal} />
+    <SettingsModal {ui} initialTab={settingsInitialTab} onclose={closeModal} />
   {/if}
 </main>
 
@@ -476,6 +597,12 @@
     border-radius: 12px;
     display: flex;
     flex-direction: column;
+  }
+
+  main.mobile {
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
   }
 
   /* 三种主题颜色变量切换 */
@@ -505,6 +632,10 @@
     overflow: hidden;
     opacity: var(--bg-alpha, 0.88);
     transition: opacity 0.28s ease;
+  }
+
+  main.mobile .bg-layer {
+    opacity: 1;
   }
 
   main.theme-ambient .bg-layer {
@@ -606,7 +737,7 @@
     }
   }
 
-  /* 默认极净态隐藏顶部栏与控制条，悬停平滑显露 */
+  /* 默认极净态隐藏顶部栏与控制条，悬停或轻触显露 */
   .topbar {
     position: relative;
     z-index: 4;
@@ -619,6 +750,13 @@
     transform: translateY(-4px);
     transition: opacity 0.22s ease, transform 0.22s ease;
     pointer-events: none;
+  }
+
+  main.mobile .topbar {
+    opacity: 0.92;
+    transform: none;
+    pointer-events: auto;
+    padding: 14px 18px 6px;
   }
 
   .awake .topbar {
@@ -640,7 +778,7 @@
     align-items: center;
     gap: 7px;
     min-width: 0;
-    max-width: 78%;
+    max-width: 82%;
   }
 
   .status-dot {
@@ -695,6 +833,18 @@
   .track-name.muted {
     color: var(--ink-2);
     font-weight: 500;
+  }
+
+  .remote-tag {
+    flex: none;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-control);
+    color: var(--ink-2);
+    white-space: nowrap;
+    backdrop-filter: blur(8px);
   }
 
   .caption {
@@ -786,6 +936,18 @@
     line-height: 1.45;
     color: var(--ink-2);
     max-width: 30ch;
+  }
+
+  .perm-cta {
+    margin-top: 12px;
+    border: 0;
+    border-radius: 999px;
+    padding: 10px 18px;
+    background: var(--ink);
+    color: var(--sheet-bg);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
   .wave {
@@ -881,6 +1043,10 @@
     gap: 8px;
   }
 
+  main.mobile .quick-pop {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+
   .q-row {
     display: flex;
     align-items: center;
@@ -905,18 +1071,26 @@
   .controls {
     position: absolute;
     z-index: 5;
-    left: 12px;
-    right: 12px;
+    left: 10px;
+    right: 10px;
     bottom: 10px;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 4px;
     opacity: 0;
     transform: translateY(5px);
     transition: opacity 0.22s ease, transform 0.22s ease;
     pointer-events: none;
+  }
+
+  main.mobile .controls {
+    bottom: calc(14px + env(safe-area-inset-bottom));
+    left: 8px;
+    right: 8px;
+    justify-content: center;
+    gap: 4px;
   }
 
   .awake .controls {
@@ -926,8 +1100,8 @@
   }
 
   .pill-btn {
-    height: 28px;
-    padding: 0 10px;
+    height: 26px;
+    padding: 0 8px;
     border: 0;
     border-radius: 999px;
     background: var(--surface-control);
@@ -936,15 +1110,27 @@
     font-weight: 600;
     cursor: pointer;
     backdrop-filter: blur(8px);
+    white-space: nowrap;
+  }
+
+  main.mobile .pill-btn {
+    height: 29px;
+    padding: 0 8px;
+    font-size: 11.5px;
   }
 
   .pill-btn:hover {
     background: var(--surface-control-hover);
   }
 
+  .pill-btn.on {
+    background: var(--ink);
+    color: var(--sheet-bg);
+  }
+
   .icon {
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     border: 0;
     border-radius: 50%;
     background: var(--surface-control);
@@ -953,6 +1139,11 @@
     place-items: center;
     cursor: pointer;
     backdrop-filter: blur(8px);
+  }
+
+  main.mobile .icon {
+    width: 29px;
+    height: 29px;
   }
 
   .icon:hover {
@@ -965,8 +1156,8 @@
   }
 
   .icon svg {
-    width: 14px;
-    height: 14px;
+    width: 13.5px;
+    height: 13.5px;
     fill: none;
     stroke: currentColor;
     stroke-width: 1.5;
@@ -977,22 +1168,30 @@
   .nudge {
     display: inline-flex;
     align-items: center;
-    height: 28px;
+    height: 26px;
     border-radius: 999px;
     background: var(--surface-control);
     backdrop-filter: blur(8px);
-    font-size: 11.5px;
+    font-size: 11px;
     font-family: var(--font-mono);
+  }
+
+  main.mobile .nudge {
+    height: 29px;
   }
 
   .nudge button {
     border: 0;
     background: none;
-    height: 28px;
-    padding: 0 7px;
+    height: 100%;
+    padding: 0 6px;
     cursor: pointer;
     border-radius: 999px;
     color: var(--ink);
+  }
+
+  main.mobile .nudge button {
+    padding: 0 5px;
   }
 
   .nudge button:hover {
@@ -1000,8 +1199,12 @@
   }
 
   .nudge .nudge-val {
-    min-width: 44px;
-    padding: 0 4px;
+    min-width: 38px;
+    padding: 0 3px;
     color: var(--ink-2);
+  }
+
+  main.mobile .nudge .nudge-val {
+    min-width: 34px;
   }
 </style>
