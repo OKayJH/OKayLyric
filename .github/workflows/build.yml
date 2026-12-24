@@ -174,10 +174,12 @@ jobs:
       - name: Prebuild Rust Core for iOS & Patch Info.plist
         env:
           TAURI_IOS_PROJECT_PATH: ${{ github.workspace }}/app/src-tauri/gen/apple
-          TAURI_IOS_APP_NAME: OKayLyric
+          TAURI_IOS_APP_NAME: okaylyric-app
         run: |
           cargo build --release --target aarch64-apple-ios --lib --manifest-path app/src-tauri/Cargo.toml
-          INFO_PLIST="app/src-tauri/gen/apple/OKayLyric_iOS/Info.plist"
+          INFO_PLIST=$(find app/src-tauri/gen/apple -maxdepth 2 -name "Info.plist" | head -n 1)
+          echo "Patching Info.plist: ${INFO_PLIST}"
+          test -n "${INFO_PLIST}"
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
             /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 用于识别周围环境与扬声器播放的音乐，以便实时同步歌词" "$INFO_PLIST"
           /usr/libexec/PlistBuddy -c "Print :NSAppleMusicUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
@@ -189,9 +191,12 @@ jobs:
 
       - name: Build Unsigned iOS App & Package IPA
         run: |
+          XCODEPROJ=$(find app/src-tauri/gen/apple -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          SCHEME="$(basename "${XCODEPROJ}" .xcodeproj)_iOS"
+          echo "Building Xcode project=${XCODEPROJ} scheme=${SCHEME}"
           xcodebuild \
-            -project app/src-tauri/gen/apple/OKayLyric.xcodeproj \
-            -scheme OKayLyric_iOS \
+            -project "${XCODEPROJ}" \
+            -scheme "${SCHEME}" \
             -configuration release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
