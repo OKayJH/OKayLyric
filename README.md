@@ -47,15 +47,16 @@ OKayLyric 是一款支持 **Windows 10/11、Android 与 iPhone (iOS)** 的实时
 
 ## 获取安装包与三端构建
 
-### 方式一：通过 GitHub Actions 云构建获取三端安装包（推荐）
+### 方式一：通过 OKayBlog 工具箱直链下载（推荐）
 
-仓库内置 `.github/workflows/build.yml`，每次推送或手动触发后自动产出三个平台的构建产物（可在 GitHub 仓库的 **Actions → 对应构建记录 → Artifacts** 下载）：
+全部平台正式版均已托管在 [OKayBlog 工具箱（okayblog.me/#okaylyric）](https://okayblog.me/#okaylyric)，国内网络可直接下载：
 
-| 产物名称 | 适用平台 | 安装与使用方式 |
+| 适用平台 | 直链下载 | 安装与使用方式 |
 | --- | --- | --- |
-| `OKayLyric-windows-x64` | Windows 10/11 (x64) | 解压运行 `OKayLyric.exe` |
-| `OKayLyric-android-arm64-apk` | Android 8.0+ (ARM64) | 下载 `OKayLyric-android-arm64.apk` 直接安装，按引导授予麦克风、悬浮窗与通知媒体读取权限 |
-| `OKayLyric-ios-unsigned-ipa` | iOS 15+ (ARM64) | 下载 `OKayLyric-ios-unsigned.ipa`，使用 AltStore、SideStore、Sideloadly 或自有 Apple 开发者证书签名安装 |
+| Windows 10/11 (x64) | [OKayLyric-0.1.0-windows-x64.exe](https://okayblog.me/downloads/OKayLyric-0.1.0-windows-x64.exe) | 下载后直接运行，关闭窗口自动隐藏至系统托盘 |
+| Android 8.0+ (ARM64) | [OKayLyric-0.1.0-android-arm64.apk](https://okayblog.me/downloads/OKayLyric-0.1.0-android-arm64.apk) | 下载后直接安装，按引导授予麦克风、悬浮窗与通知媒体读取权限 |
+| iPhone / iPad (iOS 15+, ARM64) | [OKayLyric-0.1.0-ios-unsigned.ipa](https://okayblog.me/downloads/OKayLyric-0.1.0-ios-unsigned.ipa) | 使用电脑端 Sideloadly 或手机端 AltStore、SideStore、自有 Apple 开发者证书签名安装 |
+| 版本与校验清单 | [okaylyric-latest.json](https://okayblog.me/downloads/okaylyric-latest.json) | 查看最新版本号、包体积与 SHA-256 校验值 |
 
 ### 方式二：局域网双向设备共享与扫码同步
 
