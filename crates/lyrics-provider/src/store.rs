@@ -12,7 +12,7 @@ use crate::lrc::Lyrics;
 use crate::normalize::normalize_text;
 use crate::TrackQuery;
 
-const MISS_TTL_SECS: i64 = 3 * 24 * 3600;
+const MISS_TTL_SECS: i64 = 600;
 /// 同一首歌在 5 分钟内重复识别时不重复刷写听歌历史。
 const HISTORY_DEDUP_WINDOW_SECS: i64 = 300;
 
@@ -122,7 +122,7 @@ impl LocalStore {
 
     pub fn track_cache_key(query: &TrackQuery) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"v1|");
+        hasher.update(b"v2|");
         hasher.update(normalize_text(&query.artist).as_bytes());
         hasher.update(b"|");
         hasher.update(normalize_text(&query.title).as_bytes());

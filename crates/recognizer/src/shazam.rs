@@ -3,8 +3,6 @@
 //! 生成兼容 SongRec/Shazam 的频谱峰值指纹并调用公开发现接口，
 //! 精准计算切片末尾偏移（含变速 `timeskew` 修正）并补查 Apple Music 总时长。
 
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -20,7 +18,6 @@ const PROVIDER_ID: &str = "shazam";
 pub struct ShazamRecognizer {
     http: reqwest::Client,
     endpoint: String,
-    duration_cache: Mutex<HashMap<String, Option<f64>>>,
 }
 
 impl Default for ShazamRecognizer {
@@ -32,14 +29,13 @@ impl Default for ShazamRecognizer {
 impl ShazamRecognizer {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(10))
             .http1_only()
             .build()
             .expect("构建识曲 HTTP 客户端");
         Self {
             http,
             endpoint: "https://amp.shazam.com/discovery/v5/en/US/android/-/tag".to_string(),
-            duration_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -107,36 +103,6 @@ impl ShazamRecognizer {
             .map_err(|e| RecognizerError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
         Ok((val, sent_secs, rtt_ms))
     }
-
-    async fn lookup_duration(&self, apple_id: &str) -> Option<f64> {
-        if let Ok(cache) = self.duration_cache.lock() {
-            if let Some(hit) = cache.get(apple_id) {
-                return *hit;
-            }
-        }
-        let fetched = async {
-            let v: Value = self
-                .http
-                .get("https://itunes.apple.com/lookup")
-                .query(&[("id", apple_id)])
-                .timeout(Duration::from_secs(4))
-                .send()
-                .await
-                .ok()?
-                .json()
-                .await
-                .ok()?;
-            v.pointer("/results/0/trackTimeMillis")?
-                .as_f64()
-                .map(|ms| ms / 1000.0)
-        }
-        .await;
-
-        if let Ok(mut cache) = self.duration_cache.lock() {
-            cache.insert(apple_id.to_string(), fetched);
-        }
-        fetched
-    }
 }
 
 #[async_trait]
@@ -149,25 +115,31 @@ impl Recognizer for ShazamRecognizer {
         &self,
         clip: &AudioClip,
     ) -> Result<Option<RecognitionResult>, RecognizerError> {
+        // 识曲命中后立即返回，不再串行阻塞等待外部时长查询，首帧出词提速 2~4 秒；
+        // 总时长由多源歌词服务并发补齐并回填。
         let (val, sent_secs, rtt_ms) = self.query_raw(clip).await?;
-        let mut parsed = parse_shazam_response(&val, sent_secs, rtt_ms);
-        if let Some(res) = parsed.as_mut() {
-            if let Some(apple_id) = extract_apple_track_id(&val) {
-                res.track.duration_secs = self.lookup_duration(&apple_id).await;
-            }
-        }
-        Ok(parsed)
+        Ok(parse_shazam_response(&val, sent_secs, rtt_ms))
     }
 }
 
-pub fn extract_apple_track_id(v: &Value) -> Option<String> {
-    v.pointer("/track/hub/actions")?
-        .as_array()?
-        .iter()
-        .find(|a| a.get("type").and_then(Value::as_str) == Some("applemusicplay"))?
-        .get("id")?
-        .as_str()
-        .map(str::to_string)
+/// 过滤频偏/速偏严重矛盾或偏移非法的低置信误匹配，保留正常版与合理的变速/降调版。
+fn is_plausible_match(offset: f64, timeskew: f64, freqskew: f64) -> bool {
+    if !offset.is_finite() || !timeskew.is_finite() || !freqskew.is_finite() {
+        return false;
+    }
+    if offset < -3.0 {
+        return false;
+    }
+    if timeskew.abs() > 0.16 || freqskew.abs() > 0.08 {
+        return false;
+    }
+    // 真实变速/降调歌曲的频偏与速偏方向一致且幅度接近；随机误识常见二者符号相反或差值巨大
+    if freqskew.abs() > 0.025
+        && (timeskew * freqskew <= 0.0 || (timeskew - freqskew).abs() > 0.045)
+    {
+        return false;
+    }
+    true
 }
 
 /// 将 Shazam 原始响应解析为统一识别结果：
@@ -177,14 +149,29 @@ pub fn parse_shazam_response(
     sent_secs: f64,
     rtt_ms: u64,
 ) -> Option<RecognitionResult> {
-    let first = v.get("matches")?.as_array()?.first()?;
+    let matches = v.get("matches")?.as_array()?;
+    let first = matches.iter().find(|m| {
+        let Some(off) = m.get("offset").and_then(Value::as_f64) else {
+            return false;
+        };
+        let ts = m.get("timeskew").and_then(Value::as_f64).unwrap_or(0.0);
+        let fs = m
+            .get("frequencyskew")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        is_plausible_match(off, ts, fs)
+    })?;
     let offset = first.get("offset")?.as_f64()?;
     let t = v.get("track")?;
-    let title = t.get("title")?.as_str()?.to_string();
+    let title = t.get("title")?.as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
     let artist = t
         .get("subtitle")
         .and_then(Value::as_str)
         .unwrap_or_default()
+        .trim()
         .to_string();
 
     let read_meta = |name: &str| -> Option<String> {
@@ -202,23 +189,25 @@ pub fn parse_shazam_response(
     let skew = first.get("timeskew").and_then(Value::as_f64).unwrap_or(0.0);
     let rate = if skew.abs() > 0.008 { 1.0 + skew } else { 1.0 };
 
-    let alternatives = v
-        .get("matches")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|m| {
-                    let s = m.get("timeskew").and_then(Value::as_f64).unwrap_or(0.0);
-                    let r = if s.abs() > 0.008 { 1.0 + s } else { 1.0 };
-                    Some(AlternativeOffset {
-                        id: m.get("id")?.as_str()?.to_string(),
-                        offset_secs: m.get("offset")?.as_f64()? + sent_secs * r,
-                    })
-                })
-                .collect()
+    let alternatives = matches
+        .iter()
+        .filter_map(|m| {
+            let off = m.get("offset")?.as_f64()?;
+            let s = m.get("timeskew").and_then(Value::as_f64).unwrap_or(0.0);
+            let fs = m
+                .get("frequencyskew")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if !is_plausible_match(off, s, fs) {
+                return None;
+            }
+            let r = if s.abs() > 0.008 { 1.0 + s } else { 1.0 };
+            Some(AlternativeOffset {
+                id: m.get("id")?.as_str()?.to_string(),
+                offset_secs: off + sent_secs * r,
+            })
         })
-        .unwrap_or_default();
+        .collect();
 
     Some(RecognitionResult {
         track: Track {
@@ -268,12 +257,19 @@ mod tests {
         assert_eq!(hit.rtt_ms, 185);
 
         let slowed = json!({
-            "matches": [{"id": "rec-2", "offset": 60.0, "timeskew": -0.05}],
+            "matches": [{"id": "rec-2", "offset": 60.0, "timeskew": -0.05, "frequencyskew": -0.048}],
             "track": {"key": "k2", "title": "Song", "subtitle": "Artist"}
         });
         let hit2 = parse_shazam_response(&slowed, 6.0, 220).unwrap();
         assert!((hit2.rate - 0.95).abs() < 1e-9);
         assert!((hit2.offset_secs - (60.0 + 6.0 * 0.95)).abs() < 1e-9);
+
+        // 频偏与速偏符号矛盾的伪匹配应被拦截过滤
+        let bogus = json!({
+            "matches": [{"id": "rec-bad", "offset": 12.0, "timeskew": -0.04, "frequencyskew": 0.05}],
+            "track": {"key": "k3", "title": "Wrong Song", "subtitle": "Nobody"}
+        });
+        assert!(parse_shazam_response(&bogus, 3.0, 120).is_none());
     }
 
     #[test]

@@ -23,10 +23,13 @@ export async function onState(cb) {
 export async function onOpenSettings(cb) {
   if (inTauri) {
     const { listen } = await import("@tauri-apps/api/event");
-    return listen("okaylyric://open-settings", () => cb());
+    return listen("okaylyric://open-settings", () => cb("display"));
   }
-  if (new URLSearchParams(location.search).has("settings")) {
-    setTimeout(cb, 20);
+  const q = new URLSearchParams(location.search);
+  if (q.has("settings")) {
+    const val = q.get("settings");
+    const tab = ["display", "audio", "companion", "mobile", "shortcuts"].includes(val) ? val : "display";
+    setTimeout(() => cb(tab), 20);
   }
   return () => {};
 }
@@ -229,9 +232,18 @@ const previewHarness = {
         { ip: "100.64.0.10", label: "100.64.0.10 · 隧道网络（虚拟）", isVirtual: true },
       ],
     },
+    relay: {
+      running: false,
+      code: "",
+      shareUrl: "",
+      qrSvg: "",
+      clientCount: 0,
+      error: null,
+    },
     remoteSync: {
       active: false,
       connected: false,
+      channel: "lan",
       peerName: "",
       peerPlatform: "",
       peerUrl: "",
@@ -277,11 +289,13 @@ const previewHarness = {
       opacity: 0.88,
       showTranslation: true,
       chineseLyricsEnabled: true,
+      holdLyricsUntilNextTrack: true,
       alwaysOnTop: true,
       clickThrough: false,
       launchAtStartup: false,
       companionEnabled: true,
       companionPort: 18765,
+      relayEnabled: false,
       mobileOverlayEnabled: false,
       shortcuts: {
         toggleWindow: "Ctrl+Alt+L",
@@ -298,7 +312,7 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.1.0",
+    appVersion: "0.2.0",
   },
   start(cb) {
     this.cb = cb;
@@ -385,6 +399,19 @@ const previewHarness = {
         };
       }
     }
+    if (q.get("relay") === "1") {
+      this.state.companion.running = false;
+      this.state.settings.companionEnabled = false;
+      this.state.settings.relayEnabled = true;
+      this.state.relay = {
+        running: true,
+        code: "528419",
+        shareUrl: "https://okayblog.me/lyric-sync/?code=528419",
+        qrSvg: DEMO_QR_SVG,
+        clientCount: 1,
+        error: null,
+      };
+    }
     if (q.get("remote") === "1") {
       const fromMobile = this.state.platformKind === "windows";
       const peerName = fromMobile ? "Android 手机" : "Windows 电脑";
@@ -392,9 +419,12 @@ const previewHarness = {
       const peerUrl = fromMobile ? "http://192.168.1.66:18765" : "http://192.168.1.28:18765";
       this.state.companion.running = false;
       this.state.settings.companionEnabled = false;
+      this.state.relay.running = false;
+      this.state.settings.relayEnabled = false;
       this.state.remoteSync = {
         active: true,
         connected: true,
+        channel: "lan",
         peerName,
         peerPlatform,
         peerUrl,
@@ -457,6 +487,10 @@ const previewHarness = {
       this.state.settings.chineseLyricsEnabled = args.chineseLyricsEnabled;
       this.emit();
     }
+    if (cmd === "set_hold_lyrics_until_next_track") {
+      this.state.settings.holdLyricsUntilNextTrack = args.enabled;
+      this.emit();
+    }
     if (cmd === "set_always_on_top") {
       this.state.settings.alwaysOnTop = args.pinned;
       this.emit();
@@ -470,16 +504,65 @@ const previewHarness = {
         this.state.remoteSync = {
           active: false,
           connected: false,
+          channel: "lan",
           peerName: "",
           peerPlatform: "",
           peerUrl: "",
           error: null,
         };
       }
+      if (args.enabled) {
+        this.state.relay.running = false;
+        this.state.settings.relayEnabled = false;
+      }
       this.state.settings.companionEnabled = args.enabled;
       this.state.companion.running = args.enabled;
       this.emit();
       return structuredClone(this.state.companion);
+    }
+    if (cmd === "set_relay_enabled") {
+      if (args.enabled && this.state.remoteSync.active) {
+        this.state.remoteSync = {
+          active: false,
+          connected: false,
+          channel: "lan",
+          peerName: "",
+          peerPlatform: "",
+          peerUrl: "",
+          error: null,
+        };
+      }
+      if (args.enabled) {
+        this.state.companion.running = false;
+        this.state.settings.companionEnabled = false;
+        const code = String(100000 + Math.floor(Math.random() * 900000));
+        this.state.relay = {
+          running: true,
+          code,
+          shareUrl: `https://okayblog.me/lyric-sync/?code=${code}`,
+          qrSvg: DEMO_QR_SVG,
+          clientCount: 0,
+          error: null,
+        };
+      } else {
+        this.state.relay = { running: false, code: "", shareUrl: "", qrSvg: "", clientCount: 0, error: null };
+      }
+      this.state.settings.relayEnabled = args.enabled;
+      this.emit();
+      return structuredClone(this.state.relay);
+    }
+    if (cmd === "refresh_relay_code") {
+      const code = String(100000 + Math.floor(Math.random() * 900000));
+      this.state.relay = {
+        running: true,
+        code,
+        shareUrl: `https://okayblog.me/lyric-sync/?code=${code}`,
+        qrSvg: DEMO_QR_SVG,
+        clientCount: 0,
+        error: null,
+      };
+      this.emit();
+      return structuredClone(this.state.relay);
     }
     if (cmd === "refresh_companion_token") {
       const nextTok = String(100000 + Math.floor(Math.random() * 900000));
@@ -503,19 +586,27 @@ const previewHarness = {
     if (cmd === "connect_remote_peer") {
       const addr = (args.address || "").trim();
       const pin = (args.pin || "").trim();
-      if (!addr) throw new Error("请输入对方的共享链接或局域网地址");
-      if (!pin && !addr.includes("token=")) {
+      const compactCode = addr.replace(/[\s-]/g, "");
+      const isRelayCode = /^\d{6}$/.test(compactCode);
+      const isRelayUrl = addr.includes("lyric-sync") && addr.includes("code=");
+      if (!addr) throw new Error("请输入 6 位跨网段共享码，或粘贴对方的共享链接/局域网地址");
+      if (!isRelayCode && !isRelayUrl && !pin && !addr.includes("token=")) {
         throw new Error("请输入对方的 6 位配对码或粘贴包含口令的完整共享链接");
       }
       this.state.companion.running = false;
       this.state.settings.companionEnabled = false;
-      const peerName = args.peerName || addr;
+      this.state.relay.running = false;
+      this.state.settings.relayEnabled = false;
+      const relayMode = isRelayCode || isRelayUrl;
+      const code = isRelayCode ? compactCode : (addr.match(/code=(\d{6})/)?.[1] || "");
+      const peerName = args.peerName || (relayMode ? `跨网段共享 (${code})` : addr);
       this.state.remoteSync = {
         active: true,
         connected: true,
+        channel: relayMode ? "relay" : "lan",
         peerName,
         peerPlatform: args.peerPlatform || "",
-        peerUrl: addr.startsWith("http") ? addr.split("?")[0] : `http://${addr}`,
+        peerUrl: relayMode ? `跨网段共享码 ${code}` : (addr.startsWith("http") ? addr.split("?")[0] : `http://${addr}`),
         error: null,
       };
       this.state.activeDeviceName = `同步自 ${peerName}`;
@@ -526,6 +617,7 @@ const previewHarness = {
       this.state.remoteSync = {
         active: false,
         connected: false,
+        channel: "lan",
         peerName: "",
         peerPlatform: "",
         peerUrl: "",

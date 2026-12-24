@@ -1,5 +1,6 @@
 //! 多源时间轴歌词与本地 SQLite 缓存/历史模块。
 
+pub mod kugou;
 pub mod lrc;
 pub mod lrclib;
 pub mod netease;
@@ -9,12 +10,14 @@ pub mod store;
 
 use async_trait::async_trait;
 
+pub use kugou::{decode_kugou_lrc_base64, rank_kugou_songs, KugouProvider, KugouSong};
 pub use lrc::{line_at, line_word_progress, merge_translation, parse_lrc, parse_yrc, LyricLine, LyricWord, Lyrics};
 pub use lrclib::{select_best_record, LrclibProvider, LrclibRecord};
-pub use netease::{select_best_netease_song, NeteaseProvider, NeteaseSong};
+pub use netease::{rank_netease_songs, select_best_netease_song, NeteaseProvider, NeteaseSong};
 pub use normalize::{
-    artists_overlap, clean_title, duration_within, extract_version_tags, normalize_text,
-    split_artists, to_halfwidth_str, version_compatible,
+    artists_overlap, clean_title, duration_within, extract_version_tags, has_cjk,
+    is_cross_script_artist_pair, normalize_text, split_artists, title_matches, to_halfwidth_str,
+    version_compatible,
 };
 pub use service::MultiSourceLyricsService;
 pub use store::{CacheLookup, DeviceOffsetRecord, HistoryItem, LocalStore, NewHistoryEntry};

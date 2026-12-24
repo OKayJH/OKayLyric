@@ -53,8 +53,8 @@ impl VadDetector {
             self.consecutive_active = self.consecutive_active.saturating_add(1);
             if self.baseline_ready && self.ema_rms > rms_threshold * 1.5 {
                 let ratio = rms / self.ema_rms;
-                // 能量骤升超过 3.8 倍（约 +11.6 dB）视为潜在切歌或剧烈场景切换信号
-                if ratio >= 3.8 && self.consecutive_active > 10 {
+                // 能量骤升超过 5.5 倍（约 +14.8 dB）视为潜在切歌或剧烈场景切换信号，避免正常副歌高潮误触发重识
+                if ratio >= 5.5 && self.consecutive_active > 10 {
                     energy_jump = true;
                 }
             }
@@ -97,8 +97,13 @@ mod tests {
             assert!(!r.energy_jump);
         }
 
-        // 能量突然拉升 > 4 倍触发能量突变
-        let jump = vad.evaluate(0.25, 0.20, 0.002, 0.02);
+        // 常规副歌渐强（4 倍）不误触发切歌突变
+        let chorus = vad.evaluate(0.20, 0.16, 0.002, 0.02);
+        assert!(chorus.is_active);
+        assert!(!chorus.energy_jump);
+
+        // 能量突然拉升 > 5.5 倍触发能量突变
+        let jump = vad.evaluate(0.40, 0.22, 0.002, 0.02);
         assert!(jump.is_active);
         assert!(jump.energy_jump);
     }

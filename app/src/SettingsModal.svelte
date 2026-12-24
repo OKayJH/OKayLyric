@@ -23,6 +23,7 @@
   let companionCopied = $state(false);
   let companionBusy = $state(false);
   let companionError = $state("");
+  let shareMode = $state(untrack(() => (ui?.relay?.running ? "relay" : "lan")));
   let mobileNotice = $state("");
   let selectedPeerId = $state(null);
   let peerPinInput = $state("");
@@ -45,6 +46,28 @@
     const raw = ui?.companion?.qrSvg ?? "";
     if (!raw.includes("<svg")) return "";
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`;
+  });
+
+  const relayQrDataUrl = $derived.by(() => {
+    const raw = ui?.relay?.qrSvg ?? "";
+    if (!raw.includes("<svg")) return "";
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`;
+  });
+
+  const shareRunning = $derived(
+    shareMode === "relay" ? !!ui?.relay?.running : !!ui?.companion?.running,
+  );
+
+  const shareClientCount = $derived(
+    shareMode === "relay" ? (ui?.relay?.clientCount ?? 0) : (ui?.companion?.clientCount ?? 0),
+  );
+
+  $effect(() => {
+    if (ui?.relay?.running) {
+      shareMode = "relay";
+    } else if (ui?.companion?.running) {
+      shareMode = "lan";
+    }
   });
 
   const discoveredPeers = $derived(ui?.discoveredPeers ?? []);
@@ -160,11 +183,11 @@
     }
   }
 
-  async function refreshCompanionToken() {
+  async function toggleRelay(enabled) {
     companionBusy = true;
     companionError = "";
     try {
-      await invoke("refresh_companion_token");
+      await invoke("set_relay_enabled", { enabled });
     } catch (err) {
       companionError = String(err);
     } finally {
@@ -172,9 +195,41 @@
     }
   }
 
-  async function copyCompanionUrl() {
-    if (!ui?.companion?.url) return;
-    if (await copyToClipboard(ui.companion.url)) {
+  async function selectShareMode(mode) {
+    if (shareMode === mode) return;
+    shareMode = mode;
+    companionError = "";
+    if (mode === "relay" && ui?.companion?.running) {
+      await toggleRelay(true);
+    } else if (mode === "lan" && ui?.relay?.running) {
+      await toggleCompanion(true);
+    }
+  }
+
+  async function toggleActiveShare(enabled) {
+    if (shareMode === "relay") {
+      await toggleRelay(enabled);
+    } else {
+      await toggleCompanion(enabled);
+    }
+  }
+
+  async function refreshActiveCode() {
+    companionBusy = true;
+    companionError = "";
+    try {
+      await invoke(shareMode === "relay" ? "refresh_relay_code" : "refresh_companion_token");
+    } catch (err) {
+      companionError = String(err);
+    } finally {
+      companionBusy = false;
+    }
+  }
+
+  async function copyActiveShareUrl() {
+    const url = shareMode === "relay" ? ui?.relay?.shareUrl : ui?.companion?.url;
+    if (!url) return;
+    if (await copyToClipboard(url)) {
       companionCopied = true;
       setTimeout(() => (companionCopied = false), 1500);
     }
@@ -518,6 +573,19 @@
         </div>
       {/if}
 
+      <label class="toggle toggle-rich">
+        <div class="toggle-copy">
+          <span>换歌前保持当前歌词与进度</span>
+          <span class="toggle-desc">声音变弱或间歇静音时不暂停、不清空，识别出下一首歌后再切换</span>
+        </div>
+        <input
+          type="checkbox"
+          checked={ui.settings.holdLyricsUntilNextTrack ?? true}
+          onchange={(e) =>
+            invoke("set_hold_lyrics_until_next_track", { enabled: e.currentTarget.checked })}
+        />
+      </label>
+
       <div class="card">
         <div class="row-between">
           <span class="label">当前设备时间偏移</span>
@@ -536,16 +604,19 @@
       </div>
     {:else if activeTab === "companion"}
       <p class="hint">
-        电脑与手机默认各自独立识别音乐；处于同一局域网时，任意设备都可开启共享，或接入另一台设备实时同步歌词。
+        电脑与手机默认各自独立识别音乐；支持同一局域网直连，也支持通过 6 位共享码跨网段同步歌词。
       </p>
 
       {#if remoteSync.active}
         <div class="sync-active-card">
           <div class="row-between">
             <span class="label">当前正在同步其他设备</span>
-            <span class={["conn-pill", remoteSync.connected && "ok"]}>
-              {remoteSync.connected ? "已同步" : "连接中"}
-            </span>
+            <div class="pill-group">
+              <span class="conn-pill">{remoteSync.channel === "relay" ? "跨网段" : "局域网"}</span>
+              <span class={["conn-pill", remoteSync.connected && "ok"]}>
+                {remoteSync.connected ? "已同步" : "连接中"}
+              </span>
+            </div>
           </div>
           <div class="peer-active-name">{remoteSync.peerName || "远程设备"}</div>
           <div class="dev-note">
@@ -560,29 +631,81 @@
         </div>
       {/if}
 
-      <label class="toggle">
-        <span>共享本机歌词（{ui.deviceName || "当前设备"}）</span>
-        <input
-          type="checkbox"
-          disabled={companionBusy}
-          checked={!!ui?.companion?.running}
-          onchange={(e) => toggleCompanion(e.currentTarget.checked)}
-        />
-      </label>
+      <div class="qr-card">
+        <div class="row-between">
+          <span class="label">共享本机歌词（{ui.deviceName || "当前设备"}）</span>
+          <span class={["conn-pill", shareRunning && "ok"]}>
+            {#if shareRunning}
+              {shareClientCount > 0 ? `已连接 ${shareClientCount} 台` : "等待连接"}
+            {:else}
+              未开启
+            {/if}
+          </span>
+        </div>
 
-      {#if companionError}
-        <p class="err-note">{companionError}</p>
-      {/if}
+        <div class="seg seg-2">
+          <button
+            class={shareMode === "lan" ? "on" : ""}
+            disabled={companionBusy}
+            onclick={() => selectShareMode("lan")}
+          >
+            局域网直连
+          </button>
+          <button
+            class={shareMode === "relay" ? "on" : ""}
+            disabled={companionBusy}
+            onclick={() => selectShareMode("relay")}
+          >
+            跨网段共享
+          </button>
+        </div>
 
-      {#if ui?.companion?.running}
-        <div class="qr-card">
-          <div class="row-between">
-            <span class="label">配对码与扫码连接</span>
-            <span class="conn-pill">
-              {ui.companion.clientCount > 0 ? `已连接 ${ui.companion.clientCount} 台` : "等待连接"}
-            </span>
+        <label class="toggle inner-toggle">
+          <span>
+            {shareMode === "relay"
+              ? "开启跨网段共享（不同网络 / 移动数据可用）"
+              : "开启局域网共享（同一无线局域网直连）"}
+          </span>
+          <input
+            type="checkbox"
+            disabled={companionBusy}
+            checked={shareRunning}
+            onchange={(e) => toggleActiveShare(e.currentTarget.checked)}
+          />
+        </label>
+
+        {#if companionError || (shareMode === "relay" && ui?.relay?.error)}
+          <p class="err-note">{companionError || ui.relay.error}</p>
+        {/if}
+
+        {#if shareMode === "relay" && ui?.relay?.running}
+          <div class="share-grid">
+            {#if relayQrDataUrl}
+              <div class="qr-box">
+                <img src={relayQrDataUrl} alt="跨网段共享二维码" />
+              </div>
+            {/if}
+            <div class="share-side">
+              <div class="pin-block">
+                <span class="pin-caption">6 位跨网段共享码</span>
+                <span class="pin-value">{fmtPin(ui.relay.code)}</span>
+              </div>
+              <p class="hint">
+                另一台设备在下方输入 6 位共享码即可跨网段同步，或手机扫码在浏览器打开。
+              </p>
+            </div>
           </div>
 
+          <div class="url-box" title={ui.relay.shareUrl}>{ui.relay.shareUrl}</div>
+          <div class="qr-actions">
+            <button class="action-btn" onclick={copyActiveShareUrl}>
+              {companionCopied ? "已复制链接" : "复制共享链接"}
+            </button>
+            <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
+              刷新共享码
+            </button>
+          </div>
+        {:else if shareMode === "lan" && ui?.companion?.running}
           <div class="share-grid">
             {#if qrDataUrl}
               <div class="qr-box">
@@ -618,15 +741,15 @@
 
           <div class="url-box" title={ui.companion.url}>{ui.companion.url}</div>
           <div class="qr-actions">
-            <button class="action-btn" onclick={copyCompanionUrl}>
+            <button class="action-btn" onclick={copyActiveShareUrl}>
               {companionCopied ? "已复制链接" : "复制共享链接"}
             </button>
-            <button class="action-btn" disabled={companionBusy} onclick={refreshCompanionToken}>
+            <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
               刷新配对码
             </button>
           </div>
-        </div>
-      {/if}
+        {/if}
+      </div>
 
       {#if !remoteSync.active}
         <div class="card">
@@ -638,6 +761,34 @@
           {#if peerError}
             <p class="err-note">{peerError}</p>
           {/if}
+
+          <div class="manual-connect top-connect">
+            <input
+              class="text-input"
+              type="text"
+              placeholder="输入 6 位跨网段共享码，或粘贴共享链接 / 局域网地址"
+              bind:value={manualAddress}
+              onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
+            />
+            <div class="pin-connect-row">
+              <input
+                class="text-input"
+                type="text"
+                inputmode="numeric"
+                maxlength="16"
+                placeholder="局域网配对码（跨网段码或完整链接留空）"
+                bind:value={manualPin}
+                onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
+              />
+              <button
+                class="action-btn compact-btn"
+                disabled={peerBusy}
+                onclick={connectManualPeer}
+              >
+                连接
+              </button>
+            </div>
+          </div>
 
           {#if discoveredPeers.length > 0}
             <div class="peer-list">
@@ -692,36 +843,9 @@
             </div>
           {:else}
             <p class="hint">
-              暂未发现附近正在共享的设备，请确认对方已开启「共享本机歌词」并处于同一无线局域网。
+              同一无线局域网内正在共享的设备会自动出现在此；不同网段时直接输入对方 6 位跨网段共享码连接。
             </p>
           {/if}
-
-          <div class="manual-connect">
-            <span class="label">通过共享链接或地址直连</span>
-            <input
-              class="text-input"
-              type="text"
-              placeholder="粘贴完整共享链接，或输入局域网地址"
-              bind:value={manualAddress}
-            />
-            <div class="pin-connect-row">
-              <input
-                class="text-input"
-                type="text"
-                inputmode="numeric"
-                maxlength="16"
-                placeholder="6 位配对码（链接已含时留空）"
-                bind:value={manualPin}
-              />
-              <button
-                class="action-btn compact-btn"
-                disabled={peerBusy}
-                onclick={connectManualPeer}
-              >
-                连接
-              </button>
-            </div>
-          </div>
         </div>
       {/if}
     {:else if activeTab === "mobile" && isMobile}
@@ -835,7 +959,7 @@
   </div>
 
   <div class="sheet-foot">
-    <span class="ver">OKayLyric {ui?.appVersion ?? "0.1.0"} · GPL-3.0</span>
+    <span class="ver">OKayLyric {ui?.appVersion ?? "0.2.0"} · GPL-3.0</span>
     <div class="foot-actions">
       <button class="ghost" onclick={handleClearCache}>
         {cacheCleared ? "已清理缓存" : "清理歌词缓存"}
@@ -1027,8 +1151,37 @@
   .toggle input {
     width: 16px;
     height: 16px;
+    flex: none;
     accent-color: #e0566f;
     cursor: pointer;
+  }
+
+  .toggle-rich {
+    gap: 10px;
+  }
+
+  .toggle-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .toggle-desc {
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--ink-2);
+  }
+
+  .inner-toggle {
+    background: var(--surface-card-active);
+    font-size: 12.5px;
+  }
+
+  .pill-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
   }
 
   .card,
@@ -1155,6 +1308,11 @@
     gap: 6px;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .manual-connect.top-connect {
+    padding-top: 0;
+    border-top: 0;
   }
 
   .pin-connect-row {

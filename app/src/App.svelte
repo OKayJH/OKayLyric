@@ -51,7 +51,7 @@
       }
     }).then((u) => (unState = u));
 
-    onOpenSettings(() => openModal("settings", "display")).then((u) => (unSettings = u));
+    onOpenSettings((tab) => openModal("settings", tab || "display")).then((u) => (unSettings = u));
     onOpenCompanion(() => openModal("settings", "companion")).then((u) => (unCompanion = u));
     onOpenHistory(() => openModal("history")).then((u) => (unHistory = u));
 
@@ -101,7 +101,7 @@
     },
   );
   const isRemote = $derived(!!remoteSync.active);
-  const shareActive = $derived(!!ui?.companion?.running || isRemote);
+  const shareActive = $derived(!!ui?.companion?.running || !!ui?.relay?.running || isRemote);
   const micNeedsPermission = $derived(
     !isRemote &&
       isMobile &&

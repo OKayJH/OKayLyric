@@ -6,6 +6,7 @@ mod companion;
 mod logging;
 mod palette;
 mod peer_client;
+mod relay;
 mod settings;
 
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ use peer_client::{
     parse_peer_target, PeerClient, RemoteFrame, RemoteSyncStatus, SharedStatePayload,
 };
 use recognizer::{RecognizerChain, ShazamRecognizer};
+use relay::{RelayHost, RelayStatus};
 use serde::Serialize;
 use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode};
 use sync_engine::{
@@ -91,6 +93,8 @@ struct AppState {
     companion_track_summary: Arc<Mutex<(String, String)>>,
     companion_tx: watch::Sender<String>,
     companion_action_tx: mpsc::UnboundedSender<CompanionAction>,
+    relay_host: tokio::sync::Mutex<RelayHost>,
+    relay_status: Arc<Mutex<RelayStatus>>,
     peer_discovery: PeerDiscovery,
     peer_client: tokio::sync::Mutex<PeerClient>,
     remote_status: Arc<Mutex<RemoteSyncStatus>>,
@@ -114,6 +118,7 @@ struct UiState {
     platform_kind: &'static str,
     device_name: String,
     companion: CompanionStatus,
+    relay: RelayStatus,
     remote_sync: RemoteSyncStatus,
     discovered_peers: Vec<DiscoveredPeer>,
     mobile_permissions: MobilePermissions,
@@ -220,6 +225,7 @@ impl AppState {
         let toast = self.toast_text.lock().unwrap().clone();
         let mobile_permissions = self.mobile_permissions.lock().unwrap().clone();
         let companion = self.companion_status.lock().unwrap().clone();
+        let relay = self.relay_status.lock().unwrap().clone();
         let remote_sync = self.remote_status.lock().unwrap().clone();
         let discovered_peers = self.peer_discovery.list();
         let device_name = resolved_device_name(&settings);
@@ -233,6 +239,7 @@ impl AppState {
             platform_kind: current_platform_kind(),
             device_name,
             companion,
+            relay,
             remote_sync,
             discovered_peers,
             mobile_permissions,
@@ -419,6 +426,11 @@ async fn apply_companion_enabled(
         // 开启本机共享前自动断开远程同步并恢复本机独立识曲
         let _ = disconnect_remote_internal(app, state).await;
     }
+    if enabled && state.relay_status.lock().unwrap().running {
+        let mut relay = state.relay_host.lock().await;
+        relay.stop();
+        state.settings.lock().unwrap().relay_enabled = false;
+    }
 
     let (port, preferred_host, dev_name) = {
         let mut s = state.settings.lock().unwrap();
@@ -451,6 +463,62 @@ async fn apply_companion_enabled(
         let mut srv = state.companion_srv.lock().await;
         srv.stop();
         srv.status()
+    };
+
+    push_state(app, state);
+    Ok(status)
+}
+
+async fn apply_relay_enabled(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    enabled: bool,
+) -> Result<RelayStatus, String> {
+    if enabled && state.is_remote_active() {
+        let _ = disconnect_remote_internal(app, state).await;
+    }
+    if enabled && state.companion_status.lock().unwrap().running {
+        let mut srv = state.companion_srv.lock().await;
+        srv.stop();
+        state.settings.lock().unwrap().companion_enabled = false;
+    }
+
+    let dev_name = {
+        let mut s = state.settings.lock().unwrap();
+        s.relay_enabled = enabled;
+        resolved_device_name(&s)
+    };
+    state.save_settings();
+
+    let status = if enabled {
+        let app_cb = app.clone();
+        let st_cb = state.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            push_state(&app_cb, &st_cb);
+        });
+        let mut relay = state.relay_host.lock().await;
+        match relay
+            .start(
+                dev_name,
+                current_platform_kind().to_string(),
+                state.companion_tx.subscribe(),
+                state.companion_action_tx.clone(),
+                Some(notify),
+            )
+            .await
+        {
+            Ok(st) => st,
+            Err(err) => {
+                state.settings.lock().unwrap().relay_enabled = false;
+                state.save_settings();
+                push_state(app, state);
+                return Err(err);
+            }
+        }
+    } else {
+        let mut relay = state.relay_host.lock().await;
+        relay.stop();
+        relay.status()
     };
 
     push_state(app, state);
@@ -971,6 +1039,9 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
                         .open_path(st.paths.log_dir.to_string_lossy(), None::<&str>);
                 }
                 "quit" => {
+                    if let Ok(mut relay) = st.relay_host.try_lock() {
+                        relay.stop();
+                    }
                     let _ = st.cmd.try_send(EngineCommand::Shutdown);
                     app.exit(0);
                 }
@@ -1300,6 +1371,23 @@ async fn set_lyrics_options(
 }
 
 #[tauri::command]
+async fn set_hold_lyrics_until_next_track(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.settings.lock().unwrap().hold_lyrics_until_next_track = enabled;
+    state.save_settings();
+    state
+        .cmd
+        .send(EngineCommand::SetHoldLyricsUntilNextTrack(enabled))
+        .await
+        .map_err(|e| e.to_string())?;
+    push_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
 fn set_always_on_top(
     pinned: bool,
     app: AppHandle,
@@ -1456,6 +1544,23 @@ async fn set_companion_host(
 }
 
 #[tauri::command]
+async fn set_relay_enabled(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RelayStatus, String> {
+    apply_relay_enabled(&app, state.inner(), enabled).await
+}
+
+#[tauri::command]
+async fn refresh_relay_code(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RelayStatus, String> {
+    apply_relay_enabled(&app, state.inner(), true).await
+}
+
+#[tauri::command]
 fn list_discovered_peers(app: AppHandle, state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeer> {
     let peers = state.peer_discovery.list();
     push_state(&app, &state);
@@ -1478,11 +1583,17 @@ async fn connect_remote_peer(
         peer_platform.as_deref(),
     )?;
 
-    // 接收其他设备共享时停止本机共享与本机采集，防止循环同步并节省电量
+    // 接收其他设备共享时停止本机局域网与跨网段共享及本机采集，防止循环同步并节省电量
     if state.companion_status.lock().unwrap().running {
         let mut srv = state.companion_srv.lock().await;
         srv.stop();
         state.settings.lock().unwrap().companion_enabled = false;
+        state.save_settings();
+    }
+    if state.relay_status.lock().unwrap().running {
+        let mut relay = state.relay_host.lock().await;
+        relay.stop();
+        state.settings.lock().unwrap().relay_enabled = false;
         state.save_settings();
     }
     let _ = state
@@ -1753,8 +1864,12 @@ pub fn run() {
         #[cfg(desktop)]
         let initial_source: Arc<dyn AudioSource> = Arc::new(NoAudio);
 
+        let engine_cfg = EngineConfig {
+            hold_lyrics_until_next_track: settings.hold_lyrics_until_next_track,
+            ..EngineConfig::default()
+        };
         let engine = SyncEngine::new(
-            EngineConfig::default(),
+            engine_cfg,
             settings.audio_mode,
             initial_source,
             recognizers,
@@ -1775,6 +1890,9 @@ pub fn run() {
         let companion_track_summary = companion_srv.track_summary_handle();
         let (companion_tx, _) = watch::channel(String::new());
         let (companion_action_tx, mut companion_action_rx) = mpsc::unbounded_channel();
+
+        let relay_host = RelayHost::new();
+        let relay_status = relay_host.status_handle();
 
         let peer_client = PeerClient::new();
         let remote_status = peer_client.status_handle();
@@ -1812,6 +1930,8 @@ pub fn run() {
             companion_track_summary,
             companion_tx,
             companion_action_tx,
+            relay_host: tokio::sync::Mutex::new(relay_host),
+            relay_status,
             peer_discovery,
             peer_client: tokio::sync::Mutex::new(peer_client),
             remote_status,
@@ -1820,13 +1940,21 @@ pub fn run() {
         });
         app.manage(state.clone());
 
-        // 三端通用：若上次开启了本机局域网共享则自动恢复
+        // 三端通用：若上次开启了本机共享则自动恢复
         if settings.companion_enabled {
             let app_comp = app.handle().clone();
             let st_comp = state.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = apply_companion_enabled(&app_comp, &st_comp, true).await {
                     log::warn!("自动启动局域网共享服务失败: {err}");
+                }
+            });
+        } else if settings.relay_enabled {
+            let app_rel = app.handle().clone();
+            let st_rel = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = apply_relay_enabled(&app_rel, &st_rel, true).await {
+                    log::warn!("自动恢复跨网段共享失败: {err}");
                 }
             });
         }
@@ -2075,6 +2203,7 @@ pub fn run() {
             set_theme,
             set_appearance,
             set_lyrics_options,
+            set_hold_lyrics_until_next_track,
             set_always_on_top,
             set_click_through,
             set_launch_at_startup,
@@ -2084,6 +2213,8 @@ pub fn run() {
             set_companion_enabled,
             refresh_companion_token,
             set_companion_host,
+            set_relay_enabled,
+            refresh_relay_code,
             list_discovered_peers,
             connect_remote_peer,
             disconnect_remote_peer,
