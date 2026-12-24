@@ -171,12 +171,8 @@ jobs:
         working-directory: app
         run: npx tauri ios init --ci
 
-      - name: Prebuild Rust Core for iOS & Patch Info.plist
-        env:
-          TAURI_IOS_PROJECT_PATH: ${{ github.workspace }}/app/src-tauri/gen/apple
-          TAURI_IOS_APP_NAME: okaylyric-app
+      - name: Patch iOS Info.plist Permissions
         run: |
-          cargo build --release --target aarch64-apple-ios --lib --manifest-path app/src-tauri/Cargo.toml
           INFO_PLIST=$(find app/src-tauri/gen/apple -maxdepth 2 -name "Info.plist" | head -n 1)
           echo "Patching Info.plist: ${INFO_PLIST}"
           test -n "${INFO_PLIST}"
@@ -189,29 +185,17 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes:0" "$INFO_PLIST" >/dev/null 2>&1 || \
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$INFO_PLIST"
 
-      - name: Build Unsigned iOS App & Package IPA
+      - name: Build Unsigned iOS IPA
+        working-directory: app
+        run: npx tauri ios build --ci --target aarch64 --no-sign
+
+      - name: Collect iOS Unsigned IPA
         run: |
-          XCODEPROJ=$(find app/src-tauri/gen/apple -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          SCHEME="$(basename "${XCODEPROJ}" .xcodeproj)_iOS"
-          echo "Building Xcode project=${XCODEPROJ} scheme=${SCHEME}"
-          xcodebuild \
-            -project "${XCODEPROJ}" \
-            -scheme "${SCHEME}" \
-            -configuration release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath build/ios \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            build
-          mkdir -p dist-mobile/Payload
-          APP_PATH=$(find build/ios/Build/Products -maxdepth 3 -name "*.app" -type d | head -n 1)
-          echo "Found iOS app: ${APP_PATH}"
-          test -n "${APP_PATH}"
-          cp -R "${APP_PATH}" dist-mobile/Payload/
-          (cd dist-mobile && zip -qry OKayLyric-ios-unsigned.ipa Payload)
+          mkdir -p dist-mobile
+          IPA_PATH=$(find app/src-tauri/gen/apple/build -type f -name "*.ipa" | head -n 1)
+          echo "Found iOS IPA: ${IPA_PATH}"
+          test -n "${IPA_PATH}"
+          cp "${IPA_PATH}" dist-mobile/OKayLyric-ios-unsigned.ipa
 
       - name: Upload iOS Unsigned IPA
         uses: actions/upload-artifact@v4
