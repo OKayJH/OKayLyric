@@ -213,11 +213,14 @@ const previewHarness = {
     notice: null,
     contentRev: 1,
     platformKind: "windows",
+    deviceName: "Windows 电脑",
     companion: {
       running: true,
+      deviceId: "self-windows-demo",
+      deviceName: "Windows 电脑",
       host: "192.168.1.28",
-      url: "http://192.168.1.28:18765/?token=9f2a4c8e1b0d",
-      token: "9f2a4c8e1b0d",
+      url: "http://192.168.1.28:18765/?token=482916",
+      token: "482916",
       port: 18765,
       qrSvg: DEMO_QR_SVG,
       clientCount: 1,
@@ -226,6 +229,34 @@ const previewHarness = {
         { ip: "100.64.0.10", label: "100.64.0.10 · 隧道网络（虚拟）", isVirtual: true },
       ],
     },
+    remoteSync: {
+      active: false,
+      connected: false,
+      peerName: "",
+      peerPlatform: "",
+      peerUrl: "",
+      error: null,
+    },
+    discoveredPeers: [
+      {
+        deviceId: "peer-android-demo",
+        deviceName: "客厅手机",
+        platform: "android",
+        host: "192.168.1.66",
+        port: 18765,
+        trackTitle: "晴天",
+        trackArtist: "周杰伦",
+      },
+      {
+        deviceId: "peer-iphone-demo",
+        deviceName: "随身 iPhone",
+        platform: "ios",
+        host: "192.168.1.88",
+        port: 18765,
+        trackTitle: "",
+        trackArtist: "",
+      },
+    ],
     mobilePermissions: {
       microphone: "granted",
       overlay: "granted",
@@ -279,7 +310,33 @@ const previewHarness = {
       const p = q.get("platform");
       this.state.platformKind = p;
       if (p === "android") {
+        this.state.deviceName = "Android 手机";
         this.state.activeDeviceName = "手机麦克风";
+        this.state.companion = {
+          running: true,
+          deviceId: "self-android-demo",
+          deviceName: "Android 手机",
+          host: "192.168.1.66",
+          url: "http://192.168.1.66:18765/?token=731504",
+          token: "731504",
+          port: 18765,
+          qrSvg: DEMO_QR_SVG,
+          clientCount: 1,
+          candidates: [
+            { ip: "192.168.1.66", label: "192.168.1.66 · wlan0", isVirtual: false },
+          ],
+        };
+        this.state.discoveredPeers = [
+          {
+            deviceId: "peer-win-demo",
+            deviceName: "书房电脑",
+            platform: "windows",
+            host: "192.168.1.28",
+            port: 18765,
+            trackTitle: "晴天",
+            trackArtist: "周杰伦",
+          },
+        ];
         this.state.mobilePermissions = {
           microphone: "granted",
           overlay: "granted",
@@ -290,7 +347,33 @@ const previewHarness = {
           pipSupported: false,
         };
       } else if (p === "ios") {
+        this.state.deviceName = "iPhone";
         this.state.activeDeviceName = "iPhone 麦克风";
+        this.state.companion = {
+          running: true,
+          deviceId: "self-ios-demo",
+          deviceName: "iPhone",
+          host: "192.168.1.88",
+          url: "http://192.168.1.88:18765/?token=604921",
+          token: "604921",
+          port: 18765,
+          qrSvg: DEMO_QR_SVG,
+          clientCount: 0,
+          candidates: [
+            { ip: "192.168.1.88", label: "192.168.1.88 · en0", isVirtual: false },
+          ],
+        };
+        this.state.discoveredPeers = [
+          {
+            deviceId: "peer-win-demo",
+            deviceName: "书房电脑",
+            platform: "windows",
+            host: "192.168.1.28",
+            port: 18765,
+            trackTitle: "晴天",
+            trackArtist: "周杰伦",
+          },
+        ];
         this.state.mobilePermissions = {
           microphone: "granted",
           overlay: "granted",
@@ -301,6 +384,23 @@ const previewHarness = {
           pipSupported: true,
         };
       }
+    }
+    if (q.get("remote") === "1") {
+      const fromMobile = this.state.platformKind === "windows";
+      const peerName = fromMobile ? "Android 手机" : "Windows 电脑";
+      const peerPlatform = fromMobile ? "android" : "windows";
+      const peerUrl = fromMobile ? "http://192.168.1.66:18765" : "http://192.168.1.28:18765";
+      this.state.companion.running = false;
+      this.state.settings.companionEnabled = false;
+      this.state.remoteSync = {
+        active: true,
+        connected: true,
+        peerName,
+        peerPlatform,
+        peerUrl,
+        error: null,
+      };
+      this.state.activeDeviceName = `同步自 ${peerName}`;
     }
     if (q.get("nolyrics") === "1") {
       this.state.lyrics = { synced: [], plain: null, instrumental: false, hasWordTiming: false, hasTranslation: false, source: "" };
@@ -366,13 +466,23 @@ const previewHarness = {
       this.emit();
     }
     if (cmd === "set_companion_enabled") {
+      if (args.enabled && this.state.remoteSync.active) {
+        this.state.remoteSync = {
+          active: false,
+          connected: false,
+          peerName: "",
+          peerPlatform: "",
+          peerUrl: "",
+          error: null,
+        };
+      }
       this.state.settings.companionEnabled = args.enabled;
       this.state.companion.running = args.enabled;
       this.emit();
       return structuredClone(this.state.companion);
     }
     if (cmd === "refresh_companion_token") {
-      const nextTok = Math.random().toString(16).slice(2, 14);
+      const nextTok = String(100000 + Math.floor(Math.random() * 900000));
       this.state.companion.token = nextTok;
       this.state.companion.url = `http://${this.state.companion.host}:18765/?token=${nextTok}`;
       this.emit();
@@ -386,6 +496,44 @@ const previewHarness = {
     }
     if (cmd === "get_companion_status") {
       return structuredClone(this.state.companion);
+    }
+    if (cmd === "list_discovered_peers") {
+      return structuredClone(this.state.discoveredPeers);
+    }
+    if (cmd === "connect_remote_peer") {
+      const addr = (args.address || "").trim();
+      const pin = (args.pin || "").trim();
+      if (!addr) throw new Error("请输入对方的共享链接或局域网地址");
+      if (!pin && !addr.includes("token=")) {
+        throw new Error("请输入对方的 6 位配对码或粘贴包含口令的完整共享链接");
+      }
+      this.state.companion.running = false;
+      this.state.settings.companionEnabled = false;
+      const peerName = args.peerName || addr;
+      this.state.remoteSync = {
+        active: true,
+        connected: true,
+        peerName,
+        peerPlatform: args.peerPlatform || "",
+        peerUrl: addr.startsWith("http") ? addr.split("?")[0] : `http://${addr}`,
+        error: null,
+      };
+      this.state.activeDeviceName = `同步自 ${peerName}`;
+      this.emit();
+      return structuredClone(this.state.remoteSync);
+    }
+    if (cmd === "disconnect_remote_peer") {
+      this.state.remoteSync = {
+        active: false,
+        connected: false,
+        peerName: "",
+        peerPlatform: "",
+        peerUrl: "",
+        error: null,
+      };
+      this.state.activeDeviceName = this.state.platformKind === "windows" ? "扬声器 (Realtek Audio)" : "手机麦克风";
+      this.emit();
+      return structuredClone(this.state.remoteSync);
     }
     if (cmd === "get_mobile_permissions") {
       return structuredClone(this.state.mobilePermissions);

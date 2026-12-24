@@ -90,8 +90,23 @@
   const showTranslation = $derived(settings.showTranslation ?? true);
   const clickThrough = $derived(!!settings.clickThrough);
   const mobileOverlayOn = $derived(!!settings.mobileOverlayEnabled);
+  const remoteSync = $derived(
+    ui?.remoteSync ?? {
+      active: false,
+      connected: false,
+      peerName: "",
+      peerPlatform: "",
+      peerUrl: "",
+      error: null,
+    },
+  );
+  const isRemote = $derived(!!remoteSync.active);
+  const shareActive = $derived(!!ui?.companion?.running || isRemote);
   const micNeedsPermission = $derived(
-    isMobile && ui?.mobilePermissions?.microphone && ui.mobilePermissions.microphone !== "granted",
+    !isRemote &&
+      isMobile &&
+      ui?.mobilePermissions?.microphone &&
+      ui.mobilePermissions.microphone !== "granted",
   );
 
   const fontStack = $derived.by(() => {
@@ -121,6 +136,7 @@
   });
 
   const stateMeta = $derived.by(() => {
+    if (isRemote && !remoteSync.connected) return { label: "连接中", cls: "recognizing" };
     if (ui?.monitoringPaused) return { label: "已暂停", cls: "idle" };
     switch (engineState) {
       case "listening":
@@ -301,6 +317,11 @@
       {:else}
         <span class="track-name muted" data-tauri-drag-region>{stateMeta.label}</span>
       {/if}
+      {#if isRemote}
+        <span class="remote-tag" title={`正在同步「${remoteSync.peerName || "远程设备"}」的实时歌词`}>
+          同步自 {remoteSync.peerName || "远程设备"}
+        </span>
+      {/if}
     </div>
 
     {#if !isMobile}
@@ -342,21 +363,27 @@
           <i></i><i></i><i></i><i></i><i></i>
         </div>
         <p class="lead">
-          {#if ui?.monitoringPaused}
-            已暂停监听
+          {#if isRemote && !remoteSync.connected}
+            正在连接共享设备…
+          {:else if ui?.monitoringPaused}
+            {isRemote ? "对方已暂停监听" : "已暂停监听"}
           {:else if micNeedsPermission}
             需要麦克风权限
           {:else if engineState === "recognizing"}
-            正在识别曲目…
+            {isRemote ? "对方正在识别曲目…" : "正在识别曲目…"}
           {:else if engineState === "listening"}
-            正在监听音频…
+            {isRemote ? "对方正在监听音频…" : "正在监听音频…"}
           {:else}
-            等待播放音乐
+            {isRemote ? "等待对方播放音乐" : "等待播放音乐"}
           {/if}
         </p>
         {#if layout === "multi"}
           <p class="sub">
-            {#if ui?.monitoringPaused}
+            {#if isRemote}
+              {remoteSync.error
+                ? remoteSync.error
+                : `正在同步「${remoteSync.peerName || "其他设备"}」的实时歌词，点击下方可随时断开并切回本机独立识曲`}
+            {:else if ui?.monitoringPaused}
               {isMobile ? "轻触屏幕并点击下方按钮恢复持续监听" : "点击下方恢复监听或通过托盘菜单重新开启"}
             {:else if micNeedsPermission}
               授予麦克风权限后即可自动识别周围环境或扬声器播放的歌曲
@@ -415,13 +442,23 @@
 
   <!-- 悬停 / 轻触控制条 -->
   <footer class={["controls", !!activeModal && "behind-modal"]}>
-    <button
-      class="pill-btn"
-      onclick={cycleMode}
-      title={`切换音频源（当前：${modeLabel} · ${ui?.activeDeviceName || "默认设备"}）`}
-    >
-      {modeLabel}
-    </button>
+    {#if isRemote}
+      <button
+        class="pill-btn on"
+        onclick={() => invoke("disconnect_remote_peer")}
+        title={`断开「${remoteSync.peerName || "其他设备"}」并恢复本机独立识曲`}
+      >
+        断开同步
+      </button>
+    {:else}
+      <button
+        class="pill-btn"
+        onclick={cycleMode}
+        title={`切换音频源（当前：${modeLabel} · ${ui?.activeDeviceName || "默认设备"}）`}
+      >
+        {modeLabel}
+      </button>
+    {/if}
 
     {#if isMobile}
       <button
@@ -504,19 +541,19 @@
           <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" />
         </svg>
       </button>
-
-      <button
-        class={["icon", ui?.companion?.running && "on"]}
-        onclick={() => openModal("settings", "companion")}
-        aria-label="手机扫码副屏"
-        title="手机扫码副屏"
-      >
-        <svg viewBox="0 0 16 16">
-          <rect x="4.5" y="2" width="7" height="12" rx="1.5" />
-          <path d="M7.3 11.8h1.4" />
-        </svg>
-      </button>
     {/if}
+
+    <button
+      class={["icon", shareActive && "on"]}
+      onclick={() => openModal("settings", "companion")}
+      aria-label="设备共享"
+      title="设备共享（双向同步）"
+    >
+      <svg viewBox="0 0 16 16">
+        <path d="M2.5 5.5h8M8 3l2.5 2.5L8 8" />
+        <path d="M13.5 10.5h-8M8 8l-2.5 2.5L8 13" />
+      </svg>
+    </button>
 
     <button
       class="icon"
@@ -798,6 +835,18 @@
     font-weight: 500;
   }
 
+  .remote-tag {
+    flex: none;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-control);
+    color: var(--ink-2);
+    white-space: nowrap;
+    backdrop-filter: blur(8px);
+  }
+
   .caption {
     display: flex;
     gap: 2px;
@@ -1022,14 +1071,14 @@
   .controls {
     position: absolute;
     z-index: 5;
-    left: 12px;
-    right: 12px;
+    left: 10px;
+    right: 10px;
     bottom: 10px;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 4px;
     opacity: 0;
     transform: translateY(5px);
     transition: opacity 0.22s ease, transform 0.22s ease;
@@ -1038,10 +1087,10 @@
 
   main.mobile .controls {
     bottom: calc(14px + env(safe-area-inset-bottom));
-    left: 10px;
-    right: 10px;
+    left: 8px;
+    right: 8px;
     justify-content: center;
-    gap: 5px;
+    gap: 4px;
   }
 
   .awake .controls {
@@ -1051,8 +1100,8 @@
   }
 
   .pill-btn {
-    height: 28px;
-    padding: 0 10px;
+    height: 26px;
+    padding: 0 8px;
     border: 0;
     border-radius: 999px;
     background: var(--surface-control);
@@ -1061,12 +1110,13 @@
     font-weight: 600;
     cursor: pointer;
     backdrop-filter: blur(8px);
+    white-space: nowrap;
   }
 
   main.mobile .pill-btn {
-    height: 31px;
-    padding: 0 10px;
-    font-size: 12px;
+    height: 29px;
+    padding: 0 8px;
+    font-size: 11.5px;
   }
 
   .pill-btn:hover {
@@ -1079,8 +1129,8 @@
   }
 
   .icon {
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     border: 0;
     border-radius: 50%;
     background: var(--surface-control);
@@ -1092,8 +1142,8 @@
   }
 
   main.mobile .icon {
-    width: 31px;
-    height: 31px;
+    width: 29px;
+    height: 29px;
   }
 
   .icon:hover {
@@ -1106,8 +1156,8 @@
   }
 
   .icon svg {
-    width: 14px;
-    height: 14px;
+    width: 13.5px;
+    height: 13.5px;
     fill: none;
     stroke: currentColor;
     stroke-width: 1.5;
@@ -1118,30 +1168,30 @@
   .nudge {
     display: inline-flex;
     align-items: center;
-    height: 28px;
+    height: 26px;
     border-radius: 999px;
     background: var(--surface-control);
     backdrop-filter: blur(8px);
-    font-size: 11.5px;
+    font-size: 11px;
     font-family: var(--font-mono);
   }
 
   main.mobile .nudge {
-    height: 31px;
+    height: 29px;
   }
 
   .nudge button {
     border: 0;
     background: none;
     height: 100%;
-    padding: 0 7px;
+    padding: 0 6px;
     cursor: pointer;
     border-radius: 999px;
     color: var(--ink);
   }
 
   main.mobile .nudge button {
-    padding: 0 6px;
+    padding: 0 5px;
   }
 
   .nudge button:hover {
@@ -1149,12 +1199,12 @@
   }
 
   .nudge .nudge-val {
-    min-width: 44px;
-    padding: 0 4px;
+    min-width: 38px;
+    padding: 0 3px;
     color: var(--ink-2);
   }
 
   main.mobile .nudge .nudge-val {
-    min-width: 38px;
+    min-width: 34px;
   }
 </style>

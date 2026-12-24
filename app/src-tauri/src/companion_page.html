@@ -11,7 +11,7 @@
     <meta name="apple-mobile-web-app-title" content="OKayLyric" />
     <meta name="theme-color" content="#1c1020" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <title>OKayLyric 无线副屏</title>
+    <title>OKayLyric 同步歌词</title>
     <style>
       :root {
         --ink: #ffffff;
@@ -352,8 +352,8 @@
           <span class="dot" id="statusDot"></span>
           <img class="cover" id="coverImg" alt="" />
           <div class="meta">
-            <div class="title" id="songTitle">OKayLyric 无线副屏</div>
-            <div class="artist" id="songArtist">正在连接桌面端…</div>
+            <div class="title" id="songTitle">OKayLyric 同步歌词</div>
+            <div class="artist" id="songArtist">正在连接共享设备…</div>
           </div>
         </div>
         <span class="conn" id="connBadge">连接中</span>
@@ -363,7 +363,7 @@
         <div class="track" id="lyricTrack"></div>
         <div class="center" id="emptyState">
           <p class="lead" id="emptyLead">等待播放音乐</p>
-          <p class="sub" id="emptySub">电脑端播放任意音乐或视频背景声，手机屏幕将实时同步滚动歌词</p>
+          <p class="sub" id="emptySub">共享设备播放任意音乐或视频背景声，当前屏幕将实时同步滚动歌词</p>
         </div>
       </section>
     </div>
@@ -490,10 +490,10 @@
             emptySub.textContent = "请稍候片刻";
           } else if (state?.state === "listening") {
             emptyLead.textContent = "正在监听音频…";
-            emptySub.textContent = "电脑端正在分析声音特征";
+            emptySub.textContent = "共享设备正在分析声音特征";
           } else {
             emptyLead.textContent = "等待播放音乐";
-            emptySub.textContent = "电脑端播放任意音乐或视频背景声，手机屏幕将实时同步滚动歌词";
+            emptySub.textContent = "共享设备播放任意音乐或视频背景声，当前屏幕将实时同步滚动歌词";
           }
           return;
         }
@@ -541,6 +541,9 @@
           next.state === "recognizing" || next.state === "listening" || next.state === "resyncing" ? "busy" : ""
         );
 
+        if (next.deviceName) {
+          connBadge.textContent = `同步自 ${next.deviceName}`;
+        }
         if (next.track) {
           songTitle.textContent = next.track.title;
           songArtist.textContent = next.track.artist || "";
@@ -551,7 +554,7 @@
             coverImg.style.display = "none";
           }
         } else {
-          songTitle.textContent = "OKayLyric 无线副屏";
+          songTitle.textContent = next.deviceName ? `同步自 ${next.deviceName}` : "OKayLyric 同步歌词";
           songArtist.textContent = next.monitoringPaused ? "监听已暂停" : "等待播放";
           coverImg.style.display = "none";
         }

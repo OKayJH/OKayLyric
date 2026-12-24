@@ -24,6 +24,12 @@
   let companionBusy = $state(false);
   let companionError = $state("");
   let mobileNotice = $state("");
+  let selectedPeerId = $state(null);
+  let peerPinInput = $state("");
+  let manualAddress = $state("");
+  let manualPin = $state("");
+  let peerBusy = $state(false);
+  let peerError = $state("");
 
   const platformKind = $derived(ui?.platformKind ?? "windows");
   const isAndroid = $derived(platformKind === "android");
@@ -40,6 +46,92 @@
     if (!raw.includes("<svg")) return "";
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(raw)}`;
   });
+
+  const discoveredPeers = $derived(ui?.discoveredPeers ?? []);
+  const remoteSync = $derived(
+    ui?.remoteSync ?? {
+      active: false,
+      connected: false,
+      peerName: "",
+      peerPlatform: "",
+      peerUrl: "",
+      error: null,
+    },
+  );
+
+  function fmtPin(tok) {
+    const raw = String(tok ?? "").trim();
+    if (raw.length === 6 && /^\d+$/.test(raw)) {
+      return `${raw.slice(0, 3)} ${raw.slice(3)}`;
+    }
+    return raw;
+  }
+
+  function platformLabel(kind) {
+    if (kind === "windows") return "Windows 电脑";
+    if (kind === "android") return "Android 手机";
+    if (kind === "ios") return "iPhone";
+    return "共享设备";
+  }
+
+  async function refreshDiscoveredPeers() {
+    peerError = "";
+    try {
+      await invoke("list_discovered_peers");
+    } catch (err) {
+      peerError = String(err);
+    }
+  }
+
+  async function connectDiscoveredPeer(peer) {
+    peerBusy = true;
+    peerError = "";
+    try {
+      await invoke("connect_remote_peer", {
+        address: `${peer.host}:${peer.port}`,
+        pin: peerPinInput.trim(),
+        peerName: peer.deviceName,
+        peerPlatform: peer.platform,
+      });
+      selectedPeerId = null;
+      peerPinInput = "";
+    } catch (err) {
+      peerError = String(err);
+    } finally {
+      peerBusy = false;
+    }
+  }
+
+  async function connectManualPeer() {
+    peerBusy = true;
+    peerError = "";
+    try {
+      await invoke("connect_remote_peer", {
+        address: manualAddress.trim(),
+        pin: manualPin.trim() || null,
+        peerName: null,
+        peerPlatform: null,
+      });
+      manualAddress = "";
+      manualPin = "";
+    } catch (err) {
+      peerError = String(err);
+    } finally {
+      peerBusy = false;
+    }
+  }
+
+  async function disconnectRemotePeer() {
+    peerBusy = true;
+    peerError = "";
+    try {
+      await invoke("disconnect_remote_peer");
+    } catch (err) {
+      peerError = String(err);
+    } finally {
+      peerBusy = false;
+    }
+  }
 
   function applyAppearance() {
     invoke("set_appearance", {
@@ -193,24 +285,24 @@
     </button>
   </div>
 
-  <div class={["tabs", !isMobile && "tabs-4"]} role="tablist">
+  <div class="tabs tabs-4" role="tablist">
     <button class={activeTab === "display" ? "active" : ""} onclick={() => (activeTab = "display")}>
       外观与歌词
     </button>
     <button class={activeTab === "audio" ? "active" : ""} onclick={() => (activeTab = "audio")}>
       音频与偏移
     </button>
+    <button
+      class={activeTab === "companion" ? "active" : ""}
+      onclick={() => (activeTab = "companion")}
+    >
+      设备共享
+    </button>
     {#if isMobile}
       <button class={activeTab === "mobile" ? "active" : ""} onclick={() => (activeTab = "mobile")}>
         权限与悬浮
       </button>
     {:else}
-      <button
-        class={activeTab === "companion" ? "active" : ""}
-        onclick={() => (activeTab = "companion")}
-      >
-        手机副屏
-      </button>
       <button
         class={activeTab === "shortcuts" ? "active" : ""}
         onclick={() => (activeTab = "shortcuts")}
@@ -442,9 +534,34 @@
           <button onclick={() => invoke("adjust_offset", { deltaMs: 500 })}>+0.5s</button>
         </div>
       </div>
-    {:else if activeTab === "companion" && !isMobile}
+    {:else if activeTab === "companion"}
+      <p class="hint">
+        电脑与手机默认各自独立识别音乐；处于同一局域网时，任意设备都可开启共享，或接入另一台设备实时同步歌词。
+      </p>
+
+      {#if remoteSync.active}
+        <div class="sync-active-card">
+          <div class="row-between">
+            <span class="label">当前正在同步其他设备</span>
+            <span class={["conn-pill", remoteSync.connected && "ok"]}>
+              {remoteSync.connected ? "已同步" : "连接中"}
+            </span>
+          </div>
+          <div class="peer-active-name">{remoteSync.peerName || "远程设备"}</div>
+          <div class="dev-note">
+            {platformLabel(remoteSync.peerPlatform)} · {remoteSync.peerUrl}
+          </div>
+          {#if remoteSync.error}
+            <p class="err-note">{remoteSync.error}</p>
+          {/if}
+          <button class="action-btn" disabled={peerBusy} onclick={disconnectRemotePeer}>
+            断开并切回本机独立识曲
+          </button>
+        </div>
+      {/if}
+
       <label class="toggle">
-        <span>开启局域网手机副屏</span>
+        <span>共享本机歌词（{ui.deviceName || "当前设备"}）</span>
         <input
           type="checkbox"
           disabled={companionBusy}
@@ -453,10 +570,6 @@
         />
       </label>
 
-      <p class="hint">
-        手机与电脑处于同一局域网时，使用手机相机或浏览器扫描下方二维码即可全屏同步当前歌词，并支持远程暂停与时间偏移微调。
-      </p>
-
       {#if companionError}
         <p class="err-note">{companionError}</p>
       {/if}
@@ -464,16 +577,29 @@
       {#if ui?.companion?.running}
         <div class="qr-card">
           <div class="row-between">
-            <span class="label">扫码打开手机同步副屏</span>
+            <span class="label">配对码与扫码连接</span>
             <span class="conn-pill">
               {ui.companion.clientCount > 0 ? `已连接 ${ui.companion.clientCount} 台` : "等待连接"}
             </span>
           </div>
-          {#if qrDataUrl}
-            <div class="qr-box">
-              <img src={qrDataUrl} alt="手机扫码连接二维码" />
+
+          <div class="share-grid">
+            {#if qrDataUrl}
+              <div class="qr-box">
+                <img src={qrDataUrl} alt="设备共享二维码" />
+              </div>
+            {/if}
+            <div class="share-side">
+              <div class="pin-block">
+                <span class="pin-caption">6 位配对码</span>
+                <span class="pin-value">{fmtPin(ui.companion.token)}</span>
+              </div>
+              <p class="hint">
+                另一台设备在「设备共享」输入此配对码，或直接用手机扫码打开同步页。
+              </p>
             </div>
-          {/if}
+          </div>
+
           {#if (ui.companion.candidates ?? []).length > 1}
             <div class="field">
               <label class="label" for="lan-host-select">局域网网卡地址</label>
@@ -489,21 +615,113 @@
               </select>
             </div>
           {/if}
+
           <div class="url-box" title={ui.companion.url}>{ui.companion.url}</div>
           <div class="qr-actions">
             <button class="action-btn" onclick={copyCompanionUrl}>
-              {companionCopied ? "已复制链接" : "复制访问地址"}
+              {companionCopied ? "已复制链接" : "复制共享链接"}
             </button>
             <button class="action-btn" disabled={companionBusy} onclick={refreshCompanionToken}>
-              刷新配对口令
+              刷新配对码
             </button>
           </div>
         </div>
-      {:else}
+      {/if}
+
+      {#if !remoteSync.active}
         <div class="card">
-          <p class="hint">
-            开启后将在局域网启动本地歌词同步服务并生成随机配对口令，仅持有当前二维码或链接的设备可查看与控制。
-          </p>
+          <div class="row-between">
+            <span class="label">同步其他设备歌词</span>
+            <button class="text-btn" onclick={refreshDiscoveredPeers}>刷新附近设备</button>
+          </div>
+
+          {#if peerError}
+            <p class="err-note">{peerError}</p>
+          {/if}
+
+          {#if discoveredPeers.length > 0}
+            <div class="peer-list">
+              {#each discoveredPeers as peer (peer.deviceId)}
+                <div class="peer-item">
+                  <div class="peer-row">
+                    <div class="perm-info">
+                      <span class="perm-title">
+                        {peer.deviceName}
+                        {#if peer.deviceName !== platformLabel(peer.platform)}
+                          <span class="plat-badge">{platformLabel(peer.platform)}</span>
+                        {/if}
+                      </span>
+                      <span class="perm-desc">
+                        {peer.trackTitle
+                          ? `♪ ${peer.trackTitle}${peer.trackArtist ? ` - ${peer.trackArtist}` : ""}`
+                          : `${peer.host}:${peer.port}`}
+                      </span>
+                    </div>
+                    <button
+                      class="sc-btn"
+                      onclick={() => {
+                        selectedPeerId = selectedPeerId === peer.deviceId ? null : peer.deviceId;
+                        peerPinInput = "";
+                        peerError = "";
+                      }}
+                    >
+                      {selectedPeerId === peer.deviceId ? "取消" : "连接"}
+                    </button>
+                  </div>
+                  {#if selectedPeerId === peer.deviceId}
+                    <div class="pin-connect-row">
+                      <input
+                        class="text-input"
+                        type="text"
+                        inputmode="numeric"
+                        maxlength="16"
+                        placeholder="输入对方 6 位配对码"
+                        bind:value={peerPinInput}
+                      />
+                      <button
+                        class="action-btn compact-btn"
+                        disabled={peerBusy}
+                        onclick={() => connectDiscoveredPeer(peer)}
+                      >
+                        确认同步
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="hint">
+              暂未发现附近正在共享的设备，请确认对方已开启「共享本机歌词」并处于同一无线局域网。
+            </p>
+          {/if}
+
+          <div class="manual-connect">
+            <span class="label">通过共享链接或地址直连</span>
+            <input
+              class="text-input"
+              type="text"
+              placeholder="粘贴完整共享链接，或输入局域网地址"
+              bind:value={manualAddress}
+            />
+            <div class="pin-connect-row">
+              <input
+                class="text-input"
+                type="text"
+                inputmode="numeric"
+                maxlength="16"
+                placeholder="6 位配对码（链接已含时留空）"
+                bind:value={manualPin}
+              />
+              <button
+                class="action-btn compact-btn"
+                disabled={peerBusy}
+                onclick={connectManualPeer}
+              >
+                连接
+              </button>
+            </div>
+          </div>
         </div>
       {/if}
     {:else if activeTab === "mobile" && isMobile}
@@ -814,13 +1032,25 @@
   }
 
   .card,
-  .qr-card {
+  .qr-card,
+  .sync-active-card {
     padding: 9px 11px;
     border-radius: 10px;
     background: var(--surface-card);
     display: flex;
     flex-direction: column;
     gap: 7px;
+  }
+
+  .sync-active-card {
+    border: 1px solid rgba(74, 222, 128, 0.35);
+    background: rgba(74, 222, 128, 0.08);
+  }
+
+  .peer-active-name {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--ink);
   }
 
   .conn-pill {
@@ -831,18 +1061,130 @@
     color: var(--ink);
   }
 
+  .conn-pill.ok {
+    background: rgba(74, 222, 128, 0.22);
+    color: #86efac;
+  }
+
+  .share-grid {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+
+  .share-side {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .pin-block {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--surface-card-active);
+  }
+
+  .pin-caption {
+    font-size: 11px;
+    color: var(--ink-2);
+  }
+
+  .pin-value {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    font-family: var(--font-mono);
+    color: var(--ink);
+  }
+
   .qr-box {
-    align-self: center;
-    padding: 6px;
-    border-radius: 10px;
+    flex: none;
+    padding: 5px;
+    border-radius: 9px;
     background: #ffffff;
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
   }
 
   .qr-box img {
     display: block;
-    width: 132px;
-    height: 132px;
+    width: 108px;
+    height: 108px;
+  }
+
+  .peer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .peer-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .peer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .plat-badge {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 500;
+    background: var(--surface-card-active);
+    color: var(--ink-2);
+    vertical-align: middle;
+  }
+
+  .manual-connect {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .pin-connect-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .text-input {
+    width: 100%;
+    min-width: 0;
+    flex: 1;
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-card-active);
+    color: var(--ink);
+    font-size: 12px;
+    font-family: var(--font-mono);
+    outline: none;
+  }
+
+  .text-input::placeholder {
+    color: var(--ink-3);
+    font-family: var(--font-default);
+  }
+
+  .compact-btn {
+    flex: none;
+    padding: 6px 12px;
   }
 
   .url-box {

@@ -117,7 +117,7 @@ impl Default for EngineConfig {
 }
 
 /// 推向 UI 层的不可变实时状态快照。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub state: EngineState,

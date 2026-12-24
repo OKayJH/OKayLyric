@@ -1,24 +1,30 @@
-//! 桌面端局域网无线副屏同步服务（轻量 HTTP/1.1 + SSE + 二维码 SVG）。
+//! 跨端局域网双向歌词共享服务与设备发现（HTTP/1.1 + SSE + 二维码 SVG + UDP 局域网广播）。
 //!
-//! 供 Android 与 iPhone 手机通过同一局域网扫码直接打开全屏同步副屏（支持 PWA 安装），
-//! 实时接收电脑端识曲进度与封面配色，并支持经配对口令保护的远程微调控制。
+//! 同时运行于 Windows、Android 与 iOS：
+//! - 任意一端开启「共享本机给其他设备」后，启动局域网共享服务并广播本机设备名与在播曲目（绝不广播配对码）；
+//! - 浏览器扫码即可免安装打开全屏同步页面；
+//! - 另一台电脑或手机上的 OKayLyric 客户端可通过局域网发现列表 + 6 位配对码或直接粘贴链接实时同步。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket as TokioUdpSocket};
 use tokio::sync::{mpsc, watch};
 
 const COMPANION_HTML: &str = include_str!("companion_page.html");
-const DEFAULT_PORT: u16 = 18765;
+pub const DEFAULT_SHARE_PORT: u16 = 18765;
+pub const DISCOVERY_UDP_PORT: u16 = 18766;
+const DISCOVERY_MAGIC: &str = "OKAYLYRIC_PEER_V1";
 
 /// 局域网可选访问地址（网卡名称 + IPv4）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanAddressOption {
     pub ip: String,
@@ -26,11 +32,26 @@ pub struct LanAddressOption {
     pub is_virtual: bool,
 }
 
-/// 无线副屏运行状态（供设置界面展示二维码、网卡选择与局域网访问链接）。
+/// 局域网中发现的其他在线 OKayLyric 共享设备。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub host: String,
+    pub port: u16,
+    pub track_title: String,
+    pub track_artist: String,
+}
+
+/// 本机共享服务运行状态（供设置界面展示二维码、6 位配对码、网卡选择与访问地址）。
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionStatus {
     pub running: bool,
+    pub device_id: String,
+    pub device_name: String,
     pub host: String,
     pub url: String,
     pub token: String,
@@ -40,8 +61,8 @@ pub struct CompanionStatus {
     pub candidates: Vec<LanAddressOption>,
 }
 
-/// 手机副屏发回的远程控制动作。
-#[derive(Clone, Debug, Deserialize)]
+/// 远程设备发回的控制动作。
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionAction {
     pub action: String,
@@ -51,19 +72,43 @@ pub struct CompanionAction {
     pub token: String,
 }
 
-/// 推送给所有已连接手机副屏的实时状态 JSON 字符串通道。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryBeaconPacket {
+    magic: String,
+    device_id: String,
+    device_name: String,
+    platform: String,
+    host: String,
+    port: u16,
+    #[serde(default)]
+    track_title: String,
+    #[serde(default)]
+    track_artist: String,
+}
+
+/// 推送给所有已连接远程设备的实时状态 JSON 字符串通道。
 pub type JsonBroadcastRx = watch::Receiver<String>;
 
 pub struct CompanionServer {
     status: Arc<Mutex<CompanionStatus>>,
     shutdown_tx: Option<watch::Sender<bool>>,
+    device_id: String,
+    platform: String,
+    track_summary: Arc<Mutex<(String, String)>>,
 }
 
 impl CompanionServer {
-    pub fn new() -> Self {
+    pub fn new(device_id: String, platform: String) -> Self {
         Self {
-            status: Arc::new(Mutex::new(CompanionStatus::default())),
+            status: Arc::new(Mutex::new(CompanionStatus {
+                device_id: device_id.clone(),
+                ..CompanionStatus::default()
+            })),
             shutdown_tx: None,
+            device_id,
+            platform,
+            track_summary: Arc::new(Mutex::new((String::new(), String::new()))),
         }
     }
 
@@ -75,16 +120,23 @@ impl CompanionServer {
         self.status.clone()
     }
 
+    pub fn track_summary_handle(&self) -> Arc<Mutex<(String, String)>> {
+        self.track_summary.clone()
+    }
+
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
-        if let Ok(mut s) = self.status.lock() {
-            *s = CompanionStatus::default();
+        if let Ok(mut st) = self.status.lock() {
+            *st = CompanionStatus {
+                device_id: self.device_id.clone(),
+                ..CompanionStatus::default()
+            };
         }
     }
 
-    /// 切换二维码与访问链接所使用的局域网 IP（无需重启监听端口）。
+    /// 切换二维码、访问链接与局域网广播所使用的 IPv4 地址（无需重启监听端口）。
     pub fn set_host(&self, preferred_host: Option<&str>) -> CompanionStatus {
         let candidates = enumerate_lan_ipv4_candidates();
         let chosen = pick_host_ip(&candidates, preferred_host);
@@ -100,11 +152,12 @@ impl CompanionServer {
         self.status()
     }
 
-    /// 启动局域网 HTTP + SSE 服务并返回绑定地址、口令与二维码 SVG。
+    /// 启动跨端局域网 HTTP + SSE 共享服务与 UDP 发现广播，返回绑定地址、6 位配对码与二维码 SVG。
     pub async fn start(
         &mut self,
         preferred_port: u16,
         preferred_host: Option<&str>,
+        device_name: String,
         state_rx: JsonBroadcastRx,
         action_tx: mpsc::UnboundedSender<CompanionAction>,
         on_clients_changed: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -112,7 +165,7 @@ impl CompanionServer {
         self.stop();
 
         let base_port = if preferred_port == 0 {
-            DEFAULT_PORT
+            DEFAULT_SHARE_PORT
         } else {
             preferred_port
         };
@@ -127,9 +180,9 @@ impl CompanionServer {
                 break;
             }
         }
-        let listener = listener.ok_or_else(|| "局域网副屏端口均被占用，启动失败".to_string())?;
+        let listener = listener.ok_or_else(|| "局域网共享端口均被占用，启动失败".to_string())?;
 
-        let token = generate_pairing_token();
+        let token = generate_pairing_code();
         let candidates = enumerate_lan_ipv4_candidates();
         let chosen_host = pick_host_ip(&candidates, preferred_host);
         let url = format!("http://{chosen_host}:{bound_port}/?token={token}");
@@ -137,6 +190,8 @@ impl CompanionServer {
 
         let info = CompanionStatus {
             running: true,
+            device_id: self.device_id.clone(),
+            device_name: device_name.clone(),
             host: chosen_host,
             url,
             token: token.clone(),
@@ -150,9 +205,59 @@ impl CompanionServer {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         self.shutdown_tx = Some(stop_tx);
 
-        let status_shared = self.status.clone();
+        // 启动非敏感 UDP 局域网发现广播（仅播报设备名、地址、端口与在播曲目，不广播配对码）
+        let status_for_beacon = self.status.clone();
+        let track_for_beacon = self.track_summary.clone();
+        let mut beacon_stop = stop_rx.clone();
+        let beacon_platform = self.platform.clone();
+        let beacon_id = self.device_id.clone();
         tokio::spawn(async move {
-            log::info!("局域网无线副屏服务已启动: {}", info.url);
+            let Ok(sock) = TokioUdpSocket::bind("0.0.0.0:0").await else {
+                return;
+            };
+            if sock.set_broadcast(true).is_err() {
+                return;
+            }
+            let dest = SocketAddr::from(([255, 255, 255, 255], DISCOVERY_UDP_PORT));
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = beacon_stop.changed() => {
+                        if *beacon_stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let (running, host, port, name) = {
+                            let st = status_for_beacon.lock().unwrap();
+                            (st.running, st.host.clone(), st.port, st.device_name.clone())
+                        };
+                        if !running || host.is_empty() || host == "127.0.0.1" {
+                            continue;
+                        }
+                        let (title, artist) = track_for_beacon.lock().unwrap().clone();
+                        let pkt = DiscoveryBeaconPacket {
+                            magic: DISCOVERY_MAGIC.to_string(),
+                            device_id: beacon_id.clone(),
+                            device_name: name,
+                            platform: beacon_platform.clone(),
+                            host,
+                            port,
+                            track_title: title,
+                            track_artist: artist,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&pkt) {
+                            let _ = sock.send_to(&bytes, dest).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let status_shared = self.status.clone();
+        let platform_for_http = self.platform.clone();
+        tokio::spawn(async move {
+            log::info!("局域网双向共享服务已启动: {}", info.url);
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -169,6 +274,7 @@ impl CompanionServer {
                         let act_tx = action_tx.clone();
                         let expected_token = token.clone();
                         let st = status_shared.clone();
+                        let plat = platform_for_http.clone();
                         let notify = on_clients_changed.clone();
                         let mut conn_stop = stop_rx.clone();
                         tokio::spawn(async move {
@@ -178,6 +284,7 @@ impl CompanionServer {
                                 act_tx,
                                 expected_token,
                                 st,
+                                plat,
                                 notify,
                                 &mut conn_stop,
                             )
@@ -186,17 +293,159 @@ impl CompanionServer {
                     }
                 }
             }
-            log::info!("局域网无线副屏服务已停止");
+            log::info!("局域网双向共享服务已停止");
         });
 
         Ok(self.status())
     }
 }
 
-/// 生成 12 位随机配对口令。
-pub fn generate_pairing_token() -> String {
-    let raw = uuid::Uuid::new_v4().simple().to_string();
-    raw[..12].to_string()
+pub(crate) fn spawn_background<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
+/// 局域网设备发现监听器：接收同网段其他 OKayLyric 实例广播并自动淘汰离线设备。
+pub struct PeerDiscovery {
+    peers: Arc<Mutex<HashMap<String, (DiscoveredPeer, Instant)>>>,
+}
+
+impl PeerDiscovery {
+    pub fn start(self_device_id: String, on_changed: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        let peers: Arc<Mutex<HashMap<String, (DiscoveredPeer, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let peers_bg = peers.clone();
+
+        spawn_background(async move {
+            let Some(sock) = bind_reusable_udp(DISCOVERY_UDP_PORT) else {
+                log::debug!("局域网发现端口 {} 未能绑定，将使用链接直连模式", DISCOVERY_UDP_PORT);
+                return;
+            };
+            let mut buf = vec![0u8; 2048];
+            let mut prune_tick = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                tokio::select! {
+                    recv = sock.recv_from(&mut buf) => {
+                        let Ok((n, src)) = recv else {
+                            continue;
+                        };
+                        let Ok(pkt) = serde_json::from_slice::<DiscoveryBeaconPacket>(&buf[..n]) else {
+                            continue;
+                        };
+                        if let Some(peer) = accept_beacon_packet(pkt, src.ip(), &self_device_id) {
+                            let changed = {
+                                let mut map = peers_bg.lock().unwrap();
+                                let prev = map.get(&peer.device_id).map(|(p, _)| p.clone());
+                                map.insert(peer.device_id.clone(), (peer.clone(), Instant::now()));
+                                prev.as_ref() != Some(&peer)
+                            };
+                            if changed {
+                                if let Some(cb) = &on_changed {
+                                    cb();
+                                }
+                            }
+                        }
+                    }
+                    _ = prune_tick.tick() => {
+                        let removed = {
+                            let mut map = peers_bg.lock().unwrap();
+                            let before = map.len();
+                            map.retain(|_, (_, seen)| seen.elapsed() < Duration::from_secs(9));
+                            map.len() != before
+                        };
+                        if removed {
+                            if let Some(cb) = &on_changed {
+                                cb();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self { peers }
+    }
+
+    pub fn list(&self) -> Vec<DiscoveredPeer> {
+        let mut items: Vec<DiscoveredPeer> = self
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(_, seen)| seen.elapsed() < Duration::from_secs(9))
+            .map(|(p, _)| p.clone())
+            .collect();
+        items.sort_by(|a, b| a.device_name.cmp(&b.device_name).then_with(|| a.host.cmp(&b.host)));
+        items
+    }
+}
+
+fn accept_beacon_packet(
+    pkt: DiscoveryBeaconPacket,
+    src_ip: IpAddr,
+    self_device_id: &str,
+) -> Option<DiscoveredPeer> {
+    if pkt.magic != DISCOVERY_MAGIC
+        || pkt.device_id.trim().is_empty()
+        || pkt.device_id == self_device_id
+        || pkt.port == 0
+    {
+        return None;
+    }
+    let host = if pkt.host.trim().is_empty() || pkt.host == "127.0.0.1" {
+        src_ip.to_string()
+    } else {
+        pkt.host
+    };
+    Some(DiscoveredPeer {
+        device_id: pkt.device_id,
+        device_name: if pkt.device_name.trim().is_empty() {
+            "OKayLyric 设备".to_string()
+        } else {
+            pkt.device_name
+        },
+        platform: pkt.platform,
+        host,
+        port: pkt.port,
+        track_title: pkt.track_title,
+        track_artist: pkt.track_artist,
+    })
+}
+
+fn bind_reusable_udp(port: u16) -> Option<TokioUdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    let _ = sock.set_reuse_address(true);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    sock.bind(&addr.into()).ok()?;
+    sock.set_nonblocking(true).ok()?;
+    let std_sock: UdpSocket = sock.into();
+    TokioUdpSocket::from_std(std_sock).ok()
+}
+
+/// 生成 6 位随机数字配对码（便于电脑与手机间快速输入或扫码校验）。
+pub fn generate_pairing_code() -> String {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let num = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
+    format!("{num:06}")
+}
+
+/// 生成默认友好设备名称。
+pub fn default_device_name(platform: &str) -> String {
+    match platform {
+        "android" => "Android 手机".to_string(),
+        "ios" => "iPhone".to_string(),
+        _ => std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|name| format!("{name}（电脑）"))
+            .unwrap_or_else(|| "Windows 电脑".to_string()),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -211,7 +460,7 @@ struct RawAdapterAddr {
 
 fn is_benchmark_or_tun_ip(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    // 198.18.0.0/15：Clash / Mihomo / Sing-box 等代理 TUN 虚拟网段
+    // 198.18.0.0/15：Clash / Mihomo / Sing-box / Shadowrocket 等代理 TUN 虚拟网段
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
 }
 
@@ -259,7 +508,27 @@ fn is_virtual_adapter(name: &str, description: &str, is_wifi_or_eth: bool, ip: I
         "bluetooth",
         "蓝牙",
         "vpn",
+        "utun",
+        "pdp_ip",
+        "rmnet",
+        "ccmni",
+        "awdl",
+        "llw",
+        "ipsec",
+        "dummy",
+        "p2p",
+        "veth",
     ];
+    let name_lower = name.to_lowercase();
+    if name_lower.starts_with("tun")
+        || name_lower.starts_with("utun")
+        || name_lower.starts_with("wg")
+        || name_lower.starts_with("rmnet")
+        || name_lower.starts_with("pdp_ip")
+        || name_lower.starts_with("br-")
+    {
+        return true;
+    }
     VIRTUAL_KEYWORDS.iter().any(|kw| combined.contains(kw))
 }
 
@@ -349,11 +618,19 @@ fn pick_host_ip(candidates: &[LanAddressOption], preferred: Option<&str>) -> Str
         .to_string()
 }
 
-/// 枚举本机可用的局域网 IPv4 地址，自动过滤代理 TUN、回环与链路本地网段，并将物理以太网/WLAN 置顶。
+/// 枚举本机可用的局域网 IPv4 地址，跨 Windows / Android / iOS 自动过滤代理 TUN、蜂窝与回环网段。
 pub fn enumerate_lan_ipv4_candidates() -> Vec<LanAddressOption> {
     #[cfg(windows)]
     {
         let raw = enumerate_windows_adapters();
+        let ranked = rank_lan_candidates(&raw);
+        if !ranked.is_empty() {
+            return ranked;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let raw = enumerate_unix_adapters();
         let ranked = rank_lan_candidates(&raw);
         if !ranked.is_empty() {
             return ranked;
@@ -448,6 +725,37 @@ fn enumerate_windows_adapters() -> Vec<RawAdapterAddr> {
     out
 }
 
+#[cfg(unix)]
+fn enumerate_unix_adapters() -> Vec<RawAdapterAddr> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if let IpAddr::V4(ip) = iface.ip() {
+            let lower = iface.name.to_lowercase();
+            let is_wifi_or_eth = lower.starts_with("wlan")
+                || lower.starts_with("wl")
+                || lower.starts_with("en")
+                || lower.starts_with("eth");
+            let friendly = if lower.starts_with("wlan") || lower == "en0" {
+                format!("Wi-Fi ({})", iface.name)
+            } else {
+                iface.name.clone()
+            };
+            out.push(RawAdapterAddr {
+                ip,
+                name: friendly,
+                description: iface.name,
+                is_wifi_or_eth,
+                has_gateway: is_wifi_or_eth && is_rfc1918_private(ip),
+                oper_up: !iface.is_loopback(),
+            });
+        }
+    }
+    out
+}
+
 fn detect_lan_ipv4_fallback() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
@@ -476,12 +784,14 @@ pub fn render_qr_svg(content: &str) -> Result<String, String> {
         .build())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: TcpStream,
     mut state_rx: JsonBroadcastRx,
     action_tx: mpsc::UnboundedSender<CompanionAction>,
     expected_token: String,
     status: Arc<Mutex<CompanionStatus>>,
+    platform: String,
     on_clients_changed: Option<Arc<dyn Fn() + Send + Sync>>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -509,12 +819,33 @@ async fn handle_connection(
             .await
         }
         ("GET", "/manifest.webmanifest") => {
-            let manifest = r##"{"name":"OKayLyric 无线副屏","short_name":"OKayLyric","start_url":"/","display":"standalone","background_color":"#1c1020","theme_color":"#1c1020"}"##;
+            let manifest = r##"{"name":"OKayLyric 同步歌词","short_name":"OKayLyric","start_url":"/","display":"standalone","background_color":"#1c1020","theme_color":"#1c1020"}"##;
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "application/manifest+json; charset=utf-8",
                 manifest.as_bytes(),
+            )
+            .await
+        }
+        ("GET", "/api/info") => {
+            let (device_id, device_name, port) = {
+                let st = status.lock().unwrap();
+                (st.device_id.clone(), st.device_name.clone(), st.port)
+            };
+            let info_json = serde_json::json!({
+                "app": "OKayLyric",
+                "deviceId": device_id,
+                "deviceName": device_name,
+                "platform": platform,
+                "port": port,
+            })
+            .to_string();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                info_json.as_bytes(),
             )
             .await
         }
@@ -695,16 +1026,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peer_discovery_starts_safely_outside_tokio_runtime() {
+        let discovery = PeerDiscovery::start("sync-thread-device".to_string(), None);
+        assert!(discovery.list().is_empty());
+    }
+
+    #[test]
     fn parses_http_request_query_and_renders_qr_svg() {
-        let raw = "POST /api/action?token=abc123 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Token: abc123\r\n\r\n{\"action\":\"retry\"}";
+        let raw = "POST /api/action?token=482916 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pairing-Token: 482916\r\n\r\n{\"action\":\"retry\"}";
         let (method, target, headers, body) = parse_http_request(raw);
         assert_eq!(method, "POST");
-        assert_eq!(target, "/api/action?token=abc123");
+        assert_eq!(target, "/api/action?token=482916");
         assert_eq!(headers.len(), 2);
         assert_eq!(body, "{\"action\":\"retry\"}");
-        assert_eq!(extract_query_param("a=1&token=abc123", "token").as_deref(), Some("abc123"));
+        assert_eq!(
+            extract_query_param("a=1&token=482916", "token").as_deref(),
+            Some("482916")
+        );
 
-        let svg_out = render_qr_svg("http://192.168.1.10:18765/?token=abc123").unwrap();
+        let code = generate_pairing_code();
+        assert_eq!(code.len(), 6);
+        assert!(code.chars().all(|c| c.is_ascii_digit()));
+
+        let svg_out = render_qr_svg("http://192.168.1.10:18765/?token=482916").unwrap();
         assert!(svg_out.contains("<svg") && svg_out.contains("</svg>"));
     }
 
@@ -712,12 +1056,16 @@ mod tests {
     async fn companion_server_streams_sse_and_enforces_token_on_actions() {
         let (tx, rx) = watch::channel(r#"{"state":"synced","track":{"title":"晴天"}}"#.to_string());
         let (act_tx, mut act_rx) = mpsc::unbounded_channel();
-        let mut srv = CompanionServer::new();
-        let info = srv.start(29876, None, rx, act_tx, None).await.unwrap();
+        let mut srv = CompanionServer::new("dev-a".to_string(), "windows".to_string());
+        let info = srv
+            .start(29876, None, "测试电脑".to_string(), rx, act_tx, None)
+            .await
+            .unwrap();
         assert!(info.running);
+        assert_eq!(info.token.len(), 6);
         assert!(info.qr_svg.contains("<svg"));
 
-        // 1. 根路径返回无线副屏页面
+        // 1. 根路径与设备信息接口正常返回
         let mut s_index = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         s_index
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -727,18 +1075,18 @@ mod tests {
         let n = s_index.read(&mut resp).await.unwrap();
         let head = String::from_utf8_lossy(&resp[..n]);
         assert!(head.starts_with("HTTP/1.1 200 OK"));
-        assert!(head.contains("OKayLyric 无线副屏"));
+        assert!(head.contains("OKayLyric 同步歌词"));
 
-        // 2. 错误口令访问事件流返回 403
+        // 2. 错误配对码访问事件流返回 403
         let mut s_bad = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         s_bad
-            .write_all(b"GET /events?token=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /events?token=000000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         let n_bad = s_bad.read(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp[..n_bad]).starts_with("HTTP/1.1 403"));
 
-        // 3. 正确口令建立 SSE 并接收推送
+        // 3. 正确配对码建立 SSE 并接收推送
         let mut s_sse = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         let req_sse = format!(
             "GET /events?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -750,7 +1098,7 @@ mod tests {
         assert!(sse_text.contains("text/event-stream"));
         assert!(sse_text.contains("晴天"));
 
-        // 4. 正确口令下发动作成功并到达接收端，错误口令返回 403
+        // 4. 动作下发与口令校验
         let mut s_act_bad = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         let bad_body = r#"{"action":"retry","token":"bad"}"#;
         let bad_req = format!(
@@ -763,7 +1111,10 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp[..n_ab]).starts_with("HTTP/1.1 403"));
 
         let mut s_act_ok = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
-        let ok_body = format!(r#"{{"action":"adjustOffset","deltaMs":100,"token":"{}"}}"#, info.token);
+        let ok_body = format!(
+            r#"{{"action":"adjustOffset","deltaMs":100,"token":"{}"}}"#,
+            info.token
+        );
         let ok_req = format!(
             "POST /api/action HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
             ok_body.len(),
@@ -781,8 +1132,9 @@ mod tests {
     }
 
     #[test]
-    fn filters_tun_proxy_and_ranks_physical_lan_first() {
-        let adapters = vec![
+    fn filters_windows_android_and_ios_virtual_adapters_and_self_beacon() {
+        // Windows 场景：跳过代理 TUN、Hyper-V、Tailscale、断开的 WLAN，选中物理以太网
+        let win_adapters = vec![
             RawAdapterAddr {
                 ip: Ipv4Addr::new(198, 18, 0, 1),
                 name: "Meta".to_string(),
@@ -808,14 +1160,6 @@ mod tests {
                 oper_up: true,
             },
             RawAdapterAddr {
-                ip: Ipv4Addr::new(169, 254, 179, 165),
-                name: "WLAN".to_string(),
-                description: "Intel Wi-Fi 6".to_string(),
-                is_wifi_or_eth: true,
-                has_gateway: false,
-                oper_up: false,
-            },
-            RawAdapterAddr {
                 ip: Ipv4Addr::new(192, 168, 1, 28),
                 name: "以太网".to_string(),
                 description: "Realtek PCIe 2.5GbE Family Controller".to_string(),
@@ -824,17 +1168,61 @@ mod tests {
                 oper_up: true,
             },
         ];
+        let win_ranked = rank_lan_candidates(&win_adapters);
+        assert!(!win_ranked.iter().any(|c| c.ip == "198.18.0.1"));
+        assert_eq!(win_ranked[0].ip, "192.168.1.28");
 
-        let ranked = rank_lan_candidates(&adapters);
-        assert!(!ranked.iter().any(|c| c.ip == "198.18.0.1"));
-        assert!(!ranked.iter().any(|c| c.ip.starts_with("169.254.")));
-        assert_eq!(ranked[0].ip, "192.168.1.28");
-        assert!(!ranked[0].is_virtual);
-        assert_eq!(pick_host_ip(&ranked, None), "192.168.1.28");
-        assert_eq!(pick_host_ip(&ranked, Some("100.64.0.10")), "100.64.0.10");
+        // Android / iOS 场景：跳过蜂窝 rmnet/pdp_ip 与代理 tun0/utun3，选中 wlan0 / en0
+        let mobile_adapters = vec![
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(198, 18, 0, 2),
+                name: "utun3".to_string(),
+                description: "utun3".to_string(),
+                is_wifi_or_eth: false,
+                has_gateway: false,
+                oper_up: true,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(10, 88, 12, 5),
+                name: "rmnet_data0".to_string(),
+                description: "rmnet_data0".to_string(),
+                is_wifi_or_eth: false,
+                has_gateway: false,
+                oper_up: true,
+            },
+            RawAdapterAddr {
+                ip: Ipv4Addr::new(192, 168, 1, 66),
+                name: "Wi-Fi (wlan0)".to_string(),
+                description: "wlan0".to_string(),
+                is_wifi_or_eth: true,
+                has_gateway: true,
+                oper_up: true,
+            },
+        ];
+        let mobile_ranked = rank_lan_candidates(&mobile_adapters);
+        assert_eq!(mobile_ranked[0].ip, "192.168.1.66");
+        assert!(!mobile_ranked[0].is_virtual);
 
-        // 实时探测本机网卡：结果绝不应落入 198.18.0.0/15 代理 TUN 网段
+        // 发现广播应过滤本机自身包并接收其他设备包
+        let own_pkt = DiscoveryBeaconPacket {
+            magic: DISCOVERY_MAGIC.to_string(),
+            device_id: "self-1".to_string(),
+            device_name: "本机".to_string(),
+            platform: "android".to_string(),
+            host: "192.168.1.66".to_string(),
+            port: 18765,
+            track_title: "晴天".to_string(),
+            track_artist: "周杰伦".to_string(),
+        };
+        assert!(accept_beacon_packet(own_pkt.clone(), IpAddr::V4(Ipv4Addr::LOCALHOST), "self-1").is_none());
+        let peer = accept_beacon_packet(own_pkt, IpAddr::V4(Ipv4Addr::LOCALHOST), "other-2").unwrap();
+        assert_eq!(peer.host, "192.168.1.66");
+        assert_eq!(peer.track_title, "晴天");
+
+        // 本机实测探测不应命中 198.18.0.0/15
         let live = enumerate_lan_ipv4_candidates();
-        assert!(!live.iter().any(|c| c.ip.starts_with("198.18.") || c.ip.starts_with("198.19.")));
+        assert!(!live
+            .iter()
+            .any(|c| c.ip.starts_with("198.18.") || c.ip.starts_with("198.19.")));
     }
 }

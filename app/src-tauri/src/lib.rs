@@ -1,22 +1,31 @@
-//! OKayLyric 跨端应用壳：连接音频采集、同步状态机、多源歌词、桌面悬浮窗/系统托盘/无线副屏及移动端原生桥接。
+//! OKayLyric 跨端应用壳：连接音频采集、同步状态机、多源歌词、三端局域网双向共享与原生悬浮窗/托盘。
 
 #[cfg(desktop)]
 mod autostart;
-#[cfg(desktop)]
 mod companion;
 mod logging;
 mod palette;
+mod peer_client;
 mod settings;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use audio_capture::{AudioDeviceInfo, AudioInputKind, AudioSource, NoAudio};
+use companion::{
+    default_device_name, CompanionAction, CompanionServer, CompanionStatus, DiscoveredPeer,
+    PeerDiscovery,
+};
 use lyrics_provider::{HistoryItem, LocalStore, MultiSourceLyricsService};
+use peer_client::{
+    parse_peer_target, PeerClient, RemoteFrame, RemoteSyncStatus, SharedStatePayload,
+};
 use recognizer::{RecognizerChain, ShazamRecognizer};
 use serde::Serialize;
 use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode};
-use sync_engine::{CaptureMode, EngineCommand, EngineConfig, EngineSnapshot, SyncEngine};
+use sync_engine::{
+    CaptureMode, EngineCommand, EngineConfig, EngineSnapshot, EngineState, SyncEngine,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_mobile_bridge::{MobileBridgeExt, MobilePermissions};
 use tokio::sync::{mpsc, watch};
@@ -25,8 +34,6 @@ use tokio::sync::{mpsc, watch};
 use std::collections::HashMap;
 #[cfg(desktop)]
 use audio_capture::{enumerate_devices, watch_media_session, AudioCaptureHandle};
-#[cfg(desktop)]
-use companion::{CompanionAction, CompanionServer, CompanionStatus};
 #[cfg(desktop)]
 use settings::WindowBounds;
 #[cfg(desktop)]
@@ -52,29 +59,6 @@ const SINGLE_DEFAULT_SIZE: (f64, f64) = (480.0, 86.0);
 #[cfg(desktop)]
 const MODAL_EXPANDED_SIZE: (f64, f64) = (440.0, 560.0);
 
-#[cfg(mobile)]
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LanAddressOption {
-    pub ip: String,
-    pub label: String,
-    pub is_virtual: bool,
-}
-
-#[cfg(mobile)]
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionStatus {
-    pub running: bool,
-    pub host: String,
-    pub url: String,
-    pub token: String,
-    pub port: u16,
-    pub qr_svg: String,
-    pub client_count: usize,
-    pub candidates: Vec<LanAddressOption>,
-}
-
 #[cfg(desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortcutAction {
@@ -83,15 +67,6 @@ enum ShortcutAction {
     ToggleClickThrough,
     OffsetMinus,
     OffsetPlus,
-}
-
-#[cfg(desktop)]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CompanionPayload {
-    #[serde(flatten)]
-    snap: EngineSnapshot,
-    palette: Option<palette::CoverPalette>,
 }
 
 struct AppState {
@@ -111,14 +86,15 @@ struct AppState {
     #[cfg(desktop)]
     modal_expanded: Mutex<bool>,
     toast_text: Mutex<Option<String>>,
-    #[cfg(desktop)]
     companion_srv: tokio::sync::Mutex<CompanionServer>,
-    #[cfg(desktop)]
     companion_status: Arc<Mutex<CompanionStatus>>,
-    #[cfg(desktop)]
+    companion_track_summary: Arc<Mutex<(String, String)>>,
     companion_tx: watch::Sender<String>,
-    #[cfg(desktop)]
     companion_action_tx: mpsc::UnboundedSender<CompanionAction>,
+    peer_discovery: PeerDiscovery,
+    peer_client: tokio::sync::Mutex<PeerClient>,
+    remote_status: Arc<Mutex<RemoteSyncStatus>>,
+    remote_latest: Arc<Mutex<Option<RemoteFrame>>>,
     mobile_permissions: Mutex<MobilePermissions>,
 }
 
@@ -136,7 +112,10 @@ struct UiState {
     toast: Option<String>,
     app_version: &'static str,
     platform_kind: &'static str,
+    device_name: String,
     companion: CompanionStatus,
+    remote_sync: RemoteSyncStatus,
+    discovered_peers: Vec<DiscoveredPeer>,
     mobile_permissions: MobilePermissions,
 }
 
@@ -164,18 +143,86 @@ fn mode_wire_name(mode: CaptureMode) -> &'static str {
     }
 }
 
+fn resolved_device_name(settings: &AppSettings) -> String {
+    settings
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| default_device_name(current_platform_kind()))
+}
+
+fn empty_remote_snapshot(peer_name: &str, notice: Option<String>) -> EngineSnapshot {
+    EngineSnapshot {
+        state: EngineState::Idle,
+        mode: CaptureMode::Auto,
+        monitoring_paused: false,
+        playback_paused: false,
+        track: None,
+        lyrics: None,
+        lyrics_loading: false,
+        position_secs: None,
+        rate: 0.0,
+        level: 0.0,
+        manual_offset_ms: 0,
+        output_latency_ms: 0,
+        active_device_id: "remote-peer".to_string(),
+        active_device_name: format!("同步自 {peer_name}"),
+        is_bluetooth: false,
+        last_rtt_ms: None,
+        not_found_hint: false,
+        notice,
+        content_rev: 0,
+    }
+}
+
 impl AppState {
+    fn is_remote_active(&self) -> bool {
+        self.remote_status.lock().unwrap().active
+    }
+
+    fn effective_snapshot_and_palette(&self) -> (EngineSnapshot, Option<palette::CoverPalette>) {
+        let remote_st = self.remote_status.lock().unwrap().clone();
+        if remote_st.active {
+            if let Some(frame) = self.remote_latest.lock().unwrap().as_ref() {
+                let mut snap = frame.payload.snap.clone();
+                if let Some(base_pos) = snap.position_secs {
+                    let advanced = base_pos + snap.rate * frame.received_at.elapsed().as_secs_f64();
+                    snap.position_secs = Some(advanced.max(0.0));
+                }
+                let src_name = if !frame.payload.device_name.trim().is_empty() {
+                    frame.payload.device_name.as_str()
+                } else {
+                    remote_st.peer_name.as_str()
+                };
+                snap.active_device_name = format!("同步自 {src_name}");
+                if !remote_st.connected {
+                    snap.notice = remote_st.error.clone();
+                }
+                return (snap, frame.payload.palette.clone());
+            }
+            return (
+                empty_remote_snapshot(&remote_st.peer_name, remote_st.error),
+                None,
+            );
+        }
+        (
+            self.latest.borrow().clone(),
+            self.palette.lock().unwrap().clone(),
+        )
+    }
+
     fn ui_state(&self) -> UiState {
         let settings = self.settings.lock().unwrap().clone();
-        let snap = self.latest.borrow().clone();
-        let palette = self.palette.lock().unwrap().clone();
+        let (snap, palette) = self.effective_snapshot_and_palette();
         let devices = self.devices.lock().unwrap().clone();
         let toast = self.toast_text.lock().unwrap().clone();
         let mobile_permissions = self.mobile_permissions.lock().unwrap().clone();
-        #[cfg(desktop)]
         let companion = self.companion_status.lock().unwrap().clone();
-        #[cfg(mobile)]
-        let companion = CompanionStatus::default();
+        let remote_sync = self.remote_status.lock().unwrap().clone();
+        let discovered_peers = self.peer_discovery.list();
+        let device_name = resolved_device_name(&settings);
         UiState {
             snap,
             settings,
@@ -184,7 +231,10 @@ impl AppState {
             toast,
             app_version: env!("CARGO_PKG_VERSION"),
             platform_kind: current_platform_kind(),
+            device_name,
             companion,
+            remote_sync,
+            discovered_peers,
             mobile_permissions,
         }
     }
@@ -204,11 +254,21 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
 
 fn push_state(app: &AppHandle, state: &AppState) {
     let ui = state.ui_state();
-    #[cfg(desktop)]
-    {
-        let payload = CompanionPayload {
+    // 仅在处于本机独立识曲模式时对外广播本机状态，避免循环转发远程同步流
+    if !ui.remote_sync.active {
+        let track_pair = ui
+            .snap
+            .track
+            .as_ref()
+            .map(|t| (t.title.clone(), t.artist.clone()))
+            .unwrap_or_default();
+        *state.companion_track_summary.lock().unwrap() = track_pair;
+
+        let payload = SharedStatePayload {
             snap: ui.snap.clone(),
             palette: ui.palette.clone(),
+            device_name: ui.device_name.clone(),
+            platform_kind: ui.platform_kind.to_string(),
         };
         if let Ok(json) = serde_json::to_string(&payload) {
             let _ = state.companion_tx.send(json);
@@ -348,6 +408,71 @@ async fn restart_capture(
         .map_err(|e| e.to_string())?;
     push_state(app, &state);
     Ok(())
+}
+
+async fn apply_companion_enabled(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    enabled: bool,
+) -> Result<CompanionStatus, String> {
+    if enabled && state.is_remote_active() {
+        // 开启本机共享前自动断开远程同步并恢复本机独立识曲
+        let _ = disconnect_remote_internal(app, state).await;
+    }
+
+    let (port, preferred_host, dev_name) = {
+        let mut s = state.settings.lock().unwrap();
+        s.companion_enabled = enabled;
+        (
+            s.companion_port,
+            s.companion_host.clone(),
+            resolved_device_name(&s),
+        )
+    };
+    state.save_settings();
+
+    let status = if enabled {
+        let app_cb = app.clone();
+        let st_cb = state.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            push_state(&app_cb, &st_cb);
+        });
+        let mut srv = state.companion_srv.lock().await;
+        srv.start(
+            port,
+            preferred_host.as_deref(),
+            dev_name,
+            state.companion_tx.subscribe(),
+            state.companion_action_tx.clone(),
+            Some(notify),
+        )
+        .await?
+    } else {
+        let mut srv = state.companion_srv.lock().await;
+        srv.stop();
+        srv.status()
+    };
+
+    push_state(app, state);
+    Ok(status)
+}
+
+async fn disconnect_remote_internal(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<RemoteSyncStatus, String> {
+    let status = {
+        let mut client = state.peer_client.lock().await;
+        client.disconnect();
+        client.status()
+    };
+    let _ = restart_capture(app, state.clone(), false, false).await;
+    let _ = state
+        .cmd
+        .send(EngineCommand::SetMonitoringPaused(false))
+        .await;
+    push_state(app, state);
+    Ok(status)
 }
 
 #[cfg(desktop)]
@@ -525,44 +650,6 @@ fn register_all_shortcuts(app: &AppHandle, state: &AppState) -> Vec<String> {
 }
 
 #[cfg(desktop)]
-async fn apply_companion_enabled(
-    app: &AppHandle,
-    state: &Arc<AppState>,
-    enabled: bool,
-) -> Result<CompanionStatus, String> {
-    let (port, preferred_host) = {
-        let mut s = state.settings.lock().unwrap();
-        s.companion_enabled = enabled;
-        (s.companion_port, s.companion_host.clone())
-    };
-    state.save_settings();
-
-    let status = if enabled {
-        let app_cb = app.clone();
-        let st_cb = state.clone();
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            push_state(&app_cb, &st_cb);
-        });
-        let mut srv = state.companion_srv.lock().await;
-        srv.start(
-            port,
-            preferred_host.as_deref(),
-            state.companion_tx.subscribe(),
-            state.companion_action_tx.clone(),
-            Some(notify),
-        )
-        .await?
-    } else {
-        let mut srv = state.companion_srv.lock().await;
-        srv.stop();
-        srv.status()
-    };
-
-    push_state(app, state);
-    Ok(status)
-}
-
-#[cfg(desktop)]
 fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     let s = state.settings.lock().unwrap().clone();
     let snap = state.latest.borrow().clone();
@@ -730,7 +817,7 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
     let companion_item = MenuItem::with_id(
         app,
         "open-companion",
-        "手机扫码副屏…",
+        "设备共享（双向同步）…",
         true,
         None::<&str>,
     )?;
@@ -807,8 +894,17 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
             match id {
                 "toggle-window" => toggle_window_visibility(app, true),
                 "toggle-pause" => {
-                    let next_paused = !st.latest.borrow().monitoring_paused;
                     tauri::async_runtime::spawn(async move {
+                        if st_clone.is_remote_active() {
+                            let _ = st_clone
+                                .peer_client
+                                .lock()
+                                .await
+                                .send_action("togglePause", 0)
+                                .await;
+                            return;
+                        }
+                        let next_paused = !st_clone.latest.borrow().monitoring_paused;
                         if next_paused {
                             let _ = st_clone
                                 .cmd
@@ -997,6 +1093,20 @@ async fn toggle_monitoring_paused(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
+    if state.is_remote_active() {
+        state
+            .peer_client
+            .lock()
+            .await
+            .send_action("togglePause", 0)
+            .await?;
+        let current = state
+            .effective_snapshot_and_palette()
+            .0
+            .monitoring_paused;
+        return Ok(!current);
+    }
+
     let next = !state.latest.borrow().monitoring_paused;
     if next {
         state
@@ -1018,6 +1128,14 @@ async fn toggle_monitoring_paused(
 
 #[tauri::command]
 async fn retry_recognition(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if state.is_remote_active() {
+        return state
+            .peer_client
+            .lock()
+            .await
+            .send_action("retry", 0)
+            .await;
+    }
     state
         .cmd
         .send(EngineCommand::RetryNow)
@@ -1027,6 +1145,14 @@ async fn retry_recognition(state: State<'_, Arc<AppState>>) -> Result<(), String
 
 #[tauri::command]
 async fn adjust_offset(delta_ms: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if state.is_remote_active() {
+        return state
+            .peer_client
+            .lock()
+            .await
+            .send_action("adjustOffset", delta_ms)
+            .await;
+    }
     state
         .cmd
         .send(EngineCommand::AdjustOffsetMs(delta_ms))
@@ -1036,6 +1162,14 @@ async fn adjust_offset(delta_ms: i64, state: State<'_, Arc<AppState>>) -> Result
 
 #[tauri::command]
 async fn reset_offset(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if state.is_remote_active() {
+        return state
+            .peer_client
+            .lock()
+            .await
+            .send_action("resetOffset", 0)
+            .await;
+    }
     state
         .cmd
         .send(EngineCommand::ResetOffset)
@@ -1051,6 +1185,10 @@ async fn set_capture_mode(
 ) -> Result<(), String> {
     state.settings.lock().unwrap().audio_mode = mode;
     state.save_settings();
+    if state.is_remote_active() {
+        push_state(&app, &state);
+        return Ok(());
+    }
     let paused = state.latest.borrow().monitoring_paused;
     restart_capture(&app, state.inner().clone(), paused, false).await
 }
@@ -1071,6 +1209,10 @@ async fn set_audio_device(
         }
     }
     state.save_settings();
+    if state.is_remote_active() {
+        push_state(&app, &state);
+        return Ok(());
+    }
     let paused = state.latest.borrow().monitoring_paused;
     restart_capture(&app, state.inner().clone(), paused, false).await
 }
@@ -1275,15 +1417,7 @@ fn set_modal_expanded(
 
 #[tauri::command]
 fn get_companion_status(state: State<'_, Arc<AppState>>) -> CompanionStatus {
-    #[cfg(desktop)]
-    {
-        state.companion_status.lock().unwrap().clone()
-    }
-    #[cfg(mobile)]
-    {
-        let _ = state;
-        CompanionStatus::default()
-    }
+    state.companion_status.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -1292,15 +1426,7 @@ async fn set_companion_enabled(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CompanionStatus, String> {
-    #[cfg(desktop)]
-    {
-        apply_companion_enabled(&app, state.inner(), enabled).await
-    }
-    #[cfg(mobile)]
-    {
-        let _ = (enabled, app, state);
-        Ok(CompanionStatus::default())
-    }
+    apply_companion_enabled(&app, state.inner(), enabled).await
 }
 
 #[tauri::command]
@@ -1308,15 +1434,7 @@ async fn refresh_companion_token(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CompanionStatus, String> {
-    #[cfg(desktop)]
-    {
-        apply_companion_enabled(&app, state.inner(), true).await
-    }
-    #[cfg(mobile)]
-    {
-        let _ = (app, state);
-        Ok(CompanionStatus::default())
-    }
+    apply_companion_enabled(&app, state.inner(), true).await
 }
 
 #[tauri::command]
@@ -1325,24 +1443,74 @@ async fn set_companion_host(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CompanionStatus, String> {
-    #[cfg(desktop)]
-    {
-        let trimmed = host.trim().to_string();
-        let chosen = (!trimmed.is_empty()).then_some(trimmed);
-        state.settings.lock().unwrap().companion_host = chosen.clone();
+    let trimmed = host.trim().to_string();
+    let chosen = (!trimmed.is_empty()).then_some(trimmed);
+    state.settings.lock().unwrap().companion_host = chosen.clone();
+    state.save_settings();
+    let status = {
+        let srv = state.companion_srv.lock().await;
+        srv.set_host(chosen.as_deref())
+    };
+    push_state(&app, &state);
+    Ok(status)
+}
+
+#[tauri::command]
+fn list_discovered_peers(app: AppHandle, state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeer> {
+    let peers = state.peer_discovery.list();
+    push_state(&app, &state);
+    peers
+}
+
+#[tauri::command]
+async fn connect_remote_peer(
+    address: String,
+    pin: Option<String>,
+    peer_name: Option<String>,
+    peer_platform: Option<String>,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RemoteSyncStatus, String> {
+    let target = parse_peer_target(
+        &address,
+        pin.as_deref(),
+        peer_name.as_deref(),
+        peer_platform.as_deref(),
+    )?;
+
+    // 接收其他设备共享时停止本机共享与本机采集，防止循环同步并节省电量
+    if state.companion_status.lock().unwrap().running {
+        let mut srv = state.companion_srv.lock().await;
+        srv.stop();
+        state.settings.lock().unwrap().companion_enabled = false;
         state.save_settings();
-        let status = {
-            let srv = state.companion_srv.lock().await;
-            srv.set_host(chosen.as_deref())
-        };
-        push_state(&app, &state);
-        Ok(status)
     }
-    #[cfg(mobile)]
-    {
-        let _ = (host, app, state);
-        Ok(CompanionStatus::default())
-    }
+    let _ = state
+        .cmd
+        .send(EngineCommand::SetMonitoringPaused(true))
+        .await;
+    let _ = restart_capture(&app, state.inner().clone(), true, false).await;
+
+    let app_cb = app.clone();
+    let st_cb = state.inner().clone();
+    let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        push_state(&app_cb, &st_cb);
+    });
+
+    let status = {
+        let mut client = state.peer_client.lock().await;
+        client.connect(target, on_update)
+    };
+    push_state(&app, &state);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn disconnect_remote_peer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RemoteSyncStatus, String> {
+    disconnect_remote_internal(&app, state.inner()).await
 }
 
 #[tauri::command]
@@ -1370,6 +1538,7 @@ async fn request_mobile_permission(
         if (kind == "microphone" || kind == "playback")
             && perms.microphone == "granted"
             && !paused
+            && !state.is_remote_active()
         {
             let _ = restart_capture(&app, state.inner().clone(), false, true).await;
         }
@@ -1464,10 +1633,19 @@ pub fn run() {
                     match action {
                         ShortcutAction::ToggleWindow => toggle_window_visibility(app, false),
                         ShortcutAction::TogglePause => {
-                            let next = !state.latest.borrow().monitoring_paused;
                             let app_c = app.clone();
                             let st_c = state.inner().clone();
                             tauri::async_runtime::spawn(async move {
+                                if st_c.is_remote_active() {
+                                    let _ = st_c
+                                        .peer_client
+                                        .lock()
+                                        .await
+                                        .send_action("togglePause", 0)
+                                        .await;
+                                    return;
+                                }
+                                let next = !st_c.latest.borrow().monitoring_paused;
                                 if next {
                                     let _ = st_c
                                         .cmd
@@ -1494,15 +1672,33 @@ pub fn run() {
                             let _ = apply_click_through(app, state.inner(), next);
                         }
                         ShortcutAction::OffsetMinus => {
-                            let tx = state.cmd.clone();
+                            let st_c = state.inner().clone();
                             tauri::async_runtime::spawn(async move {
-                                let _ = tx.send(EngineCommand::AdjustOffsetMs(-100)).await;
+                                if st_c.is_remote_active() {
+                                    let _ = st_c
+                                        .peer_client
+                                        .lock()
+                                        .await
+                                        .send_action("adjustOffset", -100)
+                                        .await;
+                                } else {
+                                    let _ = st_c.cmd.send(EngineCommand::AdjustOffsetMs(-100)).await;
+                                }
                             });
                         }
                         ShortcutAction::OffsetPlus => {
-                            let tx = state.cmd.clone();
+                            let st_c = state.inner().clone();
                             tauri::async_runtime::spawn(async move {
-                                let _ = tx.send(EngineCommand::AdjustOffsetMs(100)).await;
+                                if st_c.is_remote_active() {
+                                    let _ = st_c
+                                        .peer_client
+                                        .lock()
+                                        .await
+                                        .send_action("adjustOffset", 100)
+                                        .await;
+                                } else {
+                                    let _ = st_c.cmd.send(EngineCommand::AdjustOffsetMs(100)).await;
+                                }
                             });
                         }
                     }
@@ -1570,14 +1766,29 @@ pub fn run() {
         let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
         tauri::async_runtime::spawn(engine.run(cmd_rx, snap_tx));
 
-        #[cfg(desktop)]
-        let companion_srv = CompanionServer::new();
-        #[cfg(desktop)]
+        let device_id = uuid::Uuid::new_v4().simple().to_string();
+        let companion_srv = CompanionServer::new(
+            device_id.clone(),
+            current_platform_kind().to_string(),
+        );
         let companion_status = companion_srv.status_handle();
-        #[cfg(desktop)]
+        let companion_track_summary = companion_srv.track_summary_handle();
         let (companion_tx, _) = watch::channel(String::new());
-        #[cfg(desktop)]
         let (companion_action_tx, mut companion_action_rx) = mpsc::unbounded_channel();
+
+        let peer_client = PeerClient::new();
+        let remote_status = peer_client.status_handle();
+        let remote_latest = peer_client.latest_handle();
+
+        let discovery_notify_app = app.handle().clone();
+        let peer_discovery = PeerDiscovery::start(
+            device_id,
+            Some(Arc::new(move || {
+                if let Some(st) = discovery_notify_app.try_state::<Arc<AppState>>() {
+                    push_state(&discovery_notify_app, st.inner());
+                }
+            })),
+        );
 
         let state = Arc::new(AppState {
             cmd: cmd_tx.clone(),
@@ -1596,17 +1807,69 @@ pub fn run() {
             #[cfg(desktop)]
             modal_expanded: Mutex::new(false),
             toast_text: Mutex::new(None),
-            #[cfg(desktop)]
             companion_srv: tokio::sync::Mutex::new(companion_srv),
-            #[cfg(desktop)]
             companion_status,
-            #[cfg(desktop)]
+            companion_track_summary,
             companion_tx,
-            #[cfg(desktop)]
             companion_action_tx,
+            peer_discovery,
+            peer_client: tokio::sync::Mutex::new(peer_client),
+            remote_status,
+            remote_latest,
             mobile_permissions: Mutex::new(MobilePermissions::default()),
         });
         app.manage(state.clone());
+
+        // 三端通用：若上次开启了本机局域网共享则自动恢复
+        if settings.companion_enabled {
+            let app_comp = app.handle().clone();
+            let st_comp = state.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = apply_companion_enabled(&app_comp, &st_comp, true).await {
+                    log::warn!("自动启动局域网共享服务失败: {err}");
+                }
+            });
+        }
+
+        // 三端通用：处理已连接远程设备发回的控制动作（暂停、重识、偏移微调）
+        let app_act = app.handle().clone();
+        let st_act = state.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(act) = companion_action_rx.recv().await {
+                if st_act.is_remote_active() {
+                    continue;
+                }
+                match act.action.as_str() {
+                    "togglePause" => {
+                        let next = !st_act.latest.borrow().monitoring_paused;
+                        if next {
+                            let _ = st_act
+                                .cmd
+                                .send(EngineCommand::SetMonitoringPaused(true))
+                                .await;
+                            let _ = restart_capture(&app_act, st_act.clone(), true, true).await;
+                        } else {
+                            let _ = restart_capture(&app_act, st_act.clone(), false, true).await;
+                            let _ = st_act
+                                .cmd
+                                .send(EngineCommand::SetMonitoringPaused(false))
+                                .await;
+                        }
+                    }
+                    "retry" => {
+                        let _ = st_act.cmd.send(EngineCommand::RetryNow).await;
+                    }
+                    "adjustOffset" => {
+                        let delta = act.delta_ms.clamp(-2000, 2000);
+                        let _ = st_act.cmd.send(EngineCommand::AdjustOffsetMs(delta)).await;
+                    }
+                    "resetOffset" => {
+                        let _ = st_act.cmd.send(EngineCommand::ResetOffset).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
 
         #[cfg(desktop)]
         {
@@ -1623,60 +1886,11 @@ pub fn run() {
                 let _ = smtc_tx.blocking_send(EngineCommand::MediaSession(info));
             });
             app.manage(SmtcWatchHolder(Mutex::new(Some(stop_smtc))));
-
-            // 若上次开启了局域网手机副屏则自动恢复
-            if settings.companion_enabled {
-                let app_comp = app.handle().clone();
-                let st_comp = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(err) = apply_companion_enabled(&app_comp, &st_comp, true).await {
-                        log::warn!("自动启动局域网无线副屏失败: {err}");
-                    }
-                });
-            }
-
-            // 处理手机副屏发回的远程控制动作
-            let app_act = app.handle().clone();
-            let st_act = state.clone();
-            tauri::async_runtime::spawn(async move {
-                while let Some(act) = companion_action_rx.recv().await {
-                    match act.action.as_str() {
-                        "togglePause" => {
-                            let next = !st_act.latest.borrow().monitoring_paused;
-                            if next {
-                                let _ = st_act
-                                    .cmd
-                                    .send(EngineCommand::SetMonitoringPaused(true))
-                                    .await;
-                                let _ = restart_capture(&app_act, st_act.clone(), true, true).await;
-                            } else {
-                                let _ =
-                                    restart_capture(&app_act, st_act.clone(), false, true).await;
-                                let _ = st_act
-                                    .cmd
-                                    .send(EngineCommand::SetMonitoringPaused(false))
-                                    .await;
-                            }
-                        }
-                        "retry" => {
-                            let _ = st_act.cmd.send(EngineCommand::RetryNow).await;
-                        }
-                        "adjustOffset" => {
-                            let delta = act.delta_ms.clamp(-2000, 2000);
-                            let _ = st_act.cmd.send(EngineCommand::AdjustOffsetMs(delta)).await;
-                        }
-                        "resetOffset" => {
-                            let _ = st_act.cmd.send(EngineCommand::ResetOffset).await;
-                        }
-                        _ => {}
-                    }
-                }
-            });
         }
 
         #[cfg(mobile)]
         {
-            // 绑定移动端原生音频通道与媒体会话，查询权限并在授权后自动开始监听
+            // 绑定移动端原生音频通道与媒体会话，查询权限并在授权后自动开始本机独立监听
             let app_mob = app.handle().clone();
             let st_mob = state.clone();
             let ext_audio = external_audio;
@@ -1700,13 +1914,12 @@ pub fn run() {
                 let _ = restart_capture(&app_mob, st_mob.clone(), false, false).await;
             });
 
-            // 移动端原生悬浮窗 / 画中画歌词定时同步（不依赖前台界面渲染）
+            // 移动端原生悬浮窗 / 画中画歌词定时同步（同时支持本机独立识曲与接收远程共享）
             let app_ov = app.handle().clone();
             let st_ov = state.clone();
             let mut rx_ov = snap_rx.clone();
             tauri::async_runtime::spawn(async move {
-                let mut anchor_snap = rx_ov.borrow().clone();
-                let mut anchor_at = Instant::now();
+                let mut local_anchor_at = Instant::now();
                 let mut last_sent = OverlayLyricPayload::default();
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
@@ -1715,8 +1928,8 @@ pub fn run() {
                             if changed.is_err() {
                                 break;
                             }
-                            anchor_snap = rx_ov.borrow_and_update().clone();
-                            anchor_at = Instant::now();
+                            let _ = rx_ov.borrow_and_update();
+                            local_anchor_at = Instant::now();
                         }
                         _ = ticker.tick() => {}
                     }
@@ -1727,11 +1940,21 @@ pub fn run() {
                     if !overlay_on {
                         continue;
                     }
-                    let pos = anchor_snap.position_secs.unwrap_or(0.0)
-                        + anchor_snap.rate * anchor_at.elapsed().as_secs_f64();
-                    let payload = compute_overlay_payload(&anchor_snap, pos.max(0.0), show_trans);
+                    let (snap, _) = st_ov.effective_snapshot_and_palette();
+                    let pos = if st_ov.is_remote_active() {
+                        snap.position_secs.unwrap_or(0.0)
+                    } else {
+                        snap.position_secs.unwrap_or(0.0)
+                            + snap.rate * local_anchor_at.elapsed().as_secs_f64()
+                    };
+                    let payload = compute_overlay_payload(&snap, pos.max(0.0), show_trans);
                     if payload != last_sent {
-                        if app_ov.mobile_bridge().update_overlay_lyric(&payload).await.is_ok() {
+                        if app_ov
+                            .mobile_bridge()
+                            .update_overlay_lyric(&payload)
+                            .await
+                            .is_ok()
+                        {
                             last_sent = payload;
                         }
                     }
@@ -1739,7 +1962,7 @@ pub fn run() {
             });
         }
 
-        // 监听引擎快照，提取封面主色并推送给前端与无线副屏
+        // 监听引擎快照，提取封面主色并推送给前端与已连接远程设备
         let handle = app.handle().clone();
         let st_watch = state.clone();
         let mut rx = snap_rx;
@@ -1861,6 +2084,9 @@ pub fn run() {
             set_companion_enabled,
             refresh_companion_token,
             set_companion_host,
+            list_discovered_peers,
+            connect_remote_peer,
+            disconnect_remote_peer,
             get_mobile_permissions,
             request_mobile_permission,
             set_mobile_overlay,
