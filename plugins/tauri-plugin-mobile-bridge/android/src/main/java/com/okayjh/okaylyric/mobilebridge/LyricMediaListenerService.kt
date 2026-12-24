@@ -39,22 +39,36 @@ class LyricMediaListenerService : NotificationListenerService() {
         }
     }
 
+    private val sessionLock = Any()
     private var sessionManager: MediaSessionManager? = null
-    private var observedController: MediaController? = null
+    private val observedControllers = mutableListOf<Pair<MediaController, MediaController.Callback>>()
+    private var lastReportedController: MediaController? = null
 
-    private val controllerCallback = object : MediaController.Callback() {
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            publishActiveSession()
-        }
+    private fun createControllerCallback(controller: MediaController): MediaController.Callback {
+        return object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                publishActiveSession()
+            }
 
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            publishActiveSession()
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                publishActiveSession()
+            }
+
+            override fun onSessionDestroyed() {
+                synchronized(sessionLock) {
+                    observedControllers.removeAll { it.first == controller }
+                    if (lastReportedController == controller) {
+                        lastReportedController = null
+                    }
+                }
+                publishActiveSession()
+            }
         }
     }
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            attachPrimaryController(controllers)
+            attachControllers(controllers)
         }
 
     override fun onListenerConnected() {
@@ -65,14 +79,14 @@ class LyricMediaListenerService : NotificationListenerService() {
             sessionManager = mgr
             val cn = ComponentName(this, LyricMediaListenerService::class.java)
             mgr.addOnActiveSessionsChangedListener(sessionsChangedListener, cn)
-            attachPrimaryController(mgr.getActiveSessions(cn))
+            attachControllers(mgr.getActiveSessions(cn))
         } catch (ex: SecurityException) {
             // 尚未授予通知使用权时静默等待用户开启
         }
     }
 
     override fun onListenerDisconnected() {
-        detachController()
+        detachControllers()
         try {
             sessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
         } catch (ex: Exception) {
@@ -82,28 +96,65 @@ class LyricMediaListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
-    private fun detachController() {
-        try {
-            observedController?.unregisterCallback(controllerCallback)
-        } catch (ex: Exception) {
-            // 忽略回调注销异常
+    private fun detachControllers() {
+        synchronized(sessionLock) {
+            for ((ctrl, callback) in observedControllers) {
+                try {
+                    ctrl.unregisterCallback(callback)
+                } catch (ex: Exception) {
+                    // 忽略回调注销异常
+                }
+            }
+            observedControllers.clear()
+            lastReportedController = null
         }
-        observedController = null
     }
 
-    private fun attachPrimaryController(controllers: List<MediaController>?) {
-        detachController()
-        val chosen = controllers?.firstOrNull { ctrl ->
-            ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: controllers?.firstOrNull()
-        observedController = chosen
-        chosen?.registerCallback(controllerCallback)
+    private fun attachControllers(controllers: List<MediaController>?) {
+        detachControllers()
+        synchronized(sessionLock) {
+            if (!controllers.isNullOrEmpty()) {
+                for (ctrl in controllers) {
+                    val callback = createControllerCallback(ctrl)
+                    try {
+                        ctrl.registerCallback(callback)
+                        observedControllers.add(ctrl to callback)
+                    } catch (ex: Exception) {
+                        // 忽略单个失效会话
+                    }
+                }
+            }
+        }
         publishActiveSession()
+    }
+
+    private fun selectActiveController(): MediaController? {
+        synchronized(sessionLock) {
+            val controllers = observedControllers.map { it.first }
+            // 优先选择正在播放的媒体会话，避免多播放器并存时停留在旧的已暂停会话
+            val playing = controllers.firstOrNull { ctrl ->
+                ctrl.playbackState?.state == PlaybackState.STATE_PLAYING &&
+                    !ctrl.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+            }
+            if (playing != null) {
+                lastReportedController = playing
+                return playing
+            }
+            val prev = lastReportedController
+            if (prev != null && controllers.contains(prev)) {
+                return prev
+            }
+            val fallback = controllers.firstOrNull { ctrl ->
+                !ctrl.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+            } ?: controllers.firstOrNull()
+            lastReportedController = fallback
+            return fallback
+        }
     }
 
     fun publishActiveSession() {
         val cb = sessionCallback ?: return
-        val ctrl = observedController
+        val ctrl = selectActiveController()
         val meta = ctrl?.metadata
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
         if (ctrl == null || title.isEmpty()) {

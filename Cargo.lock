@@ -275,7 +275,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-capture"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "serde",
@@ -2214,7 +2214,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lyrics-provider"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "okaylyric-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "audio-capture",
  "env_logger",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "recognizer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "audio-capture",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "sync-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "audio-capture",
@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-mobile-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "audio-capture",
  "base64 0.22.1",

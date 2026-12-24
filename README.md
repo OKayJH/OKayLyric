@@ -53,9 +53,9 @@ OKayLyric 是一款支持 **Windows 10/11、Android 与 iPhone (iOS)** 的实时
 
 | 适用平台 | 直链下载 | 安装与使用方式 |
 | --- | --- | --- |
-| Windows 10/11 (x64) | [OKayLyric-0.2.0-windows-x64.exe](https://okayblog.me/downloads/OKayLyric-0.2.0-windows-x64.exe) | 下载后直接运行，关闭窗口自动隐藏至系统托盘 |
-| Android 8.0+ (ARM64) | [OKayLyric-0.2.0-android-arm64.apk](https://okayblog.me/downloads/OKayLyric-0.2.0-android-arm64.apk) | 下载后直接安装，按引导授予麦克风、悬浮窗与通知媒体读取权限 |
-| iPhone / iPad (iOS 15+, ARM64) | [OKayLyric-0.2.0-ios-unsigned.ipa](https://okayblog.me/downloads/OKayLyric-0.2.0-ios-unsigned.ipa) | 使用电脑端 Sideloadly 或手机端 AltStore、SideStore、自有 Apple 开发者证书签名安装 |
+| Windows 10/11 (x64) | [OKayLyric-0.2.1-windows-x64.exe](https://okayblog.me/downloads/OKayLyric-0.2.1-windows-x64.exe) | 下载后直接运行，关闭窗口自动隐藏至系统托盘 |
+| Android 8.0+ (ARM64) | [OKayLyric-0.2.1-android-arm64.apk](https://okayblog.me/downloads/OKayLyric-0.2.1-android-arm64.apk) | 下载后直接安装，按引导授予麦克风、悬浮窗与通知媒体读取权限 |
+| iPhone / iPad (iOS 15+, ARM64) | [OKayLyric-0.2.1-ios-unsigned.ipa](https://okayblog.me/downloads/OKayLyric-0.2.1-ios-unsigned.ipa) | 使用电脑端 Sideloadly 或手机端 AltStore、SideStore、自有 Apple 开发者证书签名安装 |
 | 版本与校验清单 | [okaylyric-latest.json](https://okayblog.me/downloads/okaylyric-latest.json) | 查看最新版本号、包体积与 SHA-256 校验值 |
 
 ### 方式二：跨端双向设备共享（局域网直连 / 跨网段共享）
