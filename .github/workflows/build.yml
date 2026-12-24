@@ -1,0 +1,219 @@
+name: Build Windows Android iOS
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-windows:
+    name: Windows x64 构建与测试
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Frontend
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Clippy & Unit Tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build Windows Release Binary
+        run: cargo build --release --features custom-protocol --manifest-path app/src-tauri/Cargo.toml
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OKayLyric-windows-x64
+          path: target/release/OKayLyric.exe
+          if-no-files-found: error
+
+  build-android:
+    name: Android ARM64 APK 构建
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            ndk;27.2.12479018
+
+      - name: Export Android Environment
+        run: |
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust Android Target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+
+      - name: Install & Build Frontend
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Init & Build Android Release APK
+        working-directory: app
+        run: |
+          npx tauri android init --ci
+          npx tauri android build --apk --target aarch64
+
+      - name: Sign Installable APK
+        run: |
+          mkdir -p dist-mobile
+          RAW_APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          echo "Found APK: ${RAW_APK}"
+          test -n "${RAW_APK}"
+          keytool -genkeypair -v \
+            -keystore /tmp/okaylyric-ci.keystore \
+            -alias okaylyric \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass okaylyric -keypass okaylyric \
+            -dname "CN=OKayLyric,OU=Mobile,O=OKayJH,L=CN,ST=CN,C=CN"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -f -p 4 "${RAW_APK}" /tmp/okaylyric-aligned.apk
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
+            --ks /tmp/okaylyric-ci.keystore \
+            --ks-key-alias okaylyric \
+            --ks-pass pass:okaylyric \
+            --key-pass pass:okaylyric \
+            --out dist-mobile/OKayLyric-android-arm64.apk \
+            /tmp/okaylyric-aligned.apk
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify dist-mobile/OKayLyric-android-arm64.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OKayLyric-android-arm64-apk
+          path: dist-mobile/OKayLyric-android-arm64.apk
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS ARM64 IPA 构建（未签名侧载包）
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Setup Rust iOS Target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - name: Install & Build Frontend
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Init iOS Xcode Project
+        working-directory: app
+        run: npx tauri ios init --ci
+
+      - name: Prebuild Rust Core for iOS & Patch Info.plist
+        env:
+          TAURI_IOS_PROJECT_PATH: ${{ github.workspace }}/app/src-tauri/gen/apple
+          TAURI_IOS_APP_NAME: OKayLyric
+        run: |
+          cargo build --release --target aarch64-apple-ios --lib --manifest-path app/src-tauri/Cargo.toml
+          INFO_PLIST="app/src-tauri/gen/apple/OKayLyric_iOS/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 用于识别周围环境与扬声器播放的音乐，以便实时同步歌词" "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :NSAppleMusicUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :NSAppleMusicUsageDescription string 用于读取本机音乐当前播放曲目与进度，辅助实时同步歌词" "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes:0" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$INFO_PLIST"
+
+      - name: Build Unsigned iOS App & Package IPA
+        run: |
+          xcodebuild \
+            -project app/src-tauri/gen/apple/OKayLyric.xcodeproj \
+            -scheme OKayLyric_iOS \
+            -configuration release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/ios \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+          mkdir -p dist-mobile/Payload
+          APP_PATH=$(find build/ios/Build/Products -maxdepth 3 -name "*.app" -type d | head -n 1)
+          echo "Found iOS app: ${APP_PATH}"
+          test -n "${APP_PATH}"
+          cp -R "${APP_PATH}" dist-mobile/Payload/
+          (cd dist-mobile && zip -qry OKayLyric-ios-unsigned.ipa Payload)
+
+      - name: Upload iOS Unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OKayLyric-ios-unsigned-ipa
+          path: dist-mobile/OKayLyric-ios-unsigned.ipa
+          if-no-files-found: error

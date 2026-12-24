@@ -1,57 +1,63 @@
 # OKayLyric 系统架构设计
 
-OKayLyric 是一款面向 Windows 10/11 的轻量级实时识曲与持续同步歌词桌面应用，基于开源项目 [Cadence](https://github.com/Hardik500/cadence) 的核心设计重构并针对 Windows 多源采集与中文曲库场景深度增强。
+OKayLyric 是一款面向 Windows 10/11、Android 与 iOS 的实时识曲与持续同步歌词应用，基于开源项目 [Cadence](https://github.com/Hardik500/cadence) 的核心算法与视觉体系重构，在桌面端深度增强多源采集与中文曲库，并通过跨端原生桥接插件与局域网无线副屏完整覆盖手机场景。
 
 ## 1. 总体分层与目录结构
 
-整个应用运行于单进程原生桌面架构下：Rust 核心负责音频采集、声纹识别、同步状态机、多源歌词与本地 SQLite 持久化；Tauri v2 桌面壳负责无边框透明悬浮窗、鼠标穿透、全局快捷键、系统托盘与单实例保护；Svelte 5 前端负责 60fps 歌词动画渲染与轻量交互面板。
+整个项目共享同一套 Rust 核心模块（音频缓冲与重采样、声纹识别、同步状态机、多源歌词与本地 SQLite 缓存），针对桌面端与移动端按平台特性装配外壳与原生音频通道：
 
 ```text
 OKayLyric/
-├── ARCHITECTURE.md               # 系统架构与状态机设计说明
-├── README.md                     # 功能说明、构建运行与排错指南
-├── Cargo.toml                    # Rust Workspace 根配置
+├── ARCHITECTURE.md                     # 系统架构与跨端设计说明
+├── README.md                           # 功能说明、构建运行、移动端安装与排错指南
+├── Cargo.toml                          # Rust Workspace 根配置
+├── .github/workflows/build.yml         # Windows / Android APK / iOS IPA 三端云构建工作流
 ├── scripts/
-│   └── build.ps1                 # Windows 一键编译与打包脚本
+│   └── build.ps1                       # Windows 本地编译与打包脚本
 ├── crates/
-│   ├── audio-capture/            # 多源音频采集（WASAPI Loopback/麦克风/热插拔/SMTC/重采样）
-│   ├── recognizer/               # 声纹特征提取与识别服务（复用 SongRec/Cadence Shazam 算法）
-│   ├── sync-engine/              # 有限状态机、VAD 前置检测、单调时钟与漂移校准
-│   └── lyrics-provider/          # 多源歌词（LRCLIB + 网易云）、逐字/双语 LRC 解析、SQLite 缓存与历史
-└── app/                          # Tauri v2 桌面壳与 Svelte 5 前端界面
-    ├── src/                      # 悬浮窗、歌词滚动、悬停控制条、紧凑设置与历史弹窗
-    └── src-tauri/                # 托盘菜单、全局快捷键、鼠标穿透、多屏位置记忆、滚动日志
+│   ├── audio-capture/                  # 多源音频采集（Windows WASAPI/SMTC + 跨平台 ExternalAudioHandle 与重采样）
+│   ├── recognizer/                     # 声纹特征提取与识别服务（复用 SongRec/Cadence 算法）
+│   ├── sync-engine/                    # 有限状态机、VAD 前置检测、单调时钟与漂移校准
+│   └── lyrics-provider/                # 多源歌词（LRCLIB + 网易云）、逐字/双语 LRC 解析、SQLite 缓存与历史
+├── plugins/
+│   └── tauri-plugin-mobile-bridge/     # Android(Kotlin) / iOS(Swift) 原生音频采集、媒体会话与悬浮歌词桥接插件
+└── app/                                # Tauri v2 跨端外壳与 Svelte 5 前端界面
+    ├── src/                            # 桌面悬浮窗、移动端触控布局、设置（含扫码副屏与权限悬浮）与历史弹窗
+    └── src-tauri/                      # 桌面托盘/快捷键/穿透/局域网副屏 HTTP+SSE 服务与移动端生命周期调度
 ```
 
 ### 模块依赖边界
 
 ```mermaid
 flowchart TD
-    UI["app (Tauri v2 + Svelte 5)<br/>悬浮窗 / 悬停条 / 托盘 / 设置与历史"] --> Engine["sync-engine<br/>五态状态机 / VAD / 单调时钟 / 漂移校准"]
-    UI --> Audio["audio-capture<br/>WASAPI Loopback / 麦克风 / 设备热插拔 / SMTC"]
+    UI["app (Tauri v2 + Svelte 5)<br/>桌面悬浮窗与扫码副屏 / 移动端触控界面"] --> Engine["sync-engine<br/>五态状态机 / VAD / 单调时钟 / 漂移校准"]
+    UI --> Audio["audio-capture<br/>Windows WASAPI+SMTC / ExternalAudioHandle"]
+    UI --> Bridge["tauri-plugin-mobile-bridge<br/>Android Kotlin / iOS Swift 原生能力"]
     UI --> Lyrics["lyrics-provider<br/>LRCLIB + 网易云 / LRC-YRC 解析 / SQLite"]
+    Bridge --> Audio
     Engine --> Audio
     Engine --> Rec["recognizer<br/>SongRec FFT 声纹 / Shazam 接口 / 时长补全"]
     Engine --> Lyrics
 ```
 
-- `audio-capture`：对上只暴露统一 `AudioSource` 接口（16 kHz 单声道 f32 环形缓冲区）、设备枚举/热切换控制与 `MediaSessionEvent`（SMTC 快照），隔离所有 Win32 COM 与 WinRT 细节。
-- `recognizer`：对上只暴露异步 `Recognizer` 接口，接收带单调时钟截尾戳的 16 kHz 音频切片，输出曲目元数据、切片末尾时刻对应的歌曲秒数、变速倍率与候选录音偏移列表。
-- `lyrics-provider`：负责多源并发歌词拉取、歌名清洗、时长差值过滤、标准/逐字/双语 LRC 解析，以及本地 SQLite 歌词缓存、设备级偏移存储和听歌历史记录。
-- `sync-engine`：纯异步无界面核心，不直接触碰窗口系统，仅通过指令通道接收用户与设备控制，并以统一状态快照驱动界面刷新。
-- `app`：订阅引擎快照并推送至前端；前端以 `requestAnimationFrame`（约 16ms 刷新）依据锚点时间与播放速率平滑外推歌词位置。
+- `audio-capture`：对上暴露统一 `AudioSource` 接口（16 kHz 单声道 f32 环形缓冲区）与 `MediaSessionInfo`。在 Windows 上运行原生 WASAPI 与 SMTC 监听；在 Android 与 iOS 上通过 `ExternalAudioHandle` 接收原生采集层注入的 PCM 音频块，自动重采样、降噪并送入环形缓冲区。
+- `recognizer`：异步识别 16 kHz 音频切片，输出曲目元数据、切片末尾时刻对应的歌曲秒数、变速倍率与候选录音偏移列表，并记录网络往返耗时（RTT）。
+- `lyrics-provider`：并发拉取 LRCLIB 与网易云音乐公开歌词，清洗歌名与歌手，按 3 秒时长差过滤版本，解析标准/逐字/双语 LRC，并通过内置编译的 SQLite 持久化缓存、设备级偏移与听歌历史（无需系统外部动态库，支持 Android 与 iOS 交叉编译）。
+- `sync-engine`：纯异步无界面核心，不直接接触窗口系统，仅通过指令通道接收音频切换、媒体会话与偏移控制，向外广播状态快照。
+- `plugins/tauri-plugin-mobile-bridge`：封装移动端平台专属能力并通过 Tauri 原生 `Channel` 将 PCM 音频流与系统媒体会话推送给 Rust 核心。
+- `app`：在桌面端提供无边框透明悬浮窗、托盘菜单、全局快捷键、鼠标穿透与局域网无线副屏；在移动端提供安全区适配、触控控制条与原生悬浮歌词入口。
 
 ## 2. 有限状态机与时间同步模型
 
 ### 2.1 五态流转设计
 
-状态机严格定义为 `Idle` → `Listening` → `Recognizing` → `Synced` ⇄ `Resyncing`，并支持手动暂停持续监听。
+状态机定义为 `Idle` → `Listening` → `Recognizing` → `Synced` ⇄ `Resyncing`，支持手动暂停与恢复持续监听。
 
 ```mermaid
 stateDiagram-v2
     [*] --> Idle
     Idle --> Listening: 检测到有效音频活动 (VAD 超过门限)
-    Idle --> Synced: 智能模式下 SMTC 报告有效正在播放曲目
+    Idle --> Synced: 智能模式下系统媒体会话报告正在播放曲目
     Listening --> Recognizing: 累积足量音频窗口 (默认 5s)
     Listening --> Idle: 音频持续静音或用户暂停监听
     Recognizing --> Synced: 声纹命中曲目与时间偏移
@@ -67,39 +73,38 @@ stateDiagram-v2
 ### 2.2 RTT 延迟补偿与时钟校准
 
 1. **单调时钟消除网络耗时**：
-   - 采集层每帧写入 16 kHz 样本时以系统单调时钟记录 `clip_end`。
-   - 识曲内核对长度 `sent_secs` 的音频切片返回切片起始处偏移 `raw_offset` 与语速倍率 `rate`，统一换算为切片末尾时刻对应的歌曲进度：`recognized_offset = raw_offset + sent_secs * rate`。
-   - 识别响应在 `response_at` 到达时，无论网络往返耗时 `rtt = response_at - request_sent_at` 多长，时钟锚点始终锚定在 `(t = clip_end, pos = recognized_offset)`。
-   - 任意渲染时刻 `now` 的有效展示位置计算公式：
+   - 采集层每帧写入 16 kHz 样本时以单调时钟记录 `clip_end`。
+   - 识曲内核返回切片起始处偏移 `raw_offset` 与速率 `rate`，换算为切片末尾对应的歌曲进度：`recognized_offset = raw_offset + sent_secs * rate`。
+   - 无论网络往返耗时多长，时钟锚点始终固定于 `(t = clip_end, pos = recognized_offset)`。
+   - 渲染时刻 `now` 的有效展示位置公式：
      $$\text{effective\_position}(now) = \text{recognized\_offset} + \text{rate} \cdot (now - \text{clip\_end}) - \text{output\_latency} + \text{lead} + \text{device\_offset}$$
-   - 其中 `output_latency` 为内录听觉延迟补偿（有线约 30ms，蓝牙自动切至 200ms，麦克风为 0ms），`lead` 为视觉阅读提前量（150ms），`device_offset` 为按音频输出设备持久化保存的用户微调偏移。
 2. **低频静默纠偏与防闪烁切换**：
-   - 进入 `Synced` 后由本地时钟稳定推进；后台切入 `Resyncing` 时前端歌词保持连续滚动不重载。
-   - 误差判定策略：
-     - 绝对误差 `<= 400ms`：折叠进最小二乘线性回归（速率夹持在基准速率 `±2%`），无跳变平滑收敛；
-     - `400ms < |误差| <= 2.0s`：平滑单步修正锚点，不重置歌词组件；
-     - `|误差| > 2.0s`：判定为用户拖动进度（Seek），立即重设锚点与回归历史。
-   - 换歌防抖：若静默纠偏识别到不同曲目，在无 SMTC 明确一致提示时记录为待确认曲目，待快速复核再次一致后平滑淡入切换并写入听歌历史，防止伴奏段落或串烧误切。
+   - 绝对误差不超过 400ms 时折叠进最小二乘线性回归（速率夹持在基准速率 `±2%`），无跳变平滑收敛。
+   - 误差介于 400ms 与 2.0s 之间时单步修正锚点，不重置歌词界面。
+   - 误差超过 2.0s 时判定为用户拖动进度，立即重设锚点与回归历史。
+   - 静默纠偏命中不同曲目时经防抖复核再平滑淡入切歌，防止伴奏段误切。
 
-## 3. Windows 多源音频采集与容错
+## 3. 多平台音频采集与悬浮方案
 
-- **WASAPI Loopback 静音补帧**：采用 Windows 原生 WASAPI `IAudioCaptureClient` 与事件加 40ms 超时混合等待循环；当系统无任何音频播放、驱动不触发数据包回调时，依据单调时钟流逝自动向环形缓冲区补写对应样本数的静音零帧，彻底消除 Loopback 无帧阻塞与静音检测停滞。
-- **麦克风增益归一化与底噪门限**：对麦克风输入按窗统计峰值并动态归一化至 0.8 满幅（上限 64 倍），结合能量与过零率构成的活跃度门限过滤风扇与电流底噪。
-- **热插拔事件监听**：通过 COM `IMMNotificationClient` 实时监听默认设备切换、设备拔出与状态变化，并叠加流异常退避重连，插拔耳机或切换蓝牙音箱时自动重建采集流并加载对应设备的偏移配置。
-- **SMTC 智能辅助**：在「智能模式」下实时监听 Windows 媒体传输控制会话，主流播放器具备有效进度时零延迟呈现并由声纹后台校对视频片头差值；在刷短视频、游戏、网页无媒体标签场景，或切换至「系统内录（纯声纹）」「麦克风监听」模式时，完全由声纹驱动。
+| 平台 | 音频采集方式 | 媒体会话直连 | 跨应用悬浮歌词 | 平台系统限制 |
+| --- | --- | --- | --- | --- |
+| Windows 10/11 | 原生 WASAPI Loopback（40ms 超时静音补帧）+ 麦克风 + `IMMNotificationClient` 热插拔 | Windows SMTC | 无边框透明置顶窗 + 鼠标穿透锁定 | 无额外限制 |
+| Android 8.0+ (API 26+) | 前台服务 `AudioRecord` 麦克风采集 + Android 10+ `AudioPlaybackCapture` 系统内录 | `NotificationListenerService` + `MediaSessionManager` | `TYPE_APPLICATION_OVERLAY` 原生悬浮歌词条（支持拖动与触摸穿透） | 部分音乐软件会主动禁止第三方内录，此时自动使用媒体会话直连或麦克风识曲 |
+| iOS 15+ | `AVAudioSession`（`.playAndRecord` + `.mixWithOthers`）+ `AVAudioEngine` 后台音频采集 | `MPMusicPlayerController` 读取系统音乐 | `AVPictureInPictureController` + `AVSampleBufferDisplayLayer` 画中画悬浮歌词 | 系统禁止应用级全局悬浮窗与读取第三方音乐软件进度，跨应用展示采用标准画中画形态 |
+| 桌面局域网无线副屏 | 复用 Windows 电脑端实时识曲与时钟 | 复用电脑端结果 | 手机浏览器扫码全屏打开（支持添加至主屏幕、横竖屏自适应与防息屏） | 需手机与电脑连接同一无线局域网 |
 
-## 4. 多源歌词与 SQLite 持久化
+### 局域网无线副屏通信机制
 
-- **多源并发与时长过滤**：并发查询 LRCLIB 与网易云音乐公开歌词接口（可在设置中关闭中文源），检索前清洗括号标签、版本后缀、全半角与多余歌手分隔符；对候选歌词强制比对总时长，优先采用误差在 3 秒以内的同步版本，并对多份同曲上传采用中位数共识挑选时间轴最稳妥的一份。
-- **逐字与双语支持**：同时解析标准 LRC（含一行多时间戳、毫秒精度、`[offset]` 偏移）、增强型逐字 `<mm:ss.xx>`、网易云逐字 YRC 与翻译 `tlyric`，按时间戳容差合并为统一行结构，前端按能力自动呈现卡拉 OK 逐字扫色或平滑逐行高亮。
-- **本地 SQLite 数据库**：默认存放于 `%APPDATA%\okay\OKayLyric\okaylyric.db`（支持环境变量覆盖用于隔离运行），存储 `lyrics_cache`（歌词与未命中缓存）、`device_offsets`（按音频设备记录手动偏移）和 `recognition_history`（听歌历史）。
+- 桌面端在偏好设置「手机副屏」开启后，绑定局域网端口（默认 `18765`，冲突时顺延探测）并生成 12 位随机配对口令与矢量二维码。
+- 手机扫码后加载独立单页界面，经带配对口令的事件推送通道实时接收曲目、歌词、锚点秒数、播放速率与封面主色，手机端本地以 60fps 推进歌词滚动与卡拉 OK 扫色。
+- 手机端远程控制（暂停/恢复、重新识别、偏移微调与归零）均校验配对口令后交由桌面端状态机执行。
 
-## 5. 对 Cadence 的复用与改进清单
+## 4. 对 Cadence 的复用与改进清单
 
-| 维度 | 复用自 Cadence 的核心资产 | OKayLyric 针对 Windows 的重构与增强 |
+| 维度 | 复用自 Cadence 的核心资产 | OKayLyric 的重构与扩展 |
 | --- | --- | --- |
-| 声纹内核 | SongRec 2048 点 FFT 峰值算法、二进制签名编码、Shazam 接口与 `timeskew` 变速跟随、多录音 `alternatives` 防跳轴 | 独立拆分为 `recognizer` crate，记录单次识别 RTT 耗时，增强超时、限流与离线结构化降级 |
-| 音频采集 | 63 阶 Windowed-Sinc 7kHz 抗混叠重采样、蓝牙输出延迟识别、设备重连退避思路 | 改用原生 Windows WASAPI COM + `IMMNotificationClient` 热插拔；新增 40ms 超时静音补帧、播放/麦克风全设备枚举热切换与底噪门限 |
-| 同步与状态机 | 单调时钟锚点模型、最小二乘漂移拟合、SMTC 与视频片头差值学习 | 显式化五态有限状态机（含 `Resyncing` 与暂停监听态）、按音频输出设备持久化偏移、VAD 能量加频谱活跃度检测 |
-| 歌词与数据 | LRCLIB 搜索与中位数共识选优、版本标签识别 | 新增网易云音乐中文源并发查询与超时降级、逐字扫色与双语翻译解析、统一 SQLite 缓存与听歌历史存储 |
-| 界面与交互 | 无边框圆角透明窗、Windows Mica、封面三主色流光暗底、40% 锚点缓动歌词与邻近句微模糊、悬停显隐与托盘主导 | 补齐默认极净悬浮态、完整悬停微控制条（切源/暂停/偏移/字号透明度/穿透）、Win32 鼠标穿透锁定、多屏高 DPI 位置记忆、深浅与透明主题、同视觉语言紧凑设置与听歌历史弹窗、开机自启与全中文克制微文案 |
+| 声纹内核 | SongRec 2048 点 FFT 峰值算法、二进制签名编码、Shazam 接口与 `timeskew` 变速跟随、多录音 `alternatives` 防跳轴 | 独立拆分为 `recognizer` crate，记录 RTT 耗时，增强超时、限流与离线结构化降级 |
+| 音频采集 | 63 阶 Windowed-Sinc 7kHz 抗混叠重采样、蓝牙输出延迟识别、设备重连退避思路 | 新增 Windows 原生 WASAPI 40ms 超时静音补帧与热插拔、Android 前台录音与系统内录、iOS `AVAudioEngine` 混音采集与统一 `ExternalAudioHandle` |
+| 同步与状态机 | 单调时钟锚点模型、最小二乘漂移拟合、媒体会话与片头差值学习 | 显式化五态有限状态机、按输出设备持久化偏移、VAD 能量加频谱活跃度检测、移动端离线悬浮歌词定时推送 |
+| 歌词与数据 | LRCLIB 搜索与中位数共识选优、版本标签识别 | 新增网易云中文源并发查询与超时降级、逐字扫色与双语翻译解析、内置编译 SQLite 跨端本地缓存与听歌历史 |
+| 界面与交互 | 无边框圆角透明窗、封面三主色流光暗底、40% 锚点缓动歌词与邻近句微模糊、悬停显隐与托盘主导 | 补齐桌面极净悬浮态、悬停微控制条、鼠标穿透、多屏位置记忆、紧凑设置与历史弹窗、局域网扫码副屏以及 Android/iOS 触控与原生悬浮窗/画中画体验 |

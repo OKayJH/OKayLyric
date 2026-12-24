@@ -11,9 +11,14 @@ app/dist/
 
 # Build & Release artifacts
 dist/
+dist-mobile/
+build/
 release/
 *.msi
 *.nsis.zip
+app/src-tauri/gen/android/
+app/src-tauri/gen/apple/
+plugins/**/.tauri/
 
 # IDE & OS
 .DS_Store
