@@ -1183,8 +1183,15 @@ try {{
     }}
     Copy-Item -LiteralPath $newPkg -Destination $stagedNew -Force
 
-    # 对同目录暂存新文件执行二次 SHA-256 校验，同时验证下载源与拷贝落盘完整性
-    $actualSha = (Get-FileHash -LiteralPath $stagedNew -Algorithm SHA256).Hash.ToLowerInvariant()
+    # 对同目录暂存新文件执行二次 SHA-256 校验（直接调用 .NET 类，不依赖可能受 PSModulePath 影响的外部模块）
+    $shaObj = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($stagedNew)
+    try {{
+        $actualSha = ([System.BitConverter]::ToString($shaObj.ComputeHash($fs))).Replace('-', '').ToLowerInvariant()
+    }} finally {{
+        $fs.Dispose()
+        $shaObj.Dispose()
+    }}
     if ($actualSha -ne $expectedSha.ToLowerInvariant()) {{
         throw '更新安装包二次校验未通过'
     }}
@@ -1347,6 +1354,7 @@ pub fn launch_windows_apply_update(cfg: &WindowsApplyConfig) -> Result<(), Strin
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
 
     std::process::Command::new(&ps_exe)
+        .env_remove("PSModulePath")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1646,12 +1654,21 @@ mod tests {
         let ps_path = work_dir.join("apply-update.ps1");
         write_utf8_bom_file(&ps_path, &build_windows_apply_script(&cfg, &work_dir)).unwrap();
 
-        let status = std::process::Command::new("powershell.exe")
+        let output = std::process::Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&ps_path)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "PowerShell 方案 B 更新脚本执行失败");
+        let log_body = std::fs::read_to_string(updates_dir.join("update.log")).unwrap_or_default();
+        assert!(
+            output.status.success(),
+            "PowerShell 方案 B 更新脚本执行失败 (code={:?})\nstdout: {}\nstderr: {}\nlog: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            log_body,
+        );
 
         let fixed_exe = target_dir.join("OKayLyric.exe");
         assert!(fixed_exe.is_file(), "未生成固定名 OKayLyric.exe");
@@ -1696,12 +1713,20 @@ mod tests {
         let ps_path = work_dir.join("apply-update.ps1");
         write_utf8_bom_file(&ps_path, &build_windows_apply_script(&cfg, &work_dir)).unwrap();
 
-        let status = std::process::Command::new("powershell.exe")
+        let output = std::process::Command::new("powershell.exe")
+            .env_remove("PSModulePath")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&ps_path)
-            .status()
+            .output()
             .unwrap();
-        assert!(!status.success(), "校验不匹配时脚本应失败退出");
+        let log_body = std::fs::read_to_string(updates_dir.join("update.log")).unwrap_or_default();
+        assert!(!output.status.success(), "校验不匹配时脚本应失败退出");
+        assert!(
+            log_body.contains("更新安装包二次校验未通过"),
+            "回滚测试应命中校验失败分支而非脚本异常: stderr={}, log={}",
+            String::from_utf8_lossy(&output.stderr),
+            log_body,
+        );
         assert_eq!(
             std::fs::read(&existing_exe).unwrap(),
             b"ORIGINAL-GOOD-BINARY",
