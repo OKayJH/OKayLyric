@@ -62,7 +62,28 @@
     shareMode === "relay" ? (ui?.relay?.clientCount ?? 0) : (ui?.companion?.clientCount ?? 0),
   );
 
+  const fontSizePct = $derived(((Number(fontSize) - 16) / (42 - 16)) * 100);
+  const opacityPct = $derived(((Number(opacity) - 0.25) / (1 - 0.25)) * 100);
+  const previewFontSize = $derived(Math.max(14, Math.min(24, Math.round(Number(fontSize) * 0.72))));
+  const previewFontStack = $derived.by(() => {
+    switch (fontFamily) {
+      case "harmony":
+        return '"HarmonyOS Sans SC", "Microsoft YaHei UI", sans-serif';
+      case "yahei":
+        return '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
+      case "noto":
+        return '"Noto Sans SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif';
+      default:
+        return "var(--font-default)";
+    }
+  });
+
   $effect(() => {
+    activeTab = initialTab;
+  });
+
+  $effect(() => {
+    if (companionBusy) return;
     if (ui?.relay?.running) {
       shareMode = "relay";
     } else if (ui?.companion?.running) {
@@ -326,314 +347,476 @@
     if (status === "granted") return "已授权";
     if (status === "denied") return "已拒绝";
     if (status === "unsupported") return "不支持";
-    return "未授权";
+    return "去授权";
+  }
+
+  function isGranted(status) {
+    return status === "granted";
   }
 </script>
 
 <svelte:window onkeydown={handleKeyCapture} />
 
-<div class={["sheet", isMobile && "mobile-sheet"]} role="dialog" aria-modal="true" aria-labelledby="prefs-title">
+<div
+  class={["sheet", isMobile && "mobile-sheet", ui?.settings?.theme === "frost-light" && "light"]}
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="prefs-title"
+>
+  <div class="sheet-ambient" aria-hidden="true"></div>
+
   <div class="sheet-head" data-tauri-drag-region>
-    <h2 id="prefs-title">偏好设置</h2>
+    <div class="head-title" data-tauri-drag-region>
+      <span class="head-icon" aria-hidden="true">
+        <svg viewBox="0 0 16 16">
+          <path d="M2.5 5h6.5M12 5h1.5M2.5 11h2M7.5 11h6" />
+          <circle cx="10.5" cy="5" r="1.5" />
+          <circle cx="6" cy="11" r="1.5" />
+        </svg>
+      </span>
+      <h2 id="prefs-title">偏好设置</h2>
+    </div>
     <button class="close-btn" onclick={onclose} aria-label="关闭">
-      <svg viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" /></svg>
+      <svg viewBox="0 0 12 12"><path d="M2.2 2.2l7.6 7.6M9.8 2.2l-7.6 7.6" /></svg>
     </button>
   </div>
 
-  <div class="tabs tabs-4" role="tablist">
-    <button class={activeTab === "display" ? "active" : ""} onclick={() => (activeTab = "display")}>
-      外观与歌词
-    </button>
-    <button class={activeTab === "audio" ? "active" : ""} onclick={() => (activeTab = "audio")}>
-      音频与偏移
+  <div class="tabs" role="tablist">
+    <button
+      role="tab"
+      aria-selected={activeTab === "display"}
+      class={activeTab === "display" ? "active" : ""}
+      onclick={() => (activeTab = "display")}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <rect x="2.2" y="3" width="11.6" height="10" rx="2.4" />
+        <path d="M5 7h6M5 9.8h4" />
+      </svg>
+      <span>外观</span>
     </button>
     <button
+      role="tab"
+      aria-selected={activeTab === "audio"}
+      class={activeTab === "audio" ? "active" : ""}
+      onclick={() => (activeTab = "audio")}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M3 9.5v-3M6 12V4M9 10.5v-5M12 9v-2" />
+      </svg>
+      <span>音频</span>
+    </button>
+    <button
+      role="tab"
+      aria-selected={activeTab === "companion"}
       class={activeTab === "companion" ? "active" : ""}
       onclick={() => (activeTab = "companion")}
     >
-      设备共享
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M2.5 5.5h8.2M8.4 3.2L10.7 5.5 8.4 7.8" />
+        <path d="M13.5 10.5H5.3M7.6 8.2L5.3 10.5 7.6 12.8" />
+      </svg>
+      <span>共享</span>
     </button>
     {#if isMobile}
-      <button class={activeTab === "mobile" ? "active" : ""} onclick={() => (activeTab = "mobile")}>
-        权限与悬浮
+      <button
+        role="tab"
+        aria-selected={activeTab === "mobile"}
+        class={activeTab === "mobile" ? "active" : ""}
+        onclick={() => (activeTab = "mobile")}
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 2.2l4.8 1.9v3.6c0 3-2 5.2-4.8 6.1-2.8-.9-4.8-3.1-4.8-6.1V4.1z" />
+        </svg>
+        <span>权限</span>
       </button>
     {:else}
       <button
+        role="tab"
+        aria-selected={activeTab === "shortcuts"}
         class={activeTab === "shortcuts" ? "active" : ""}
         onclick={() => (activeTab = "shortcuts")}
       >
-        快捷键
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="2" y="4" width="12" height="8" rx="2" />
+          <path d="M4.5 7h1.2M7.4 7h1.2M10.3 7h1.2M5.5 9.6h5" />
+        </svg>
+        <span>快捷键</span>
       </button>
     {/if}
   </div>
 
   <div class="body">
     {#if activeTab === "display"}
-      {#if !isMobile}
-        <div class="field">
-          <span class="label">显示布局</span>
-          <div class="seg">
-            <button
-              class={ui.settings.layout === "single" ? "on" : ""}
-              onclick={() => invoke("set_layout", { layout: "single" })}
-            >
-              单行
-            </button>
-            <button
-              class={ui.settings.layout === "compact" ? "on" : ""}
-              onclick={() => invoke("set_layout", { layout: "compact" })}
-            >
-              双行
-            </button>
-            <button
-              class={ui.settings.layout === "multi" ? "on" : ""}
-              onclick={() => invoke("set_layout", { layout: "multi" })}
-            >
-              多行
-            </button>
+      <div
+        class={[
+          "preview-card",
+          ui.settings.theme === "frost-light" && "preview-light",
+          ui.settings.theme === "minimal" && "preview-minimal",
+        ]}
+        style="font-family:{previewFontStack}"
+      >
+        <div class="preview-glow" aria-hidden="true"></div>
+        <div class="preview-inner">
+          <div class="preview-prev">从出生那年就飘着</div>
+          <div class="preview-main" style="font-size:{previewFontSize}px">
+            童年的荡秋千 随记忆一直晃到现在
           </div>
+          {#if ui.settings.showTranslation}
+            <div class="preview-trans">
+              The childhood swing still sways with my memories
+            </div>
+          {/if}
         </div>
-      {/if}
+      </div>
 
-      <div class="field">
-        <span class="label">界面风格</span>
-        <div class={["seg", isMobile && "seg-2"]}>
-          <button
-            class={ui.settings.theme === "ambient" ? "on" : ""}
-            onclick={() => invoke("set_theme", { theme: "ambient" })}
-          >
-            深色流光
-          </button>
-          <button
-            class={ui.settings.theme === "frost-light" ? "on" : ""}
-            onclick={() => invoke("set_theme", { theme: "frost-light" })}
-          >
-            浅色磨砂
-          </button>
+      <section class="group">
+        <div class="group-title">视觉风格</div>
+        <div class="group-card">
           {#if !isMobile}
-            <button
-              class={ui.settings.theme === "minimal" ? "on" : ""}
-              onclick={() => invoke("set_theme", { theme: "minimal" })}
-            >
-              纯净悬浮
-            </button>
+            <div class="group-row stack">
+              <span class="row-label">显示布局</span>
+              <div class="seg">
+                <button
+                  class={ui.settings.layout === "single" ? "on" : ""}
+                  onclick={() => invoke("set_layout", { layout: "single" })}
+                >
+                  <span class="mini-glyph g-single" aria-hidden="true"><i></i></span>
+                  <span>单行</span>
+                </button>
+                <button
+                  class={ui.settings.layout === "compact" ? "on" : ""}
+                  onclick={() => invoke("set_layout", { layout: "compact" })}
+                >
+                  <span class="mini-glyph g-compact" aria-hidden="true"><i></i><i></i></span>
+                  <span>双行</span>
+                </button>
+                <button
+                  class={ui.settings.layout === "multi" ? "on" : ""}
+                  onclick={() => invoke("set_layout", { layout: "multi" })}
+                >
+                  <span class="mini-glyph g-multi" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span>多行</span>
+                </button>
+              </div>
+            </div>
           {/if}
-        </div>
-      </div>
 
-      {#if !isMobile}
-        <div class="field">
-          <label class="label" for="font-select">歌词字体</label>
-          <select id="font-select" bind:value={fontFamily} onchange={applyAppearance}>
-            <option value="default">系统默认（鸿蒙 / 微软雅黑）</option>
-            <option value="harmony">鸿蒙黑体 (HarmonyOS Sans SC)</option>
-            <option value="yahei">微软雅黑 (Microsoft YaHei)</option>
-            <option value="noto">思源黑体 (Noto Sans SC)</option>
-          </select>
-        </div>
-      {/if}
-
-      <div class="field">
-        <div class="row-between">
-          <label class="label" for="size-range">字号</label>
-          <span class="val">{fontSize} px</span>
-        </div>
-        <input
-          id="size-range"
-          type="range"
-          min="16"
-          max="42"
-          step="1"
-          bind:value={fontSize}
-          oninput={applyAppearance}
-        />
-      </div>
-
-      {#if !isMobile}
-        <div class="field">
-          <div class="row-between">
-            <label class="label" for="opacity-range">背景不透明度</label>
-            <span class="val">{Math.round(opacity * 100)}%</span>
-          </div>
-          <input
-            id="opacity-range"
-            type="range"
-            min="0.25"
-            max="1"
-            step="0.05"
-            bind:value={opacity}
-            oninput={applyAppearance}
-          />
-        </div>
-      {/if}
-
-      <label class="toggle">
-        <span>显示双语翻译</span>
-        <input
-          type="checkbox"
-          checked={ui.settings.showTranslation}
-          onchange={(e) => toggleLyricsOption({ showTranslation: e.currentTarget.checked })}
-        />
-      </label>
-
-      <label class="toggle">
-        <span>启用中文歌词源补充</span>
-        <input
-          type="checkbox"
-          checked={ui.settings.chineseLyricsEnabled}
-          onchange={(e) => toggleLyricsOption({ chineseLyricsEnabled: e.currentTarget.checked })}
-        />
-      </label>
-
-      {#if !isMobile}
-        <label class="toggle">
-          <span>开机自动启动</span>
-          <input
-            type="checkbox"
-            checked={ui.settings.launchAtStartup}
-            onchange={(e) =>
-              invoke("set_launch_at_startup", { enabled: e.currentTarget.checked })}
-          />
-        </label>
-      {/if}
-    {:else if activeTab === "audio"}
-      <div class="field">
-        <span class="label">音频输入模式</span>
-        <div class={["seg", isIos && "seg-2"]}>
-          <button
-            class={ui.settings.audioMode === "auto" ? "on" : ""}
-            onclick={() => invoke("set_capture_mode", { mode: "auto" })}
-          >
-            智能模式
-          </button>
-          {#if !isIos}
-            <button
-              class={ui.settings.audioMode === "system-loopback" ? "on" : ""}
-              onclick={() => invoke("set_capture_mode", { mode: "system-loopback" })}
-            >
-              系统内录
-            </button>
-          {/if}
-          <button
-            class={ui.settings.audioMode === "microphone" ? "on" : ""}
-            onclick={() => invoke("set_capture_mode", { mode: "microphone" })}
-          >
-            麦克风
-          </button>
-        </div>
-        <p class="hint">
-          {#if isIos}
-            智能模式优先读取系统音乐播放进度，其余播放场景自动通过麦克风进行实时识曲。
-          {:else if isAndroid}
-            智能模式优先读取本机播放器媒体信息，无媒体信息时通过麦克风或已授权的系统内录持续识曲。
-          {:else}
-            智能模式优先直连支持媒体控制的播放器，无媒体标签时自动切入系统内录声纹识别。
-          {/if}
-        </p>
-      </div>
-
-      {#if !isMobile}
-        <div class="field">
-          <div class="row-between">
-            <label class="label" for="pb-select">播放设备（系统内录）</label>
-            <button class="text-btn" onclick={() => invoke("refresh_audio_devices")}>刷新设备</button>
-          </div>
-          <select
-            id="pb-select"
-            value={ui.settings.playbackDeviceId ?? "default"}
-            onchange={(e) =>
-              invoke("set_audio_device", {
-                kind: "system-loopback",
-                deviceId: e.currentTarget.value === "default" ? null : e.currentTarget.value,
-              })}
-          >
-            <option value="default">跟随系统默认播放设备</option>
-            {#each playbackDevices as dev (dev.id)}
-              <option value={dev.id}>{dev.name}{dev.isDefault ? "（默认）" : ""}</option>
-            {/each}
-          </select>
-        </div>
-
-        <div class="field">
-          <label class="label" for="mic-select">麦克风设备（环境监听）</label>
-          <select
-            id="mic-select"
-            value={ui.settings.microphoneDeviceId ?? "default"}
-            onchange={(e) =>
-              invoke("set_audio_device", {
-                kind: "microphone",
-                deviceId: e.currentTarget.value === "default" ? null : e.currentTarget.value,
-              })}
-          >
-            <option value="default">跟随系统默认麦克风</option>
-            {#each micDevices as dev (dev.id)}
-              <option value={dev.id}>{dev.name}{dev.isDefault ? "（默认）" : ""}</option>
-            {/each}
-          </select>
-        </div>
-      {/if}
-
-      <label class="toggle toggle-rich">
-        <div class="toggle-copy">
-          <span>换歌前保持当前歌词与进度</span>
-          <span class="toggle-desc">声音变弱或间歇静音时不暂停、不清空，识别出下一首歌后再切换</span>
-        </div>
-        <input
-          type="checkbox"
-          checked={ui.settings.holdLyricsUntilNextTrack ?? true}
-          onchange={(e) =>
-            invoke("set_hold_lyrics_until_next_track", { enabled: e.currentTarget.checked })}
-        />
-      </label>
-
-      <div class="card">
-        <div class="row-between">
-          <span class="label">当前设备时间偏移</span>
-          <span class="val">{fmtOffset(ui.manualOffsetMs)}</span>
-        </div>
-        <div class="dev-note">
-          {ui.activeDeviceName || "默认音频设备"}{ui.isBluetooth ? "（蓝牙延迟已自动补偿）" : ""}
-        </div>
-        <div class="offset-row">
-          <button onclick={() => invoke("adjust_offset", { deltaMs: -500 })}>-0.5s</button>
-          <button onclick={() => invoke("adjust_offset", { deltaMs: -100 })}>-0.1s</button>
-          <button onclick={() => invoke("reset_offset")}>归零</button>
-          <button onclick={() => invoke("adjust_offset", { deltaMs: 100 })}>+0.1s</button>
-          <button onclick={() => invoke("adjust_offset", { deltaMs: 500 })}>+0.5s</button>
-        </div>
-      </div>
-    {:else if activeTab === "companion"}
-      <p class="hint">
-        电脑与手机默认各自独立识别音乐；支持同一局域网直连，也支持通过 6 位共享码跨网段同步歌词。
-      </p>
-
-      {#if remoteSync.active}
-        <div class="sync-active-card">
-          <div class="row-between">
-            <span class="label">当前正在同步其他设备</span>
-            <div class="pill-group">
-              <span class="conn-pill">{remoteSync.channel === "relay" ? "跨网段" : "局域网"}</span>
-              <span class={["conn-pill", remoteSync.connected && "ok"]}>
-                {remoteSync.connected ? "已同步" : "连接中"}
-              </span>
+          <div class="group-row stack">
+            <span class="row-label">界面主题</span>
+            <div class={["seg", isMobile && "seg-2"]}>
+              <button
+                class={ui.settings.theme === "ambient" ? "on" : ""}
+                onclick={() => invoke("set_theme", { theme: "ambient" })}
+              >
+                <span class="swatch swatch-ambient" aria-hidden="true"></span>
+                <span>深色流光</span>
+              </button>
+              <button
+                class={ui.settings.theme === "frost-light" ? "on" : ""}
+                onclick={() => invoke("set_theme", { theme: "frost-light" })}
+              >
+                <span class="swatch swatch-frost" aria-hidden="true"></span>
+                <span>浅色磨砂</span>
+              </button>
+              {#if !isMobile}
+                <button
+                  class={ui.settings.theme === "minimal" ? "on" : ""}
+                  onclick={() => invoke("set_theme", { theme: "minimal" })}
+                >
+                  <span class="swatch swatch-minimal" aria-hidden="true"></span>
+                  <span>纯净悬浮</span>
+                </button>
+              {/if}
             </div>
           </div>
-          <div class="peer-active-name">{remoteSync.peerName || "远程设备"}</div>
-          <div class="dev-note">
-            {platformLabel(remoteSync.peerPlatform)} · {remoteSync.peerUrl}
-          </div>
-          {#if remoteSync.error}
-            <p class="err-note">{remoteSync.error}</p>
-          {/if}
-          <button class="action-btn" disabled={peerBusy} onclick={disconnectRemotePeer}>
-            断开并切回本机独立识曲
-          </button>
         </div>
+      </section>
+
+      <section class="group">
+        <div class="group-title">排版与画布</div>
+        <div class="group-card">
+          {#if !isMobile}
+            <div class="group-row stack">
+              <label class="row-label" for="font-select">歌词字体</label>
+              <div class="select-wrap">
+                <select id="font-select" bind:value={fontFamily} onchange={applyAppearance}>
+                  <option value="default">系统默认（鸿蒙 / 微软雅黑）</option>
+                  <option value="harmony">鸿蒙黑体 (HarmonyOS Sans SC)</option>
+                  <option value="yahei">微软雅黑 (Microsoft YaHei)</option>
+                  <option value="noto">思源黑体 (Noto Sans SC)</option>
+                </select>
+                <svg class="select-arrow" viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M3 4.5l3 3 3-3" />
+                </svg>
+              </div>
+            </div>
+          {/if}
+
+          <div class="group-row stack">
+            <div class="row-between">
+              <label class="row-label" for="size-range">歌词字号</label>
+              <span class="metric-pill">{fontSize} px</span>
+            </div>
+            <input
+              id="size-range"
+              class="slider"
+              style="--pct:{fontSizePct}%"
+              type="range"
+              min="16"
+              max="42"
+              step="1"
+              bind:value={fontSize}
+              oninput={applyAppearance}
+            />
+          </div>
+
+          {#if !isMobile}
+            <div class="group-row stack">
+              <div class="row-between">
+                <label class="row-label" for="opacity-range">背景不透明度</label>
+                <span class="metric-pill">{Math.round(opacity * 100)}%</span>
+              </div>
+              <input
+                id="opacity-range"
+                class="slider"
+                style="--pct:{opacityPct}%"
+                type="range"
+                min="0.25"
+                max="1"
+                step="0.05"
+                bind:value={opacity}
+                oninput={applyAppearance}
+              />
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-title">歌词与偏好</div>
+        <div class="group-card">
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">显示双语翻译</span>
+              <span class="row-desc">歌词包含译文时在主歌词下方弱化呈现</span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                checked={ui.settings.showTranslation}
+                onchange={(e) => toggleLyricsOption({ showTranslation: e.currentTarget.checked })}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">启用中文歌词源补充</span>
+              <span class="row-desc">并发匹配更多中文曲库、逐字时间轴与双语译文</span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                checked={ui.settings.chineseLyricsEnabled}
+                onchange={(e) =>
+                  toggleLyricsOption({ chineseLyricsEnabled: e.currentTarget.checked })}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          {#if !isMobile}
+            <label class="switch-row">
+              <div class="row-copy">
+                <span class="row-title">开机自动启动</span>
+                <span class="row-desc">系统登录后在托盘静默运行</span>
+              </div>
+              <span class="switch">
+                <input
+                  type="checkbox"
+                  checked={ui.settings.launchAtStartup}
+                  onchange={(e) =>
+                    invoke("set_launch_at_startup", { enabled: e.currentTarget.checked })}
+                />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          {/if}
+        </div>
+      </section>
+    {:else if activeTab === "audio"}
+      <section class="group">
+        <div class="group-title">音频输入</div>
+        <div class="group-card">
+          <div class="group-row stack">
+            <span class="row-label">采集模式</span>
+            <div class={["seg", isIos && "seg-2"]}>
+              <button
+                class={ui.settings.audioMode === "auto" ? "on" : ""}
+                onclick={() => invoke("set_capture_mode", { mode: "auto" })}
+              >
+                <span>智能模式</span>
+              </button>
+              {#if !isIos}
+                <button
+                  class={ui.settings.audioMode === "system-loopback" ? "on" : ""}
+                  onclick={() => invoke("set_capture_mode", { mode: "system-loopback" })}
+                >
+                  <span>系统内录</span>
+                </button>
+              {/if}
+              <button
+                class={ui.settings.audioMode === "microphone" ? "on" : ""}
+                onclick={() => invoke("set_capture_mode", { mode: "microphone" })}
+              >
+                <span>麦克风</span>
+              </button>
+            </div>
+            <p class="hint">
+              {#if isIos}
+                智能模式优先读取系统音乐播放进度，其余播放场景自动通过麦克风实时识曲。
+              {:else if isAndroid}
+                智能模式优先读取本机播放器媒体信息，无媒体信息时通过已授权系统内录或麦克风持续识曲。
+              {:else}
+                智能模式优先直连支持媒体控制的播放器，无媒体标签时自动切入系统内录声纹识别。
+              {/if}
+            </p>
+          </div>
+
+          {#if !isMobile}
+            <div class="group-row stack">
+              <div class="row-between">
+                <label class="row-label" for="pb-select">播放设备（系统内录）</label>
+                <button class="text-btn" onclick={() => invoke("refresh_audio_devices")}>
+                  刷新列表
+                </button>
+              </div>
+              <div class="select-wrap">
+                <select
+                  id="pb-select"
+                  value={ui.settings.playbackDeviceId ?? "default"}
+                  onchange={(e) =>
+                    invoke("set_audio_device", {
+                      kind: "system-loopback",
+                      deviceId: e.currentTarget.value === "default" ? null : e.currentTarget.value,
+                    })}
+                >
+                  <option value="default">跟随系统默认播放设备</option>
+                  {#each playbackDevices as dev (dev.id)}
+                    <option value={dev.id}>{dev.name}{dev.isDefault ? "（默认）" : ""}</option>
+                  {/each}
+                </select>
+                <svg class="select-arrow" viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M3 4.5l3 3 3-3" />
+                </svg>
+              </div>
+            </div>
+
+            <div class="group-row stack">
+              <label class="row-label" for="mic-select">麦克风设备（环境监听）</label>
+              <div class="select-wrap">
+                <select
+                  id="mic-select"
+                  value={ui.settings.microphoneDeviceId ?? "default"}
+                  onchange={(e) =>
+                    invoke("set_audio_device", {
+                      kind: "microphone",
+                      deviceId: e.currentTarget.value === "default" ? null : e.currentTarget.value,
+                    })}
+                >
+                  <option value="default">跟随系统默认麦克风</option>
+                  {#each micDevices as dev (dev.id)}
+                    <option value={dev.id}>{dev.name}{dev.isDefault ? "（默认）" : ""}</option>
+                  {/each}
+                </select>
+                <svg class="select-arrow" viewBox="0 0 12 12" aria-hidden="true">
+                  <path d="M3 4.5l3 3 3-3" />
+                </svg>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-title">播放与切换</div>
+        <div class="group-card">
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">换歌前保持当前歌词</span>
+              <span class="row-desc">暂停或播完时冻结进度并保留歌词画面，识别到下一首后自动切换</span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                checked={ui.settings.holdLyricsUntilNextTrack ?? true}
+                onchange={(e) =>
+                  invoke("set_hold_lyrics_until_next_track", { enabled: e.currentTarget.checked })}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-title">时间轴微调</div>
+        <div class="group-card">
+          <div class="group-row stack">
+            <div class="row-between">
+              <div class="row-copy">
+                <span class="row-title">当前设备时间偏移</span>
+                <span class="row-desc">
+                  {ui.activeDeviceName || "默认音频设备"}{ui.isBluetooth
+                    ? " · 已自动补偿蓝牙延迟"
+                    : ""}
+                </span>
+              </div>
+              <span class={["metric-pill", ui.manualOffsetMs !== 0 && "accent"]}>
+                {fmtOffset(ui.manualOffsetMs)}
+              </span>
+            </div>
+            <div class="offset-row">
+              <button onclick={() => invoke("adjust_offset", { deltaMs: -500 })}>-0.5s</button>
+              <button onclick={() => invoke("adjust_offset", { deltaMs: -100 })}>-0.1s</button>
+              <button class="reset-btn" onclick={() => invoke("reset_offset")}>归零</button>
+              <button onclick={() => invoke("adjust_offset", { deltaMs: 100 })}>+0.1s</button>
+              <button onclick={() => invoke("adjust_offset", { deltaMs: 500 })}>+0.5s</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    {:else if activeTab === "companion"}
+      {#if remoteSync.active}
+        <section class="group">
+          <div class="group-title">正在同步</div>
+          <div class="sync-active-card">
+            <div class="row-between">
+              <span class="peer-active-name">{remoteSync.peerName || "远程设备"}</span>
+              <div class="pill-group">
+                <span class="conn-pill">{remoteSync.channel === "relay" ? "跨网段" : "局域网"}</span>
+                <span class={["conn-pill", remoteSync.connected && "ok"]}>
+                  {remoteSync.connected ? "已同步" : "连接中"}
+                </span>
+              </div>
+            </div>
+            <div class="dev-note">
+              {platformLabel(remoteSync.peerPlatform)} · {remoteSync.peerUrl}
+            </div>
+            {#if remoteSync.error}
+              <p class="err-note">{remoteSync.error}</p>
+            {/if}
+            <button class="action-btn danger-soft" disabled={peerBusy} onclick={disconnectRemotePeer}>
+              断开并切回本机独立识曲
+            </button>
+          </div>
+        </section>
       {/if}
 
-      <div class="qr-card">
-        <div class="row-between">
-          <span class="label">共享本机歌词（{ui.deviceName || "当前设备"}）</span>
+      <section class="group">
+        <div class="row-between group-head-row">
+          <span class="group-title">共享本机歌词（{ui.deviceName || "当前设备"}）</span>
           <span class={["conn-pill", shareRunning && "ok"]}>
             {#if shareRunning}
               {shareClientCount > 0 ? `已连接 ${shareClientCount} 台` : "等待连接"}
@@ -642,174 +825,193 @@
             {/if}
           </span>
         </div>
-
-        <div class="seg seg-2">
-          <button
-            class={shareMode === "lan" ? "on" : ""}
-            disabled={companionBusy}
-            onclick={() => selectShareMode("lan")}
-          >
-            局域网直连
-          </button>
-          <button
-            class={shareMode === "relay" ? "on" : ""}
-            disabled={companionBusy}
-            onclick={() => selectShareMode("relay")}
-          >
-            跨网段共享
-          </button>
-        </div>
-
-        <label class="toggle inner-toggle">
-          <span>
-            {shareMode === "relay"
-              ? "开启跨网段共享（不同网络 / 移动数据可用）"
-              : "开启局域网共享（同一无线局域网直连）"}
-          </span>
-          <input
-            type="checkbox"
-            disabled={companionBusy}
-            checked={shareRunning}
-            onchange={(e) => toggleActiveShare(e.currentTarget.checked)}
-          />
-        </label>
-
-        {#if companionError || (shareMode === "relay" && ui?.relay?.error)}
-          <p class="err-note">{companionError || ui.relay.error}</p>
-        {/if}
-
-        {#if shareMode === "relay" && ui?.relay?.running}
-          <div class="share-grid">
-            {#if relayQrDataUrl}
-              <div class="qr-box">
-                <img src={relayQrDataUrl} alt="跨网段共享二维码" />
-              </div>
-            {/if}
-            <div class="share-side">
-              <div class="pin-block">
-                <span class="pin-caption">6 位跨网段共享码</span>
-                <span class="pin-value">{fmtPin(ui.relay.code)}</span>
-              </div>
-              <p class="hint">
-                另一台设备在下方输入 6 位共享码即可跨网段同步，或手机扫码在浏览器打开。
-              </p>
-            </div>
-          </div>
-
-          <div class="url-box" title={ui.relay.shareUrl}>{ui.relay.shareUrl}</div>
-          <div class="qr-actions">
-            <button class="action-btn" onclick={copyActiveShareUrl}>
-              {companionCopied ? "已复制链接" : "复制共享链接"}
-            </button>
-            <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
-              刷新共享码
-            </button>
-          </div>
-        {:else if shareMode === "lan" && ui?.companion?.running}
-          <div class="share-grid">
-            {#if qrDataUrl}
-              <div class="qr-box">
-                <img src={qrDataUrl} alt="设备共享二维码" />
-              </div>
-            {/if}
-            <div class="share-side">
-              <div class="pin-block">
-                <span class="pin-caption">6 位配对码</span>
-                <span class="pin-value">{fmtPin(ui.companion.token)}</span>
-              </div>
-              <p class="hint">
-                另一台设备在「设备共享」输入此配对码，或直接用手机扫码打开同步页。
-              </p>
-            </div>
-          </div>
-
-          {#if (ui.companion.candidates ?? []).length > 1}
-            <div class="field">
-              <label class="label" for="lan-host-select">局域网网卡地址</label>
-              <select
-                id="lan-host-select"
-                value={ui.companion.host}
-                disabled={companionBusy}
-                onchange={(e) => selectCompanionHost(e.currentTarget.value)}
-              >
-                {#each ui.companion.candidates as opt (opt.ip)}
-                  <option value={opt.ip}>{opt.label}</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-
-          <div class="url-box" title={ui.companion.url}>{ui.companion.url}</div>
-          <div class="qr-actions">
-            <button class="action-btn" onclick={copyActiveShareUrl}>
-              {companionCopied ? "已复制链接" : "复制共享链接"}
-            </button>
-            <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
-              刷新配对码
-            </button>
-          </div>
-        {/if}
-      </div>
-
-      {#if !remoteSync.active}
-        <div class="card">
-          <div class="row-between">
-            <span class="label">同步其他设备歌词</span>
-            <button class="text-btn" onclick={refreshDiscoveredPeers}>刷新附近设备</button>
-          </div>
-
-          {#if peerError}
-            <p class="err-note">{peerError}</p>
-          {/if}
-
-          <div class="manual-connect top-connect">
-            <input
-              class="text-input"
-              type="text"
-              placeholder="输入 6 位跨网段共享码，或粘贴共享链接 / 局域网地址"
-              bind:value={manualAddress}
-              onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
-            />
-            <div class="pin-connect-row">
-              <input
-                class="text-input"
-                type="text"
-                inputmode="numeric"
-                maxlength="16"
-                placeholder="局域网配对码（跨网段码或完整链接留空）"
-                bind:value={manualPin}
-                onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
-              />
+        <div class="group-card">
+          <div class="group-row stack">
+            <div class="seg seg-2">
               <button
-                class="action-btn compact-btn"
-                disabled={peerBusy}
-                onclick={connectManualPeer}
+                class={shareMode === "lan" ? "on" : ""}
+                disabled={companionBusy}
+                onclick={() => selectShareMode("lan")}
               >
-                连接
+                <span>局域网直连</span>
+              </button>
+              <button
+                class={shareMode === "relay" ? "on" : ""}
+                disabled={companionBusy}
+                onclick={() => selectShareMode("relay")}
+              >
+                <span>跨网段共享</span>
               </button>
             </div>
           </div>
 
-          {#if discoveredPeers.length > 0}
-            <div class="peer-list">
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">
+                {shareMode === "relay" ? "开启跨网段共享" : "开启局域网共享"}
+              </span>
+              <span class="row-desc">
+                {shareMode === "relay"
+                  ? "支持不同无线网络或移动数据通过 6 位共享码同步"
+                  : "同一无线局域网内设备自动发现并低延迟直连"}
+              </span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                disabled={companionBusy}
+                checked={shareRunning}
+                onchange={(e) => toggleActiveShare(e.currentTarget.checked)}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          {#if companionError || (shareMode === "relay" && ui?.relay?.error)}
+            <div class="group-row">
+              <p class="err-note">{companionError || ui.relay.error}</p>
+            </div>
+          {/if}
+
+          {#if shareMode === "relay" && ui?.relay?.running}
+            <div class="group-row stack">
+              <div class="share-grid">
+                {#if relayQrDataUrl}
+                  <div class="qr-box">
+                    <img src={relayQrDataUrl} alt="跨网段共享二维码" />
+                  </div>
+                {/if}
+                <div class="share-side">
+                  <div class="pin-block">
+                    <span class="pin-caption">6 位跨网段共享码</span>
+                    <span class="pin-value">{fmtPin(ui.relay.code)}</span>
+                  </div>
+                  <p class="hint">
+                    在另一台设备输入 6 位共享码，或用手机相机扫码直接查看同步歌词。
+                  </p>
+                </div>
+              </div>
+              <div class="url-box" title={ui.relay.shareUrl}>{ui.relay.shareUrl}</div>
+              <div class="qr-actions">
+                <button class="action-btn" onclick={copyActiveShareUrl}>
+                  {companionCopied ? "已复制链接" : "复制共享链接"}
+                </button>
+                <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
+                  刷新共享码
+                </button>
+              </div>
+            </div>
+          {:else if shareMode === "lan" && ui?.companion?.running}
+            <div class="group-row stack">
+              <div class="share-grid">
+                {#if qrDataUrl}
+                  <div class="qr-box">
+                    <img src={qrDataUrl} alt="设备共享二维码" />
+                  </div>
+                {/if}
+                <div class="share-side">
+                  <div class="pin-block">
+                    <span class="pin-caption">6 位配对码</span>
+                    <span class="pin-value">{fmtPin(ui.companion.token)}</span>
+                  </div>
+                  <p class="hint">
+                    另一台设备输入此配对码连接，或手机扫码在浏览器打开同步页。
+                  </p>
+                </div>
+              </div>
+
+              {#if (ui.companion.candidates ?? []).length > 1}
+                <div class="sub-field">
+                  <label class="row-label" for="lan-host-select">局域网网卡地址</label>
+                  <div class="select-wrap">
+                    <select
+                      id="lan-host-select"
+                      value={ui.companion.host}
+                      disabled={companionBusy}
+                      onchange={(e) => selectCompanionHost(e.currentTarget.value)}
+                    >
+                      {#each ui.companion.candidates as opt (opt.ip)}
+                        <option value={opt.ip}>{opt.label}</option>
+                      {/each}
+                    </select>
+                    <svg class="select-arrow" viewBox="0 0 12 12" aria-hidden="true">
+                      <path d="M3 4.5l3 3 3-3" />
+                    </svg>
+                  </div>
+                </div>
+              {/if}
+
+              <div class="url-box" title={ui.companion.url}>{ui.companion.url}</div>
+              <div class="qr-actions">
+                <button class="action-btn" onclick={copyActiveShareUrl}>
+                  {companionCopied ? "已复制链接" : "复制共享链接"}
+                </button>
+                <button class="action-btn" disabled={companionBusy} onclick={refreshActiveCode}>
+                  刷新配对码
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </section>
+
+      {#if !remoteSync.active}
+        <section class="group">
+          <div class="row-between group-head-row">
+            <span class="group-title">连接其他设备</span>
+            <button class="text-btn" onclick={refreshDiscoveredPeers}>刷新附近</button>
+          </div>
+          <div class="group-card">
+            <div class="group-row stack">
+              {#if peerError}
+                <p class="err-note">{peerError}</p>
+              {/if}
+              <input
+                class="text-input"
+                type="text"
+                placeholder="输入 6 位跨网段共享码，或粘贴共享链接 / 局域网地址"
+                bind:value={manualAddress}
+                onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
+              />
+              <div class="pin-connect-row">
+                <input
+                  class="text-input"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="16"
+                  placeholder="局域网配对码（跨网段码或完整链接留空）"
+                  bind:value={manualPin}
+                  onkeydown={(e) => e.key === "Enter" && connectManualPeer()}
+                />
+                <button
+                  class="action-btn compact-btn accent-btn"
+                  disabled={peerBusy}
+                  onclick={connectManualPeer}
+                >
+                  连接
+                </button>
+              </div>
+            </div>
+
+            {#if discoveredPeers.length > 0}
               {#each discoveredPeers as peer (peer.deviceId)}
-                <div class="peer-item">
+                <div class="group-row stack">
                   <div class="peer-row">
-                    <div class="perm-info">
-                      <span class="perm-title">
+                    <div class="row-copy">
+                      <span class="row-title">
                         {peer.deviceName}
                         {#if peer.deviceName !== platformLabel(peer.platform)}
                           <span class="plat-badge">{platformLabel(peer.platform)}</span>
                         {/if}
                       </span>
-                      <span class="perm-desc">
+                      <span class="row-desc">
                         {peer.trackTitle
                           ? `♪ ${peer.trackTitle}${peer.trackArtist ? ` - ${peer.trackArtist}` : ""}`
                           : `${peer.host}:${peer.port}`}
                       </span>
                     </div>
                     <button
-                      class="sc-btn"
+                      class="status-btn"
                       onclick={() => {
                         selectedPeerId = selectedPeerId === peer.deviceId ? null : peer.deviceId;
                         peerPinInput = "";
@@ -828,9 +1030,10 @@
                         maxlength="16"
                         placeholder="输入对方 6 位配对码"
                         bind:value={peerPinInput}
+                        onkeydown={(e) => e.key === "Enter" && connectDiscoveredPeer(peer)}
                       />
                       <button
-                        class="action-btn compact-btn"
+                        class="action-btn compact-btn accent-btn"
                         disabled={peerBusy}
                         onclick={() => connectDiscoveredPeer(peer)}
                       >
@@ -840,129 +1043,190 @@
                   {/if}
                 </div>
               {/each}
-            </div>
-          {:else}
-            <p class="hint">
-              同一无线局域网内正在共享的设备会自动出现在此；不同网段时直接输入对方 6 位跨网段共享码连接。
-            </p>
-          {/if}
-        </div>
+            {:else}
+              <div class="group-row">
+                <p class="hint">
+                  同一无线局域网内正在共享的设备会自动出现在此；不同网段可直接输入 6 位跨网段共享码。
+                </p>
+              </div>
+            {/if}
+          </div>
+        </section>
       {/if}
     {:else if activeTab === "mobile" && isMobile}
-      <label class="toggle">
-        <span>{isAndroid ? "开启系统悬浮歌词窗" : "开启画中画悬浮歌词"}</span>
-        <input
-          type="checkbox"
-          checked={!!ui.settings.mobileOverlayEnabled}
-          onchange={(e) => toggleMobileOverlay(e.currentTarget.checked)}
-        />
-      </label>
+      <section class="group">
+        <div class="group-title">跨应用悬浮歌词</div>
+        <div class="group-card">
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">
+                {isAndroid ? "系统悬浮歌词窗" : "画中画悬浮歌词"}
+              </span>
+              <span class="row-desc">
+                {isAndroid
+                  ? "切换到其他应用时在屏幕上方持续滚动当前歌词"
+                  : "切到桌面或其他应用时以系统画中画小窗持续更新歌词"}
+              </span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                checked={!!ui.settings.mobileOverlayEnabled}
+                onchange={(e) => toggleMobileOverlay(e.currentTarget.checked)}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
 
-      {#if isAndroid}
-        <label class="toggle">
-          <span>悬浮歌词窗触摸穿透</span>
-          <input
-            type="checkbox"
-            checked={!!ui.settings.clickThrough}
-            onchange={(e) => invoke("set_click_through", { locked: e.currentTarget.checked })}
-          />
-        </label>
-      {/if}
+          {#if isAndroid}
+            <label class="switch-row">
+              <div class="row-copy">
+                <span class="row-title">悬浮窗触摸穿透</span>
+                <span class="row-desc">锁定后点击悬浮条直接穿透到底层应用</span>
+              </div>
+              <span class="switch">
+                <input
+                  type="checkbox"
+                  checked={!!ui.settings.clickThrough}
+                  onchange={(e) =>
+                    invoke("set_click_through", { locked: e.currentTarget.checked })}
+                />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          {/if}
+        </div>
+      </section>
 
       {#if mobileNotice}
         <p class="err-note">{mobileNotice}</p>
       {/if}
 
-      <div class="card">
-        <div class="row-between">
-          <span class="label">系统权限状态</span>
+      <section class="group">
+        <div class="row-between group-head-row">
+          <span class="group-title">系统权限状态</span>
           <button class="text-btn" onclick={() => invoke("get_mobile_permissions")}>刷新状态</button>
         </div>
-
-        <div class="perm-row">
-          <div class="perm-info">
-            <span class="perm-title">麦克风采集</span>
-            <span class="perm-desc">识别环境与外放歌曲</span>
-          </div>
-          <button class="sc-btn" onclick={() => requestMobilePerm("microphone")}>
-            {permLabel(ui?.mobilePermissions?.microphone)}
-          </button>
-        </div>
-
-        {#if isAndroid}
+        <div class="group-card">
           <div class="perm-row">
-            <div class="perm-info">
-              <span class="perm-title">悬浮窗显示</span>
-              <span class="perm-desc">在其他应用上方持续显示当前歌词</span>
+            <div class="row-copy">
+              <span class="row-title">麦克风采集</span>
+              <span class="row-desc">识别环境音箱与外放歌曲</span>
             </div>
-            <button class="sc-btn" onclick={() => requestMobilePerm("overlay")}>
-              {permLabel(ui?.mobilePermissions?.overlay)}
+            <button
+              class={["status-btn", isGranted(ui?.mobilePermissions?.microphone) ? "granted" : "prompt"]}
+              onclick={() => requestMobilePerm("microphone")}
+            >
+              {#if isGranted(ui?.mobilePermissions?.microphone)}<i class="ok-dot"></i>{/if}
+              <span>{permLabel(ui?.mobilePermissions?.microphone)}</span>
             </button>
           </div>
 
-          <div class="perm-row">
-            <div class="perm-info">
-              <span class="perm-title">媒体会话读取</span>
-              <span class="perm-desc">直连本机音乐播放器的曲目与进度</span>
-            </div>
-            <button class="sc-btn" onclick={() => requestMobilePerm("mediaListener")}>
-              {permLabel(ui?.mobilePermissions?.mediaListener)}
-            </button>
-          </div>
-
-          {#if ui?.mobilePermissions?.playbackCaptureSupported}
+          {#if isAndroid}
             <div class="perm-row">
-              <div class="perm-info">
-                <span class="perm-title">系统音频内录</span>
-                <span class="perm-desc">捕获允许录制的媒体应用内部音频</span>
+              <div class="row-copy">
+                <span class="row-title">
+                  媒体会话读取
+                  {#if !isGranted(ui?.mobilePermissions?.mediaListener)}
+                    <span class="rec-badge">推荐</span>
+                  {/if}
+                </span>
+                <span class="row-desc">直连本机音乐软件的曲目、暂停与精准进度</span>
               </div>
-              <button class="sc-btn" onclick={() => requestMobilePerm("playback")}>
-                {ui.mobilePermissions.playbackCaptureGranted ? "已授权" : "去授权"}
+              <button
+                class={["status-btn", isGranted(ui?.mobilePermissions?.mediaListener) ? "granted" : "prompt"]}
+                onclick={() => requestMobilePerm("mediaListener")}
+              >
+                {#if isGranted(ui?.mobilePermissions?.mediaListener)}<i class="ok-dot"></i>{/if}
+                <span>{permLabel(ui?.mobilePermissions?.mediaListener)}</span>
+              </button>
+            </div>
+
+            <div class="perm-row">
+              <div class="row-copy">
+                <span class="row-title">悬浮窗显示</span>
+                <span class="row-desc">在其他应用上方持续展示当前歌词</span>
+              </div>
+              <button
+                class={["status-btn", isGranted(ui?.mobilePermissions?.overlay) ? "granted" : "prompt"]}
+                onclick={() => requestMobilePerm("overlay")}
+              >
+                {#if isGranted(ui?.mobilePermissions?.overlay)}<i class="ok-dot"></i>{/if}
+                <span>{permLabel(ui?.mobilePermissions?.overlay)}</span>
+              </button>
+            </div>
+
+            {#if ui?.mobilePermissions?.playbackCaptureSupported}
+              <div class="perm-row">
+                <div class="row-copy">
+                  <span class="row-title">系统音频内录</span>
+                  <span class="row-desc">捕获允许录制的媒体应用内部音频</span>
+                </div>
+                <button
+                  class={["status-btn", ui.mobilePermissions.playbackCaptureGranted ? "granted" : "prompt"]}
+                  onclick={() => requestMobilePerm("playback")}
+                >
+                  {#if ui.mobilePermissions.playbackCaptureGranted}<i class="ok-dot"></i>{/if}
+                  <span>{ui.mobilePermissions.playbackCaptureGranted ? "已授权" : "去授权"}</span>
+                </button>
+              </div>
+            {/if}
+          {:else if isIos}
+            <div class="perm-row">
+              <div class="row-copy">
+                <span class="row-title">音乐媒体库</span>
+                <span class="row-desc">读取系统音乐当前曲目、暂停状态与精准秒数</span>
+              </div>
+              <button
+                class={["status-btn", isGranted(ui?.mobilePermissions?.appleMusic) ? "granted" : "prompt"]}
+                onclick={() => requestMobilePerm("appleMusic")}
+              >
+                {#if isGranted(ui?.mobilePermissions?.appleMusic)}<i class="ok-dot"></i>{/if}
+                <span>{permLabel(ui?.mobilePermissions?.appleMusic)}</span>
               </button>
             </div>
           {/if}
-        {:else if isIos}
-          <div class="perm-row">
-            <div class="perm-info">
-              <span class="perm-title">音乐媒体库</span>
-              <span class="perm-desc">读取系统音乐当前曲目与精准秒数</span>
-            </div>
-            <button class="sc-btn" onclick={() => requestMobilePerm("appleMusic")}>
-              {permLabel(ui?.mobilePermissions?.appleMusic)}
-            </button>
-          </div>
-        {/if}
-      </div>
-    {:else}
-      <p class="hint">点击任意快捷键按钮后，按下组合键（需包含 Ctrl、Alt 或 Shift）即可生效。</p>
-      {#each [
-        ["toggleWindow", "显示 / 隐藏悬浮窗"],
-        ["togglePause", "暂停 / 恢复持续监听"],
-        ["toggleClickThrough", "锁定 / 解锁鼠标穿透"],
-        ["offsetMinus", "时间偏移减 0.1 秒"],
-        ["offsetPlus", "时间偏移加 0.1 秒"],
-      ] as [field, title]}
-        <div class="sc-row">
-          <span>{title}</span>
-          <button
-            class={["sc-btn", recordingField === field && "recording"]}
-            onclick={() => (recordingField = recordingField === field ? null : field)}
-          >
-            {recordingField === field ? "请按下组合键…" : shortcuts[field] || "未设置"}
-          </button>
         </div>
-      {/each}
-      {#if shortcutMessage}
-        <p class="hint">{shortcutMessage}</p>
-      {/if}
+      </section>
+    {:else}
+      <section class="group">
+        <div class="group-title">全局快捷键</div>
+        <div class="group-card">
+          <div class="group-row">
+            <p class="hint">
+              点击右侧键位后，按下组合键（需包含 Ctrl、Alt 或 Shift）即可生效。
+            </p>
+          </div>
+          {#each [
+            ["toggleWindow", "显示 / 隐藏悬浮窗"],
+            ["togglePause", "暂停 / 恢复持续监听"],
+            ["toggleClickThrough", "锁定 / 解锁鼠标穿透"],
+            ["offsetMinus", "时间偏移减 0.1 秒"],
+            ["offsetPlus", "时间偏移加 0.1 秒"],
+          ] as [field, title]}
+            <div class="sc-row">
+              <span class="row-title">{title}</span>
+              <button
+                class={["kbd-btn", recordingField === field && "recording"]}
+                onclick={() => (recordingField = recordingField === field ? null : field)}
+              >
+                {recordingField === field ? "按下组合键…" : shortcuts[field] || "未设置"}
+              </button>
+            </div>
+          {/each}
+        </div>
+        {#if shortcutMessage}
+          <p class="hint status-hint">{shortcutMessage}</p>
+        {/if}
+      </section>
     {/if}
   </div>
 
   <div class="sheet-foot">
-    <span class="ver">OKayLyric {ui?.appVersion ?? "0.2.0"} · GPL-3.0</span>
+    <span class="ver">OKayLyric {ui?.appVersion ?? "0.2.2"} · GPL-3.0</span>
     <div class="foot-actions">
       <button class="ghost" onclick={handleClearCache}>
-        {cacheCleared ? "已清理缓存" : "清理歌词缓存"}
+        {cacheCleared ? "已清理" : "清理歌词缓存"}
       </button>
       <button class="primary" onclick={onclose}>完成</button>
     </div>
@@ -976,15 +1240,39 @@
     z-index: 20;
     display: flex;
     flex-direction: column;
-    padding: 18px 18px 14px;
+    padding: 16px 16px 13px;
     background: var(--sheet-bg);
+    backdrop-filter: blur(28px) saturate(1.25);
+    -webkit-backdrop-filter: blur(28px) saturate(1.25);
     border-radius: inherit;
     color: var(--ink);
+    overflow: hidden;
   }
 
   .sheet.mobile-sheet {
-    padding-top: calc(18px + env(safe-area-inset-top));
+    padding-top: calc(16px + env(safe-area-inset-top));
     padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+
+  .sheet-ambient {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse 80% 42% at 15% -6%, color-mix(in srgb, var(--c1) 22%, transparent), transparent 68%),
+      radial-gradient(ellipse 68% 36% at 92% 4%, color-mix(in srgb, var(--c2) 20%, transparent), transparent 65%);
+  }
+
+  .sheet.light .sheet-ambient {
+    opacity: 0.32;
+  }
+
+  .sheet-head,
+  .tabs,
+  .body,
+  .sheet-foot {
+    position: relative;
+    z-index: 1;
   }
 
   .sheet-head {
@@ -993,64 +1281,118 @@
     justify-content: space-between;
   }
 
+  .head-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .head-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--ink);
+    display: grid;
+    place-items: center;
+  }
+
+  .head-icon svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+  }
+
   h2 {
     margin: 0;
-    font-size: 17px;
+    font-size: 16px;
     font-weight: 700;
+    letter-spacing: -0.01em;
   }
 
   .close-btn {
     width: 28px;
     height: 28px;
-    border: 0;
+    border: 1px solid var(--border-subtle);
     border-radius: 50%;
-    background: var(--surface-card);
+    background: var(--sheet-card);
+    color: var(--ink-2);
     display: grid;
     place-items: center;
     cursor: pointer;
+    transition: background 0.16s, color 0.16s, transform 0.16s;
   }
 
   .close-btn:hover {
-    background: var(--surface-card-active);
+    background: var(--sheet-card-hover);
+    color: var(--ink);
   }
 
   .close-btn svg {
     width: 11px;
     height: 11px;
     stroke: currentColor;
-    stroke-width: 1.5;
+    stroke-width: 1.6;
+    stroke-linecap: round;
     fill: none;
   }
 
   .tabs {
     margin-top: 12px;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 4px;
-    padding: 3px;
-    border-radius: 10px;
-    background: var(--surface-card);
-  }
-
-  .tabs.tabs-4 {
     grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--sheet-card);
+    border: 1px solid var(--border-subtle);
   }
 
   .tabs button {
-    border: 0;
-    border-radius: 8px;
-    padding: 6px 0;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    padding: 7px 4px;
     font-size: 12px;
     font-weight: 600;
     background: transparent;
     color: var(--ink-2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     cursor: pointer;
-    transition: background 0.15s, color 0.15s;
+    transition: background 0.16s, color 0.16s, border-color 0.16s, box-shadow 0.16s;
+  }
+
+  .tabs button svg {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+
+  .tabs button:hover {
+    color: var(--ink);
   }
 
   .tabs button.active {
-    background: var(--surface-card-active);
+    background: var(--sheet-card-hover);
+    border-color: var(--border-subtle);
     color: var(--ink);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+  }
+
+  .sheet.light .tabs button.active {
+    background: #ffffff;
+    box-shadow: 0 1px 6px rgba(22, 20, 29, 0.08);
   }
 
   .body {
@@ -1061,34 +1403,188 @@
     padding-right: 2px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
   }
 
-  .field {
+  /* 顶部实时歌词预览卡 */
+  .preview-card {
+    position: relative;
+    overflow: hidden;
+    border-radius: 14px;
+    padding: 13px 15px;
+    background: linear-gradient(135deg, rgba(28, 16, 36, 0.94), rgba(18, 13, 28, 0.96));
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+
+  .preview-card.preview-light {
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.96), rgba(240, 238, 248, 0.96));
+    border-color: rgba(22, 20, 29, 0.1);
+    color: #16141d;
+  }
+
+  .preview-card.preview-minimal {
+    background:
+      linear-gradient(135deg, rgba(24, 22, 32, 0.72), rgba(14, 13, 20, 0.82)),
+      repeating-conic-gradient(rgba(255, 255, 255, 0.06) 0% 25%, transparent 0% 50%) 50% / 12px 12px;
+  }
+
+  .preview-glow {
+    position: absolute;
+    inset: -40%;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 22% 35%, color-mix(in srgb, var(--c1) 46%, transparent), transparent 55%),
+      radial-gradient(circle at 82% 70%, color-mix(in srgb, var(--c2) 42%, transparent), transparent 55%);
+    filter: blur(26px);
+    opacity: 0.65;
+  }
+
+  .preview-card.preview-light .preview-glow {
+    opacity: 0.22;
+  }
+
+  .preview-inner {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .preview-prev {
+    font-size: 11.5px;
+    font-weight: 600;
+    opacity: 0.36;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .preview-main {
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.012em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .preview-trans {
+    font-size: 11.5px;
+    opacity: 0.68;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 分组卡片系统 */
+  .group {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
 
-  .label {
-    font-size: 12.5px;
+  .group-head-row {
+    padding: 0 2px;
+  }
+
+  .group-title {
+    padding: 0 2px;
+    font-size: 11.5px;
     font-weight: 600;
+    letter-spacing: 0.02em;
     color: var(--ink-2);
   }
 
-  .val {
-    font-size: 12px;
-    font-family: var(--font-mono);
-    color: var(--ink-2);
+  .group-head-row .group-title {
+    padding: 0;
+  }
+
+  .group-card {
+    border-radius: 14px;
+    background: var(--sheet-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .sheet.light .group-card {
+    box-shadow: 0 1px 4px rgba(22, 20, 29, 0.04);
+  }
+
+  .group-row,
+  .switch-row,
+  .perm-row,
+  .sc-row {
+    padding: 11px 13px;
+  }
+
+  .group-card > * + * {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .group-row.stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sub-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   .row-between {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
   }
 
+  .row-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .row-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .row-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  .row-desc {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+
+  .metric-pill {
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--sheet-card-hover);
+    color: var(--ink-2);
+    flex: none;
+  }
+
+  .metric-pill.accent {
+    background: var(--accent-soft);
+    color: var(--ink);
+    border: 1px solid var(--accent-border);
+  }
+
+  /* 柔和分段选择器 */
   .seg {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -1101,81 +1597,273 @@
 
   .seg button {
     border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    padding: 7px 6px;
+    border-radius: 10px;
+    padding: 8px 6px;
     font-size: 12.5px;
-    background: var(--surface-card);
+    font-weight: 500;
+    background: var(--sheet-input);
+    color: var(--ink-2);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     cursor: pointer;
-    transition: background 0.15s;
+    transition: background 0.16s, border-color 0.16s, color 0.16s, box-shadow 0.16s;
+  }
+
+  .seg button:hover {
+    background: var(--sheet-card-hover);
+    color: var(--ink);
   }
 
   .seg button.on {
-    background: var(--ink);
-    color: var(--sheet-bg);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--ink);
     font-weight: 600;
-    border-color: transparent;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  .mini-glyph {
+    display: inline-flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+
+  .mini-glyph i {
+    display: block;
+    height: 2px;
+    border-radius: 2px;
+    background: currentColor;
+  }
+
+  .mini-glyph.g-single i {
+    width: 12px;
+  }
+
+  .mini-glyph.g-compact i:first-child {
+    width: 12px;
+  }
+  .mini-glyph.g-compact i:last-child {
+    width: 8px;
+    opacity: 0.6;
+  }
+
+  .mini-glyph.g-multi i:nth-child(1) {
+    width: 8px;
+    opacity: 0.45;
+  }
+  .mini-glyph.g-multi i:nth-child(2) {
+    width: 12px;
+  }
+  .mini-glyph.g-multi i:nth-child(3) {
+    width: 9px;
+    opacity: 0.45;
+  }
+
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex: none;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+  }
+
+  .swatch-ambient {
+    background: linear-gradient(135deg, #e0566f, #52296e);
+  }
+
+  .swatch-frost {
+    background: linear-gradient(135deg, #ffffff, #d9d6e8);
+    border-color: rgba(22, 20, 29, 0.2);
+  }
+
+  .swatch-minimal {
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.35) 50%, rgba(20, 16, 28, 0.8) 50%);
+  }
+
+  /* 定制下拉框 */
+  .select-wrap {
+    position: relative;
   }
 
   select {
     width: 100%;
-    padding: 7px 10px;
-    border-radius: 8px;
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 8px 30px 8px 11px;
+    border-radius: 10px;
     border: 1px solid var(--border-subtle);
-    background: var(--surface-card);
+    background: var(--sheet-input);
     color: var(--ink);
     font-size: 12.5px;
+    cursor: pointer;
+    transition: border-color 0.16s, background 0.16s;
+  }
+
+  select:hover {
+    border-color: var(--accent-border);
   }
 
   select option {
-    background: #1f1928;
-    color: #fff;
+    background: #1d1627;
+    color: #ffffff;
   }
 
-  input[type="range"] {
+  .sheet.light select option {
+    background: #ffffff;
+    color: #16141d;
+  }
+
+  .select-arrow {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 12px;
+    height: 12px;
+    pointer-events: none;
+    fill: none;
+    stroke: var(--ink-2);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  /* 精致渐进轨道滑块 */
+  .slider {
+    -webkit-appearance: none;
+    appearance: none;
     width: 100%;
-    accent-color: #e0566f;
+    height: 5px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      var(--accent) 0%,
+      var(--accent) var(--pct, 50%),
+      var(--surface-card-active) var(--pct, 50%),
+      var(--surface-card-active) 100%
+    );
+    outline: none;
     cursor: pointer;
+    margin: 4px 0 2px;
   }
 
-  .toggle {
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 2px solid var(--accent);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+    transition: transform 0.14s ease;
+  }
+
+  .slider::-webkit-slider-thumb:hover {
+    transform: scale(1.12);
+  }
+
+  .slider::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 2px solid var(--accent);
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  /* 定制滑动开关 */
+  .switch-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: var(--surface-card);
-    font-size: 13px;
+    gap: 12px;
     cursor: pointer;
+    transition: background 0.15s;
   }
 
-  .toggle input {
-    width: 16px;
-    height: 16px;
+  .switch-row:hover {
+    background: var(--sheet-card-hover);
+  }
+
+  .switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
     flex: none;
-    accent-color: #e0566f;
+  }
+
+  .switch input {
+    position: absolute;
+    opacity: 0;
+    width: 40px;
+    height: 24px;
+    margin: 0;
     cursor: pointer;
   }
 
-  .toggle-rich {
-    gap: 10px;
+  .switch-track {
+    width: 40px;
+    height: 23px;
+    border-radius: 999px;
+    background: var(--surface-card-active);
+    border: 1px solid var(--border-subtle);
+    position: relative;
+    transition: background 0.2s ease, border-color 0.2s ease;
   }
 
-  .toggle-copy {
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .switch input:checked + .switch-track {
+    background: var(--accent);
+    border-color: transparent;
+  }
+
+  .switch input:checked + .switch-track::after {
+    transform: translateX(17px);
+  }
+
+  .switch input:focus-visible + .switch-track {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+
+  .switch input:disabled + .switch-track {
+    opacity: 0.5;
+  }
+
+  /* 同步与共享模块 */
+  .sync-active-card {
+    padding: 12px 13px;
+    border-radius: 14px;
+    border: 1px solid rgba(74, 222, 128, 0.36);
+    background: rgba(74, 222, 128, 0.08);
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    min-width: 0;
+    gap: 8px;
   }
 
-  .toggle-desc {
-    font-size: 11.5px;
-    line-height: 1.38;
-    color: var(--ink-2);
-  }
-
-  .inner-toggle {
-    background: var(--surface-card-active);
-    font-size: 12.5px;
+  .peer-active-name {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
   }
 
   .pill-group {
@@ -1184,45 +1872,29 @@
     gap: 5px;
   }
 
-  .card,
-  .qr-card,
-  .sync-active-card {
-    padding: 9px 11px;
-    border-radius: 10px;
-    background: var(--surface-card);
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .sync-active-card {
-    border: 1px solid rgba(74, 222, 128, 0.35);
-    background: rgba(74, 222, 128, 0.08);
-  }
-
-  .peer-active-name {
-    font-size: 15px;
-    font-weight: 700;
-    color: var(--ink);
-  }
-
   .conn-pill {
     font-size: 11px;
+    font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
-    background: var(--surface-card-active);
-    color: var(--ink);
+    background: var(--sheet-card-hover);
+    color: var(--ink-2);
   }
 
   .conn-pill.ok {
-    background: rgba(74, 222, 128, 0.22);
-    color: #86efac;
+    background: rgba(74, 222, 128, 0.2);
+    color: #4ade80;
+  }
+
+  .sheet.light .conn-pill.ok {
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803d;
   }
 
   .share-grid {
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
   }
 
   .share-side {
@@ -1237,9 +1909,10 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 7px 10px;
-    border-radius: 8px;
-    background: var(--surface-card-active);
+    padding: 8px 11px;
+    border-radius: 10px;
+    background: var(--sheet-input);
+    border: 1px solid var(--border-subtle);
   }
 
   .pin-caption {
@@ -1248,7 +1921,7 @@
   }
 
   .pin-value {
-    font-size: 22px;
+    font-size: 21px;
     font-weight: 700;
     letter-spacing: 0.08em;
     font-family: var(--font-mono);
@@ -1257,62 +1930,45 @@
 
   .qr-box {
     flex: none;
-    padding: 5px;
-    border-radius: 9px;
+    padding: 6px;
+    border-radius: 11px;
     background: #ffffff;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
   }
 
   .qr-box img {
     display: block;
-    width: 108px;
-    height: 108px;
-  }
-
-  .peer-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .peer-item {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
+    width: 104px;
+    height: 104px;
   }
 
   .peer-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
   }
 
-  .plat-badge {
+  .plat-badge,
+  .rec-badge {
     display: inline-block;
     margin-left: 5px;
     padding: 1px 6px;
     border-radius: 999px;
     font-size: 10.5px;
-    font-weight: 500;
-    background: var(--surface-card-active);
-    color: var(--ink-2);
+    font-weight: 600;
     vertical-align: middle;
   }
 
-  .manual-connect {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
+  .plat-badge {
+    background: var(--sheet-card-hover);
+    color: var(--ink-2);
   }
 
-  .manual-connect.top-connect {
-    padding-top: 0;
-    border-top: 0;
+  .rec-badge {
+    background: var(--accent-soft);
+    color: var(--ink);
+    border: 1px solid var(--accent-border);
   }
 
   .pin-connect-row {
@@ -1325,14 +1981,19 @@
     width: 100%;
     min-width: 0;
     flex: 1;
-    padding: 6px 9px;
-    border-radius: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
     border: 1px solid var(--border-subtle);
-    background: var(--surface-card-active);
+    background: var(--sheet-input);
     color: var(--ink);
     font-size: 12px;
     font-family: var(--font-mono);
     outline: none;
+    transition: border-color 0.16s;
+  }
+
+  .text-input:focus {
+    border-color: var(--accent-border);
   }
 
   .text-input::placeholder {
@@ -1340,18 +2001,14 @@
     font-family: var(--font-default);
   }
 
-  .compact-btn {
-    flex: none;
-    padding: 6px 12px;
-  }
-
   .url-box {
     font-size: 11.5px;
     font-family: var(--font-mono);
     color: var(--ink-2);
-    padding: 6px 8px;
-    border-radius: 7px;
-    background: var(--surface-card-active);
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--sheet-input);
+    border: 1px solid var(--border-subtle);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1360,49 +2017,93 @@
   .qr-actions {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
+    gap: 7px;
   }
 
   .action-btn {
     border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    padding: 7px 8px;
+    border-radius: 10px;
+    padding: 8px 10px;
     font-size: 12px;
     font-weight: 600;
-    background: var(--surface-card-active);
+    background: var(--sheet-card-hover);
     color: var(--ink);
     cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
   }
 
-  .action-btn:hover {
-    opacity: 0.9;
+  .seg button:disabled,
+  .action-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
   }
 
+  .action-btn:hover:not(:disabled) {
+    border-color: var(--accent-border);
+  }
+
+  .action-btn.accent-btn {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .action-btn.danger-soft {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.34);
+  }
+
+  .compact-btn {
+    flex: none;
+    padding: 8px 14px;
+  }
+
+  /* 权限与状态胶囊按钮 */
   .perm-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 6px 0;
-    border-top: 1px solid var(--border-subtle);
   }
 
-  .perm-info {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .perm-title {
-    font-size: 13px;
+  .status-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 11.5px;
     font-weight: 600;
+    background: var(--sheet-card-hover);
+    color: var(--ink);
+    cursor: pointer;
+    flex: none;
+    transition: background 0.15s, border-color 0.15s;
+  }
+
+  .status-btn.granted {
+    background: rgba(74, 222, 128, 0.16);
+    border-color: rgba(74, 222, 128, 0.34);
+    color: #86efac;
+  }
+
+  .sheet.light .status-btn.granted {
+    background: rgba(22, 163, 74, 0.12);
+    border-color: rgba(22, 163, 74, 0.3);
+    color: #15803d;
+  }
+
+  .status-btn.prompt {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
     color: var(--ink);
   }
 
-  .perm-desc {
-    font-size: 11.5px;
-    color: var(--ink-2);
+  .ok-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
   }
 
   .dev-note {
@@ -1416,28 +2117,41 @@
   .offset-row {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
-    gap: 4px;
+    gap: 6px;
   }
 
   .offset-row button {
-    border: 0;
-    border-radius: 7px;
-    padding: 6px 0;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 7px 0;
     font-size: 12px;
     font-family: var(--font-mono);
-    background: var(--surface-card-active);
+    font-weight: 600;
+    background: var(--sheet-input);
+    color: var(--ink);
     cursor: pointer;
+    transition: background 0.14s, border-color 0.14s;
   }
 
   .offset-row button:hover {
-    opacity: 0.9;
+    background: var(--sheet-card-hover);
+    border-color: var(--accent-border);
+  }
+
+  .offset-row button.reset-btn {
+    font-family: var(--font-default);
+    background: var(--sheet-card-hover);
   }
 
   .hint {
     margin: 0;
-    font-size: 12px;
-    line-height: 1.45;
+    font-size: 11.5px;
+    line-height: 1.48;
     color: var(--ink-2);
+  }
+
+  .status-hint {
+    padding: 0 2px;
   }
 
   .err-note {
@@ -1447,40 +2161,53 @@
     color: #fca5a5;
   }
 
+  .sheet.light .err-note {
+    color: #dc2626;
+  }
+
   .text-btn {
     border: 0;
     background: none;
-    font-size: 12px;
-    color: var(--ink-2);
-    text-decoration: underline;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
     cursor: pointer;
     padding: 0;
+  }
+
+  .text-btn:hover {
+    text-decoration: underline;
   }
 
   .sc-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: var(--surface-card);
-    font-size: 12.5px;
+    gap: 10px;
   }
 
-  .sc-btn {
+  .kbd-btn {
     border: 1px solid var(--border-subtle);
-    border-radius: 7px;
-    padding: 4px 10px;
-    font-size: 12px;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 11.5px;
     font-family: var(--font-mono);
-    background: var(--surface-card-active);
+    font-weight: 600;
+    background: var(--sheet-input);
+    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.2);
+    color: var(--ink);
     cursor: pointer;
     flex: none;
+    transition: border-color 0.15s, background 0.15s;
   }
 
-  .sc-btn.recording {
-    border-color: #e0566f;
-    background: rgba(224, 86, 111, 0.28);
+  .kbd-btn:hover {
+    border-color: var(--accent-border);
+  }
+
+  .kbd-btn.recording {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
 
   .sheet-foot {
@@ -1500,31 +2227,38 @@
 
   .foot-actions {
     display: flex;
-    gap: 6px;
+    gap: 7px;
   }
 
   .ghost,
   .primary {
-    border: 0;
     border-radius: 999px;
     padding: 6px 14px;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+    transition: opacity 0.15s, background 0.15s;
   }
 
   .ghost {
-    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    background: var(--sheet-card);
     color: var(--ink-2);
   }
 
   .ghost:hover {
-    background: var(--surface-card-active);
+    background: var(--sheet-card-hover);
     color: var(--ink);
   }
 
   .primary {
-    background: var(--ink);
-    color: var(--sheet-bg);
+    border: 0;
+    background: var(--accent);
+    color: #ffffff;
+    padding: 6px 18px;
+  }
+
+  .primary:hover {
+    opacity: 0.92;
   }
 </style>

@@ -1,5 +1,6 @@
 :root {
   --ink: #ffffff;
+  --ink-inv: #1b1322;
   --ink-2: rgba(255, 255, 255, 0.66);
   --ink-3: rgba(255, 255, 255, 0.4);
   --surface-control: rgba(16, 12, 22, 0.46);
@@ -10,8 +11,14 @@
   --c1: #e0566f;
   --c2: #6a2f7a;
   --c3: #f0a35e;
+  --accent: #e5637d;
+  --accent-soft: rgba(229, 99, 125, 0.22);
+  --accent-border: rgba(229, 99, 125, 0.45);
   --base: #1c1020;
-  --sheet-bg: #1b1322;
+  --sheet-bg: rgba(21, 15, 29, 0.88);
+  --sheet-card: rgba(255, 255, 255, 0.06);
+  --sheet-card-hover: rgba(255, 255, 255, 0.11);
+  --sheet-input: rgba(12, 8, 18, 0.36);
   --active-shadow: 0 0 24px rgba(255, 255, 255, 0.28);
   --font-default: "HarmonyOS Sans SC", "Segoe UI Variable Display", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Consolas", monospace;
@@ -47,7 +54,7 @@ select {
 }
 
 :focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 8px;
 }
@@ -56,7 +63,7 @@ select {
   width: 5px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--ink-3);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-track {
