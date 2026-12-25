@@ -76,6 +76,12 @@ pub struct EngineConfig {
     pub initial_verify_delay_secs: f64,
     /// 短切片首识静默复核使用的音频时长（秒）。
     pub initial_verify_clip_secs: f64,
+    /// 麦克风音量骤降后等待多久发起停播探测（秒）。
+    pub quiet_probe_wait_secs: f64,
+    /// 同曲大幅跳变二次确认门限（秒）：正常播放中单次偏差超过此值需复核一次，避免重复副歌误跳段。
+    pub seek_confirm_threshold_secs: f64,
+    /// 同曲大幅跳变二次复核使用的长切片时长（秒），跨过重复副歌边界确认真实位置。
+    pub seek_verify_clip_secs: f64,
     /// 识别出第二首歌之前保持当前歌词与进度（声音变弱或间歇静音时不暂停、不清空）。
     pub hold_lyrics_until_next_track: bool,
     /// 歌词冻结保持期间（播完或停止播放），轮询检测下一首歌的间隔（秒）。
@@ -113,32 +119,35 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            first_clip_secs: 3.0,
-            mic_first_clip_secs: 4.8,
+            first_clip_secs: 2.5,
+            mic_first_clip_secs: 2.8,
             max_clip_secs: 10.0,
-            retry_delays_secs: vec![2.0, 3.0, 4.0],
-            not_found_cooldown_secs: 12.0,
-            resync_interval_secs: 15.0,
+            retry_delays_secs: vec![1.0, 1.5, 2.5],
+            not_found_cooldown_secs: 10.0,
+            resync_interval_secs: 8.0,
             smtc_resync_interval_secs: 60.0,
             resync_clip_secs: 4.5,
-            mic_resync_clip_secs: 5.5,
-            quick_confirm_clip_secs: 3.5,
-            mic_quick_confirm_clip_secs: 4.2,
-            gap_trigger_secs: 0.35,
-            min_check_spacing_secs: 2.5,
+            mic_resync_clip_secs: 5.0,
+            quick_confirm_clip_secs: 2.5,
+            mic_quick_confirm_clip_secs: 2.8,
+            gap_trigger_secs: 0.25,
+            min_check_spacing_secs: 1.8,
             verify_short_clip_below_secs: 4.2,
-            initial_verify_delay_secs: 3.5,
-            initial_verify_clip_secs: 5.5,
+            initial_verify_delay_secs: 3.2,
+            initial_verify_clip_secs: 6.5,
+            quiet_probe_wait_secs: 1.6,
+            seek_confirm_threshold_secs: 4.0,
+            seek_verify_clip_secs: 6.8,
             hold_lyrics_until_next_track: true,
-            ended_poll_interval_secs: 4.0,
-            max_hold_poll_interval_secs: 12.0,
-            hint_check_spacing_secs: 1.5,
-            mic_gap_trigger_secs: 0.35,
+            ended_poll_interval_secs: 2.5,
+            max_hold_poll_interval_secs: 10.0,
+            hint_check_spacing_secs: 0.8,
+            mic_gap_trigger_secs: 0.22,
             silence_rms: 0.0008,
             mic_silence_rms: 0.0004,
             spectral_activity_threshold: 0.010,
-            pause_after_secs: 1.5,
-            mic_pause_after_secs: 6.0,
+            pause_after_secs: 0.9,
+            mic_pause_after_secs: 5.0,
             forget_after_secs: 30.0,
             rate_limit_backoff_secs: 20.0,
             tick_interval: Duration::from_millis(33),
@@ -196,6 +205,8 @@ pub enum EngineCommand {
     MediaSession(Option<MediaSessionInfo>),
     /// 开关中文歌词源。
     SetChineseLyricsEnabled(bool),
+    /// 开关外语歌词缺失译文自动补全；开启后若当前曲目缺失译文将立即后台补齐。
+    SetAutoTranslateEnabled(bool),
     /// 开关「换歌前保持当前歌词与进度」。
     SetHoldLyricsUntilNextTrack(bool),
     /// 安全关闭引擎。
@@ -227,6 +238,12 @@ struct PendingSwitch {
     first_offset: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingSeek {
+    target_offset: f64,
+    anchor_t: f64,
+}
+
 struct ActiveTrack {
     track: Track,
     clock: SyncClock,
@@ -243,6 +260,10 @@ struct ActiveTrack {
     adopted_at: Instant,
     /// 保持模式下曲目已播完或已停止播放：歌词与进度冻结，等待识曲结果决定续播或切歌。
     frozen_hold: bool,
+    /// 同曲大幅跳变待二次复核（防止重复副歌 1:00 误跳到 2:00）。
+    pending_seek: Option<PendingSeek>,
+    /// 本曲是否已触发过后台外语译文补全，防止部分译文场景反复派发请求。
+    translation_requested: bool,
 }
 
 pub fn smtc_matches_track(info: &MediaSessionInfo, track: &Track) -> bool {
@@ -561,6 +582,36 @@ impl SyncEngine {
             EngineCommand::MediaSession(info) => self.on_media_session(info, now),
             EngineCommand::SetChineseLyricsEnabled(enabled) => {
                 self.lyrics.set_chinese_source_enabled(enabled);
+            }
+            EngineCommand::SetAutoTranslateEnabled(enabled) => {
+                self.lyrics.set_auto_translate_enabled(enabled);
+                if enabled {
+                    if let Some(cur) = self.current.as_mut() {
+                        if let Some(existing) = cur.lyrics.as_ref() {
+                            if lyrics_provider::needs_foreign_translation(existing) {
+                                cur.translation_requested = true;
+                                let svc = self.lyrics.clone();
+                                let tx = self.lyrics_tx.clone();
+                                let id = cur.lyrics_id.clone();
+                                let query = TrackQuery {
+                                    title: cur.track.title.clone(),
+                                    artist: cur.track.artist.clone(),
+                                    album: cur.track.album.clone(),
+                                    duration_secs: cur.track.duration_secs,
+                                };
+                                svc.clear_translation_cooldown(&query);
+                                let existing_owned = (**existing).clone();
+                                tokio::spawn(async move {
+                                    if let Some(updated) =
+                                        svc.ensure_translations(&query, &existing_owned).await
+                                    {
+                                        let _ = tx.send((id, Ok(Some(updated))));
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
             }
             EngineCommand::SetHoldLyricsUntilNextTrack(hold) => {
                 // 两种模式均由声音恢复或识曲结果自动续播，切换开关时保持当前暂停状态
@@ -961,7 +1012,7 @@ impl SyncEngine {
                         } else {
                             self.cfg.resync_interval_secs
                         };
-                        let probe_wait = first_clip_secs.min(3.0);
+                        let probe_wait = self.cfg.quiet_probe_wait_secs.min(first_clip_secs);
                         if silent_for >= probe_wait && since_last >= spacing {
                             let len = silent_for.min(quick_confirm_clip_secs);
                             if self.spawn_recognition(RecPurpose::Resync, len, now, true) {
@@ -972,7 +1023,34 @@ impl SyncEngine {
                         return;
                     }
 
-                    let (should_check, clip_len, min_fresh, avail_fresh) = if needs_verify
+                    let has_pending_seek = self
+                        .current
+                        .as_ref()
+                        .and_then(|c| c.pending_seek)
+                        .is_some_and(|ps| (t - ps.anchor_t).abs() <= 12.0);
+                    if !has_pending_seek {
+                        if let Some(cur) = self.current.as_mut() {
+                            cur.pending_seek = None;
+                        }
+                    }
+
+                    let (should_check, clip_len, min_fresh, avail_fresh) = if has_pending_seek
+                        && self.confirm_requested
+                    {
+                        // 同曲大幅跳变复核：采用更长切片跨过重复副歌段，辨别真实拖进度与重复副歌误匹配
+                        let target_len = self
+                            .cfg
+                            .seek_verify_clip_secs
+                            .min(self.cfg.max_clip_secs)
+                            .max(resync_clip_secs);
+                        let min_needed = resync_clip_secs.min(target_len);
+                        (
+                            since_last >= self.cfg.hint_check_spacing_secs,
+                            fresh.min(self.cfg.max_clip_secs).max(min_needed).min(target_len.max(min_needed)),
+                            min_needed,
+                            fresh,
+                        )
+                    } else if needs_verify
                         && verify_elapsed >= self.cfg.initial_verify_delay_secs
                     {
                         let target_len = self
@@ -1108,6 +1186,8 @@ impl SyncEngine {
             needs_initial_verify,
             adopted_at: now,
             frozen_hold: false,
+            pending_seek: None,
+            translation_requested: false,
         });
         self.content_rev += 1;
         self.state = EngineState::Synced;
@@ -1182,9 +1262,15 @@ impl SyncEngine {
 
                 let pinned_offset = self.current.as_ref().and_then(|c| {
                     let rid = c.recording_id.as_ref()?;
+                    let here = c.clock.position(anchor_t);
                     rec.alternatives
                         .iter()
-                        .find(|a| &a.id == rid)
+                        .filter(|a| &a.id == rid)
+                        .min_by(|a, b| {
+                            (a.offset_secs - here)
+                                .abs()
+                                .total_cmp(&(b.offset_secs - here).abs())
+                        })
                         .map(|a| a.offset_secs)
                 });
 
@@ -1221,6 +1307,7 @@ impl SyncEngine {
                     let mut chosen_offset = pinned_offset;
                     if let Some(cur) = self.current.as_mut() {
                         cur.resync_misses = 0;
+                        let was_initial_verify = cur.needs_initial_verify;
                         cur.needs_initial_verify = false;
                         if cur.track.provider == "smtc" {
                             let mut upgraded = rec.track.clone();
@@ -1243,6 +1330,28 @@ impl SyncEngine {
                             cur.clock.set_base_rate(rec.rate, anchor_t);
                         }
 
+                        // 同曲存在多个候选偏移（如 1:00 与 2:00 重复副歌）时，优先采纳最贴近当前预测位置的候选
+                        let predicted_here = cur.clock.position(anchor_t);
+                        let seek_guard = self.cfg.seek_confirm_threshold_secs;
+                        if !cur.frozen_hold && !rec.alternatives.is_empty() {
+                            if let Some(nearest) = rec.alternatives.iter().min_by(|a, b| {
+                                (a.offset_secs - predicted_here)
+                                    .abs()
+                                    .total_cmp(&(b.offset_secs - predicted_here).abs())
+                            }) {
+                                let cur_dist = chosen_offset
+                                    .unwrap_or(rec.offset_secs)
+                                    - predicted_here;
+                                let near_dist = nearest.offset_secs - predicted_here;
+                                if near_dist.abs() <= seek_guard.max(4.0)
+                                    && near_dist.abs() + 0.5 < cur_dist.abs()
+                                {
+                                    chosen_offset = Some(nearest.offset_secs);
+                                    cur.recording_id = Some(nearest.id.clone());
+                                }
+                            }
+                        }
+
                         let measured = chosen_offset.unwrap_or(rec.offset_secs);
                         if cur.frozen_hold {
                             let total = cur
@@ -1251,6 +1360,7 @@ impl SyncEngine {
                                 .or_else(|| cur.lyrics.as_ref().and_then(|l| l.duration_secs));
                             if total.is_none_or(|d| measured < d - 1.0) {
                                 cur.frozen_hold = false;
+                                cur.pending_seek = None;
                                 cur.clock = SyncClock::new(measured, anchor_t);
                                 self.playback_paused = false;
                                 self.vad.rebase(self.source.level());
@@ -1274,15 +1384,54 @@ impl SyncEngine {
                         }
 
                         if !cur.frozen_hold {
-                            match cur.clock.observe(measured, anchor_t) {
-                                Correction::Smooth { error } => {
-                                    log::debug!("静默纠偏平滑融合: {:+.0} ms", error * 1000.0);
+                            let jump_err = (measured - predicted_here).abs();
+                            // 短切片初锁后的首次长切片复核允许直接纠偏，其余大幅跳变均须二次确认以防重复副歌误跳
+                            let need_seek_guard =
+                                !was_initial_verify && seek_guard > 0.0 && jump_err > seek_guard;
+                            if need_seek_guard {
+                                let confirmed_seek = cur.pending_seek.is_some_and(|ps| {
+                                    let dt = (anchor_t - ps.anchor_t).max(0.0);
+                                    let expected = ps.target_offset + cur.clock.base_rate() * dt;
+                                    (0.05..=12.0).contains(&dt) && (measured - expected).abs() <= 3.0
+                                });
+                                if confirmed_seek {
+                                    cur.pending_seek = None;
+                                    match cur.clock.observe(measured, anchor_t) {
+                                        Correction::Smooth { error } => {
+                                            log::debug!("复核后平滑融合: {:+.0} ms", error * 1000.0);
+                                        }
+                                        Correction::Step { error } => {
+                                            log::info!("复核后步进校准: {:+.0} ms", error * 1000.0);
+                                        }
+                                        Correction::Seek { error } => {
+                                            log::info!("二次复核确认进度跳转: {:+.1} s", error);
+                                        }
+                                    }
+                                } else {
+                                    log::info!(
+                                        "拦截单次大幅跳变 ({:+.1} s)，发起长切片复核防止重复副歌误跳",
+                                        measured - predicted_here
+                                    );
+                                    cur.pending_seek = Some(PendingSeek {
+                                        target_offset: measured,
+                                        anchor_t,
+                                    });
+                                    self.confirm_requested = true;
+                                    self.next_attempt = now
+                                        + Duration::from_secs_f64(self.cfg.hint_check_spacing_secs);
                                 }
-                                Correction::Step { error } => {
-                                    log::info!("静默纠偏步进校准: {:+.0} ms", error * 1000.0);
-                                }
-                                Correction::Seek { error } => {
-                                    log::info!("检测到进度拖动: {:+.1} s", error);
+                            } else {
+                                cur.pending_seek = None;
+                                match cur.clock.observe(measured, anchor_t) {
+                                    Correction::Smooth { error } => {
+                                        log::debug!("静默纠偏平滑融合: {:+.0} ms", error * 1000.0);
+                                    }
+                                    Correction::Step { error } => {
+                                        log::info!("静默纠偏步进校准: {:+.0} ms", error * 1000.0);
+                                    }
+                                    Correction::Seek { error } => {
+                                        log::info!("检测到进度拖动: {:+.1} s", error);
+                                    }
                                 }
                             }
                         }
@@ -1447,6 +1596,7 @@ impl SyncEngine {
             return;
         }
         cur.lyrics_loading = false;
+        let mut spawn_translation: Option<(TrackQuery, Lyrics)> = None;
         match res {
             Ok(opt) => {
                 cur.lyrics = opt.map(|mut l| {
@@ -1456,6 +1606,21 @@ impl SyncEngine {
                     if cur.untimed {
                         l.drop_timings();
                     }
+                    if self.lyrics.is_auto_translate_enabled()
+                        && !cur.translation_requested
+                        && lyrics_provider::needs_foreign_translation(&l)
+                    {
+                        cur.translation_requested = true;
+                        spawn_translation = Some((
+                            TrackQuery {
+                                title: cur.track.title.clone(),
+                                artist: cur.track.artist.clone(),
+                                album: cur.track.album.clone(),
+                                duration_secs: cur.track.duration_secs,
+                            },
+                            l.clone(),
+                        ));
+                    }
                     Arc::new(l)
                 });
             }
@@ -1464,6 +1629,16 @@ impl SyncEngine {
             }
         }
         self.content_rev += 1;
+
+        if let Some((query, lyrics)) = spawn_translation {
+            let svc = self.lyrics.clone();
+            let tx = self.lyrics_tx.clone();
+            tokio::spawn(async move {
+                if let Some(updated) = svc.ensure_translations(&query, &lyrics).await {
+                    let _ = tx.send((id, Ok(Some(updated))));
+                }
+            });
+        }
     }
 }
 
@@ -1623,6 +1798,9 @@ mod tests {
             verify_short_clip_below_secs: 0.0,
             initial_verify_delay_secs: 0.1,
             initial_verify_clip_secs: 0.1,
+            quiet_probe_wait_secs: 0.08,
+            seek_confirm_threshold_secs: 4.0,
+            seek_verify_clip_secs: 0.12,
             hold_lyrics_until_next_track: false,
             ended_poll_interval_secs: 0.08,
             max_hold_poll_interval_secs: 0.20,
@@ -2378,6 +2556,197 @@ mod tests {
             snap_rx.borrow().track.as_ref().map(|t| t.title.as_str()),
             Some("稻香"),
             "首识阶段遇到轻柔段落不应被 dip 清零计时"
+        );
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    struct SequenceOffsetRecognizer {
+        responses: Mutex<std::collections::VecDeque<(f64, Vec<recognizer::AlternativeOffset>)>>,
+    }
+
+    #[async_trait]
+    impl Recognizer for SequenceOffsetRecognizer {
+        fn id(&self) -> &'static str {
+            "seq-mock"
+        }
+
+        async fn recognize(
+            &self,
+            _clip: &AudioClip,
+        ) -> Result<Option<RecognitionResult>, RecognizerError> {
+            let next = {
+                let mut q = self.responses.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front()
+                } else {
+                    q.front().cloned()
+                }
+            };
+            let Some((offset_secs, alternatives)) = next else {
+                return Ok(None);
+            };
+            Ok(Some(RecognitionResult {
+                track: Track {
+                    title: "晴天".to_string(),
+                    artist: "周杰伦".to_string(),
+                    album: None,
+                    duration_secs: Some(269.0),
+                    isrc: None,
+                    cover_url: None,
+                    provider: "mock".to_string(),
+                    provider_track_id: None,
+                },
+                offset_secs,
+                rate: 1.0,
+                alternatives,
+                rtt_ms: 40,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_chorus_single_false_jump_is_rejected_and_closest_alternative_preferred() {
+        use recognizer::AlternativeOffset;
+        let source = Arc::new(MockSource::new_mic());
+        let responses = std::collections::VecDeque::from(vec![
+            // 1. 首次锁定在 60.0s（1:00 副歌）
+            (
+                60.0,
+                vec![AlternativeOffset {
+                    id: "rec-a".into(),
+                    offset_secs: 60.0,
+                }],
+            ),
+            // 2. 候选列表里同时有 120.2s（排第一）与 60.2s -> 应优先选最靠近 60s 的 60.2s
+            (
+                120.2,
+                vec![
+                    AlternativeOffset {
+                        id: "rec-a".into(),
+                        offset_secs: 120.2,
+                    },
+                    AlternativeOffset {
+                        id: "rec-a".into(),
+                        offset_secs: 60.2,
+                    },
+                ],
+            ),
+            // 3. 单次误命中第二段副歌 120.4s（无 60s 候选）-> 拦截不跳转，触发二次复核
+            (
+                120.4,
+                vec![AlternativeOffset {
+                    id: "rec-a".into(),
+                    offset_secs: 120.4,
+                }],
+            ),
+            // 4. 复核回到真实进度 60.5s -> 始终保持在 1:00 附近，绝不误跳 2:00
+            (
+                60.5,
+                vec![AlternativeOffset {
+                    id: "rec-a".into(),
+                    offset_secs: 60.5,
+                }],
+            ),
+        ]);
+        let rec = Arc::new(SequenceOffsetRecognizer {
+            responses: Mutex::new(responses),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.resync_interval_secs = 0.10;
+        cfg.hint_check_spacing_secs = 0.05;
+        cfg.seek_confirm_threshold_secs = 4.0;
+        cfg.seek_verify_clip_secs = 0.12;
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Microphone,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        source.set_signal(0.18, 0.16);
+        for _ in 0..14 {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            if let Some(pos) = snap_rx.borrow().position_secs {
+                assert!(
+                    pos < 75.0,
+                    "重复副歌单次误匹配不应导致歌词跳至 2:00，当前进度: {pos:.2}s"
+                );
+            }
+        }
+        assert!(
+            snap_rx.borrow().position_secs.is_some_and(|p| (59.0..70.0).contains(&p)),
+            "歌词进度应稳定维持在 1:00 附近"
+        );
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn genuine_user_seek_confirmed_by_two_consistent_hits() {
+        let source = Arc::new(MockSource::new_mic());
+        let responses = std::collections::VecDeque::from(vec![
+            (60.0, vec![]),
+            // 用户手动拖至 2:00（120s），连续两次识别均落在 120s 轨道上 -> 确认跳转
+            (120.0, vec![]),
+            (120.2, vec![]),
+            (120.4, vec![]),
+        ]);
+        let rec = Arc::new(SequenceOffsetRecognizer {
+            responses: Mutex::new(responses),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.resync_interval_secs = 0.10;
+        cfg.hint_check_spacing_secs = 0.05;
+        cfg.seek_confirm_threshold_secs = 4.0;
+        cfg.seek_verify_clip_secs = 0.10;
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Microphone,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        source.set_signal(0.18, 0.16);
+        tokio::time::sleep(Duration::from_millis(620)).await;
+        let final_pos = snap_rx.borrow().position_secs.unwrap_or(0.0);
+        assert!(
+            final_pos >= 119.5,
+            "真实进度拖动经两次吻合复核后应跳转到 120s 附近，实得 {final_pos:.2}s"
         );
 
         cmd_tx.send(EngineCommand::Shutdown).await.unwrap();

@@ -17,10 +17,10 @@ pub enum LayoutMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
-    /// Cadence 风格深色封面流光磨砂底。
-    #[default]
+    /// 深色封面流光磨砂底。
     Ambient,
-    /// 浅色磨砂玻璃，适配浅色壁纸与文档场景。
+    /// 浅色磨砂玻璃（默认），适配浅色壁纸与文档场景。
+    #[default]
     FrostLight,
     /// 极净无底悬浮歌词（悬停才显现控制底板）。
     Minimal,
@@ -69,6 +69,7 @@ pub struct AppSettings {
     pub font_size: u32,
     pub opacity: f32,
     pub show_translation: bool,
+    pub auto_translate_missing: bool,
     pub chinese_lyrics_enabled: bool,
     pub hold_lyrics_until_next_track: bool,
     pub always_on_top: bool,
@@ -94,11 +95,12 @@ impl Default for AppSettings {
             playback_device_id: None,
             microphone_device_id: None,
             layout: LayoutMode::Multi,
-            theme: ThemeMode::Ambient,
+            theme: ThemeMode::FrostLight,
             font_family: "default".to_string(),
             font_size: 26,
             opacity: 0.88,
             show_translation: true,
+            auto_translate_missing: true,
             chinese_lyrics_enabled: true,
             hold_lyrics_until_next_track: true,
             always_on_top: true,
@@ -192,7 +194,7 @@ impl AppSettings {
         match serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')) {
             Ok(mut s) => {
                 s.font_size = s.font_size.clamp(16, 44);
-                s.opacity = s.opacity.clamp(0.25, 1.0);
+                s.opacity = s.opacity.clamp(0.0, 1.0);
                 s
             }
             Err(err) => {
@@ -229,5 +231,31 @@ impl AppSettings {
             LayoutMode::Compact => self.compact_bounds = Some(bounds),
             LayoutMode::Single => self.single_bounds = Some(bounds),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_frost_light_and_preserves_zero_opacity_and_legacy_json() {
+        let def = AppSettings::default();
+        assert_eq!(def.theme, ThemeMode::FrostLight);
+        assert!(def.show_translation);
+        assert!(def.auto_translate_missing);
+
+        let dir = std::env::temp_dir().join(format!("okaylyric-settings-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+
+        // 模拟旧版 0.3.0 配置文件（无 autoTranslateMissing，含 0% 透明度）
+        std::fs::write(&file, r#"{"opacity": 0.0, "theme": "ambient"}"#).unwrap();
+        let loaded = AppSettings::load(&file);
+        assert_eq!(loaded.opacity, 0.0);
+        assert_eq!(loaded.theme, ThemeMode::Ambient);
+        assert!(loaded.auto_translate_missing);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

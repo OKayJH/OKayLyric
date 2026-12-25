@@ -106,6 +106,10 @@ jobs:
         working-directory: app
         run: |
           npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon-mobile.png
+          if [ -d "src-tauri/icons/android" ]; then
+            cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
+          fi
           npx tauri android build --apk --target aarch64
 
       - name: Sign Installable APK
@@ -195,7 +199,13 @@ jobs:
 
       - name: Init iOS Xcode Project
         working-directory: app
-        run: npx tauri ios init --ci
+        run: |
+          npx tauri ios init --ci
+          npx tauri icon src-tauri/icons/icon-mobile.png --ios-color "#722a70"
+          IOS_ICONSET=$(find src-tauri/gen/apple -type d -name "AppIcon.appiconset" | head -n 1)
+          if [ -n "${IOS_ICONSET}" ] && [ -d "src-tauri/icons/ios" ]; then
+            cp -f src-tauri/icons/ios/*.png "${IOS_ICONSET}/"
+          fi
 
       - name: Patch iOS Info.plist Permissions
         run: |

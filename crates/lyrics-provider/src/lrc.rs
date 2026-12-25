@@ -264,7 +264,7 @@ pub fn parse_yrc(src: &str) -> Vec<LyricLine> {
     out
 }
 
-/// 将独立的双语翻译 LRC 按时间戳（±220ms 容差）合并进主歌词行。
+/// 将独立的双语翻译 LRC 按时间戳（±650ms 最近邻优先未译行）合并进主歌词行，并自动复用同曲重复句译文。
 pub fn merge_translation(main_lines: &mut [LyricLine], translation_lrc: &str) {
     let trans_lines = parse_lrc(translation_lrc);
     if trans_lines.is_empty() || main_lines.is_empty() {
@@ -275,17 +275,21 @@ pub fn merge_translation(main_lines: &mut [LyricLine], translation_lrc: &str) {
         if text.is_empty() || text.starts_with("//") {
             continue;
         }
-        // 查找时间最接近且差值在 0.22 秒内的主歌词行
+        // 放宽至 0.65 秒容差并优先匹配尚未有译文的最近主歌词行，兼容逐字 YRC 与翻译 LRC 轻微错拍
         let mut best_idx: Option<usize> = None;
-        let mut best_diff = 0.22f64;
+        let mut best_score = f64::INFINITY;
         for (idx, m_line) in main_lines.iter().enumerate() {
             if m_line.text.trim().is_empty() {
                 continue;
             }
             let diff = (m_line.time - t_line.time).abs();
-            if diff <= best_diff {
-                best_diff = diff;
-                best_idx = Some(idx);
+            if diff <= 0.65 {
+                let occupied_penalty = if m_line.translation.is_some() { 0.35 } else { 0.0 };
+                let score = diff + occupied_penalty;
+                if score < best_score {
+                    best_score = score;
+                    best_idx = Some(idx);
+                }
             }
         }
         if let Some(idx) = best_idx {
@@ -294,6 +298,104 @@ pub fn merge_translation(main_lines: &mut [LyricLine], translation_lrc: &str) {
             }
         }
     }
+    propagate_repeated_line_translations(main_lines);
+}
+
+/// 将同首歌中已有译文的歌词行复用到完全相同的重复副歌/重句上，消除同句部分有译部分空白。
+pub fn propagate_repeated_line_translations(lines: &mut [LyricLine]) -> bool {
+    let mut known: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in lines.iter() {
+        let key = normalize_merge_key(&line.text);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(tr) = line.translation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            known.entry(key).or_insert_with(|| tr.to_string());
+        }
+    }
+    if known.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for line in lines.iter_mut() {
+        if line
+            .translation
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+        {
+            continue;
+        }
+        let key = normalize_merge_key(&line.text);
+        if let Some(tr) = known.get(&key) {
+            line.translation = Some(tr.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 当其他歌词源（如 LRCLIB/酷狗）胜出为主歌词但缺少译文时，从带译文的候选歌词（如网易云）按时间戳与正文借用译文。
+pub fn merge_translations_from_donor(target: &mut [LyricLine], donor: &[LyricLine]) -> bool {
+    if target.is_empty() || donor.is_empty() {
+        return false;
+    }
+    let mut text_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for d in donor {
+        let key = normalize_merge_key(&d.text);
+        if let Some(tr) = d.translation.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !key.is_empty() {
+                text_map.entry(key).or_insert_with(|| tr.to_string());
+            }
+        }
+    }
+
+    let mut changed = false;
+    for t in target.iter_mut() {
+        if t.text.trim().is_empty()
+            || t.translation
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let t_key = normalize_merge_key(&t.text);
+        if let Some(tr) = text_map.get(&t_key) {
+            if t.text.trim() != tr {
+                t.translation = Some(tr.clone());
+                changed = true;
+                continue;
+            }
+        }
+        let mut best_tr: Option<&str> = None;
+        let mut best_diff = 0.75f64;
+        for d in donor {
+            let Some(tr) = d.translation.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let diff = (t.time - d.time).abs();
+            if diff <= best_diff {
+                best_diff = diff;
+                best_tr = Some(tr);
+            }
+        }
+        if let Some(tr) = best_tr {
+            if t.text.trim() != tr {
+                t.translation = Some(tr.to_string());
+                changed = true;
+            }
+        }
+    }
+    if propagate_repeated_line_translations(target) {
+        changed = true;
+    }
+    changed
+}
+
+fn normalize_merge_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn fill_line_and_word_ends(lines: &mut [LyricLine]) {

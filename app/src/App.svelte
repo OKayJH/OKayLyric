@@ -95,8 +95,8 @@
   const isMobile = $derived(isAndroid || isIos);
   const engineState = $derived(ui?.state ?? "idle");
   const settings = $derived(ui?.settings ?? {});
-  const layout = $derived(isMobile ? "multi" : settings.layout ?? "multi");
-  const theme = $derived(settings.theme ?? "ambient");
+  const layout = $derived(settings.layout ?? "multi");
+  const theme = $derived(settings.theme ?? "frost-light");
   const lines = $derived(ui?.lyrics?.synced ?? []);
   const hasSynced = $derived(lines.length > 0);
   const hasTrack = $derived(!!ui?.track && (engineState === "synced" || engineState === "resyncing"));
@@ -105,6 +105,8 @@
   const isSingle = $derived(layout === "single");
   const fontSize = $derived(settings.fontSize ?? 26);
   const opacity = $derived(settings.opacity ?? 0.88);
+  const pureTransparent = $derived(!isMobile && opacity <= 0.01 && !activeModal);
+  const alwaysOnTop = $derived(settings.alwaysOnTop ?? true);
   const showTranslation = $derived(settings.showTranslation ?? true);
   const clickThrough = $derived(!!settings.clickThrough);
   const mobileOverlayOn = $derived(!!settings.mobileOverlayEnabled);
@@ -198,6 +200,24 @@
         return "麦克风";
       default:
         return "智能";
+    }
+  });
+
+  const layoutLabel = $derived.by(() => {
+    if (layout === "single") return "单行";
+    if (layout === "compact") return "双行";
+    return "多行";
+  });
+
+  $effect(() => {
+    if (typeof document === "undefined") return;
+    if (isMobile) {
+      const bg = theme === "frost-light" ? "#f4f3f8" : "#1c1020";
+      document.documentElement.style.backgroundColor = bg;
+      document.body.style.backgroundColor = bg;
+    } else {
+      document.documentElement.style.backgroundColor = "transparent";
+      document.body.style.backgroundColor = "transparent";
     }
   });
 
@@ -327,6 +347,7 @@
     isCompact && "layout-compact",
     isSingle && "layout-single",
     isMobile && "mobile",
+    pureTransparent && "pure-transparent",
     (hover || !!activeModal || quickStyleOpen) && (!clickThrough || isMobile) && "awake",
     (ui?.playbackPaused || ui?.monitoringPaused) && "still",
   ]}
@@ -365,6 +386,17 @@
 
     {#if !isMobile}
       <div class="caption">
+        <button
+          class={["pin-btn", alwaysOnTop && "pinned"]}
+          onclick={() => invoke("set_always_on_top", { pinned: !alwaysOnTop })}
+          aria-label={alwaysOnTop ? "取消始终置顶" : "始终置顶"}
+          title={alwaysOnTop ? "已始终置顶（点击取消）" : "始终置顶"}
+        >
+          <svg viewBox="0 0 14 14">
+            <path d="M4.6 2.3h4.8l-.6 3.1 1.7 1.7v1.1H3.5V7.1l1.7-1.7-.6-3.1Z" />
+            <path d="M7 8.2v3.6" />
+          </svg>
+        </button>
         <button onclick={() => windowAction("minimize")} aria-label="最小化" title="最小化">
           <svg viewBox="0 0 10 10"><path d="M1.5 5h7" /></svg>
         </button>
@@ -378,7 +410,16 @@
   <!-- 核心歌词舞台 -->
   <section class={["stage", !!activeModal && "behind-modal"]}>
     {#if hasTrack && hasSynced}
-      <Lyrics {lines} {pos} {layout} {fontSize} {showTranslation} {theme} />
+      <Lyrics
+        {lines}
+        {pos}
+        {layout}
+        {fontSize}
+        {showTranslation}
+        {theme}
+        transparent={pureTransparent}
+        mobile={isMobile}
+      />
     {:else if hasTrack && ui?.lyricsLoading}
       <div class="center">
         <div class="wave busy"><i></i><i></i><i></i><i></i><i></i></div>
@@ -492,12 +533,12 @@
         <input type="range" min="16" max="42" step="1" value={fontSize} oninput={onQuickFontChange} />
         <span class="q-val">{fontSize}</span>
       </div>
-      {#if !isMobile}
+      {#if !isIos}
         <div class="q-row">
-          <span>透明</span>
+          <span>{isAndroid ? "悬浮透明" : "透明"}</span>
           <input
             type="range"
-            min="0.25"
+            min="0"
             max="1"
             step="0.05"
             value={opacity}
@@ -579,26 +620,26 @@
       class={["icon", quickStyleOpen && "on"]}
       onclick={() => (quickStyleOpen = !quickStyleOpen)}
       aria-label="字号与透明度"
-      title={isMobile ? "调节字号" : "字号与透明度"}
+      title={isIos ? "调节字号" : "字号与透明度"}
     >
       <svg viewBox="0 0 16 16">
         <path d="M3 12L6.5 4h1L11 12M4.4 9.2h5.2M12.5 5v6M11 8h3" />
       </svg>
     </button>
 
-    {#if !isMobile}
-      <button
-        class="icon"
-        onclick={cycleLayout}
-        aria-label="切换显示布局"
-        title="切换单行 / 双行 / 多行"
-      >
-        <svg viewBox="0 0 16 16">
-          <rect x="2.5" y="3" width="11" height="10" rx="2" />
-          <path d="M5 7h6M5 9.8h4" />
-        </svg>
-      </button>
+    <button
+      class="icon"
+      onclick={cycleLayout}
+      aria-label="切换显示布局"
+      title={`切换单行 / 双行 / 多行（当前：${layoutLabel}）`}
+    >
+      <svg viewBox="0 0 16 16">
+        <rect x="2.5" y="3" width="11" height="10" rx="2" />
+        <path d="M5 7h6M5 9.8h4" />
+      </svg>
+    </button>
 
+    {#if !isMobile}
       <button
         class={["icon", clickThrough && "on"]}
         onclick={() => invoke("set_click_through", { locked: !clickThrough })}
@@ -677,6 +718,11 @@
   }
 
   main.mobile {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 100dvh;
     border-radius: 0;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
@@ -686,17 +732,27 @@
   main.theme-frost {
     --ink: #16141d;
     --ink-inv: #ffffff;
-    --ink-2: rgba(22, 20, 29, 0.68);
-    --ink-3: rgba(22, 20, 29, 0.36);
+    --ink-2: rgba(22, 20, 29, 0.64);
+    --ink-3: rgba(22, 20, 29, 0.34);
     --surface-control: rgba(255, 255, 255, 0.72);
     --surface-control-hover: rgba(22, 20, 29, 0.1);
     --surface-card: rgba(22, 20, 29, 0.06);
     --surface-card-active: rgba(22, 20, 29, 0.13);
     --border-subtle: rgba(22, 20, 29, 0.1);
-    --sheet-bg: rgba(246, 245, 250, 0.92);
-    --sheet-card: rgba(255, 255, 255, 0.78);
-    --sheet-card-hover: rgba(22, 20, 29, 0.06);
-    --sheet-input: rgba(22, 20, 29, 0.05);
+    --sheet-bg: rgba(242, 242, 247, 0.94);
+    --sheet-bar: rgba(248, 247, 252, 0.82);
+    --sheet-card: rgba(255, 255, 255, 0.92);
+    --sheet-card-hover: rgba(22, 20, 29, 0.05);
+    --sheet-input: rgba(118, 118, 128, 0.12);
+    --ios-sep: rgba(60, 60, 67, 0.22);
+    --ios-seg-track: rgba(118, 118, 128, 0.14);
+    --ios-seg-thumb: #ffffff;
+    --ios-switch-off: rgba(120, 120, 128, 0.2);
+    --ios-green: #34c759;
+    --ios-green-soft: rgba(52, 199, 89, 0.15);
+    --ios-red: #ff3b30;
+    --ios-red-soft: rgba(255, 59, 48, 0.12);
+    --ios-grabber: rgba(60, 60, 67, 0.28);
     --accent: #d94664;
     --accent-soft: rgba(217, 70, 100, 0.14);
     --accent-border: rgba(217, 70, 100, 0.36);
@@ -719,7 +775,21 @@
   }
 
   main.mobile .bg-layer {
+    position: fixed;
+    inset: 0;
     opacity: 1;
+  }
+
+  main.pure-transparent .bg-layer {
+    opacity: 0 !important;
+  }
+
+  main.pure-transparent.theme-frost {
+    --ink: #ffffff;
+    --ink-inv: #16141d;
+    --ink-2: rgba(255, 255, 255, 0.84);
+    --surface-control: rgba(16, 12, 22, 0.56);
+    --surface-control-hover: rgba(255, 255, 255, 0.2);
   }
 
   main.theme-ambient .bg-layer {
@@ -849,7 +919,7 @@
     pointer-events: auto;
   }
 
-  .layout-single .topbar {
+  main:not(.mobile).layout-single .topbar {
     position: absolute;
     top: 4px;
     left: 10px;
@@ -959,6 +1029,28 @@
     stroke: currentColor;
     stroke-width: 1.25;
     fill: none;
+  }
+
+  .caption button.pin-btn svg {
+    width: 12px;
+    height: 12px;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform 0.2s var(--spring-snappy), fill 0.18s ease;
+  }
+
+  .caption button.pin-btn.pinned {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .caption button.pin-btn.pinned svg path:first-child {
+    fill: currentColor;
+  }
+
+  .caption button.pin-btn:not(.pinned) svg {
+    transform: rotate(35deg);
+    opacity: 0.78;
   }
 
   .stage {
@@ -1114,7 +1206,7 @@
     backdrop-filter: blur(10px);
   }
 
-  .layout-single .toast {
+  main:not(.mobile).layout-single .toast {
     bottom: 6px;
   }
 
@@ -1275,10 +1367,10 @@
 
   main.mobile .controls {
     bottom: calc(14px + env(safe-area-inset-bottom));
-    left: 8px;
-    right: 8px;
+    left: 6px;
+    right: 6px;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
   }
 
   .awake .controls {
@@ -1302,9 +1394,9 @@
   }
 
   main.mobile .pill-btn {
-    height: 29px;
-    padding: 0 8px;
-    font-size: 11.5px;
+    height: 28px;
+    padding: 0 7px;
+    font-size: 11px;
   }
 
   .pill-btn:hover {
@@ -1330,8 +1422,8 @@
   }
 
   main.mobile .icon {
-    width: 29px;
-    height: 29px;
+    width: 27px;
+    height: 27px;
   }
 
   .icon:hover {
@@ -1365,7 +1457,7 @@
   }
 
   main.mobile .nudge {
-    height: 29px;
+    height: 28px;
   }
 
   .nudge button {
@@ -1379,7 +1471,7 @@
   }
 
   main.mobile .nudge button {
-    padding: 0 5px;
+    padding: 0 4px;
   }
 
   .nudge button:hover {
@@ -1393,6 +1485,6 @@
   }
 
   main.mobile .nudge .nudge-val {
-    min-width: 34px;
+    min-width: 30px;
   }
 </style>

@@ -46,17 +46,55 @@ pub struct InstallApkResult {
     pub needs_permission: bool,
 }
 
+fn default_overlay_layout() -> String {
+    "multi".to_string()
+}
+
+fn default_overlay_opacity_pct() -> u8 {
+    88
+}
+
+fn default_overlay_theme() -> String {
+    "frost-light".to_string()
+}
+
 /// 推送给移动端原生悬浮窗或画中画画面的歌词快照。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayLyricPayload {
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub prev_line: String,
     pub current_line: String,
     pub next_line: String,
     pub translation: String,
     pub playing: bool,
     pub state: String,
+    #[serde(default = "default_overlay_layout")]
+    pub layout: String,
+    #[serde(default = "default_overlay_opacity_pct")]
+    pub opacity_pct: u8,
+    #[serde(default = "default_overlay_theme")]
+    pub theme: String,
+}
+
+impl Default for OverlayLyricPayload {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            prev_line: String::new(),
+            current_line: String::new(),
+            next_line: String::new(),
+            translation: String::new(),
+            playing: false,
+            state: String::new(),
+            layout: default_overlay_layout(),
+            opacity_pct: default_overlay_opacity_pct(),
+            theme: default_overlay_theme(),
+        }
+    }
 }
 
 /// 移动端原生侧通过 `Channel` 上报的事件格式。

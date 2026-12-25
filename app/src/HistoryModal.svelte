@@ -66,59 +66,68 @@
 <svelte:window onkeydown={onKeydown} />
 
 <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="history-heading">
-  <div class="sheet-head" data-tauri-drag-region>
-    <h2 id="history-heading">听歌历史</h2>
-    <div class="head-actions">
-      {#if currentLineText}
-        <button class="chip" onclick={() => handleCopy(currentLineText, "cur-line")}>
-          {copiedKey === "cur-line" ? "已复制歌词" : "复制当前句"}
-        </button>
-      {/if}
-      {#if items.length > 0}
-        <button class="chip danger" onclick={clearAll}>清空</button>
-      {/if}
-      <button class="close-btn" onclick={onclose} aria-label="关闭">
-        <svg viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" /></svg>
-      </button>
+  <div class="nav-shell" data-tauri-drag-region>
+    <div class="grabber" aria-hidden="true"></div>
+    <div class="sheet-head" data-tauri-drag-region>
+      <div class="nav-side left">
+        {#if items.length > 0}
+          <button class="nav-text-btn danger" onclick={clearAll}>清空</button>
+        {/if}
+      </div>
+      <h2 id="history-heading" data-tauri-drag-region>听歌历史</h2>
+      <div class="nav-side right">
+        <button class="nav-text-btn done" onclick={onclose}>完成</button>
+      </div>
     </div>
   </div>
 
-  <div class="list">
+  <div class="body">
+    {#if currentLineText}
+      <div class="quick-copy-card">
+        <span class="quick-copy-text">{currentLineText}</span>
+        <button class="copy-pill" onclick={() => handleCopy(currentLineText, "cur-line")}>
+          {copiedKey === "cur-line" ? "已复制" : "复制当前句"}
+        </button>
+      </div>
+    {/if}
+
     {#if loading}
       <div class="empty">正在读取记录…</div>
     {:else if items.length === 0}
       <div class="empty">暂未记录识别曲目</div>
     {:else}
-      {#each items as item (item.id)}
-        <div class="row">
-          {#if item.coverUrl}
-            <img class="cover" src={item.coverUrl} alt="" />
-          {:else}
-            <div class="cover placeholder" aria-hidden="true">♪</div>
-          {/if}
-          <div class="meta">
-            <div class="song">{item.title}</div>
-            <div class="artist">
-              <span>{item.artist || "未知歌手"}</span>
-              <span class="sep">·</span>
-              <span>{formatTime(item.recognizedAt)}</span>
-              <span class="badge">{sourceLabel(item.source)}</span>
+      <div class="ios-list">
+        {#each items as item (item.id)}
+          <div class="row">
+            {#if item.coverUrl}
+              <img class="cover" src={item.coverUrl} alt="" />
+            {:else}
+              <div class="cover placeholder" aria-hidden="true">♪</div>
+            {/if}
+            <div class="meta">
+              <div class="song">{item.title}</div>
+              <div class="artist">
+                <span>{item.artist || "未知歌手"}</span>
+                <span class="sep">·</span>
+                <span class="time-num">{formatTime(item.recognizedAt)}</span>
+                <span class="badge">{sourceLabel(item.source)}</span>
+              </div>
+            </div>
+            <div class="row-actions">
+              <button
+                class="mini-btn"
+                onclick={() => handleCopy(`${item.title} - ${item.artist}`, `item-${item.id}`)}
+                title="复制歌名与歌手"
+              >
+                {copiedKey === `item-${item.id}` ? "已复制" : "复制"}
+              </button>
+              <button class="mini-btn del" onclick={() => removeOne(item.id)} title="删除记录">
+                删除
+              </button>
             </div>
           </div>
-          <div class="row-actions">
-            <button
-              class="mini-btn"
-              onclick={() => handleCopy(`${item.title} - ${item.artist}`, `item-${item.id}`)}
-              title="复制歌名与歌手"
-            >
-              {copiedKey === `item-${item.id}` ? "已复制" : "复制"}
-            </button>
-            <button class="mini-btn del" onclick={() => removeOne(item.id)} title="删除记录">
-              删除
-            </button>
-          </div>
-        </div>
-      {/each}
+        {/each}
+      </div>
     {/if}
   </div>
 </div>
@@ -130,108 +139,168 @@
     z-index: 20;
     display: flex;
     flex-direction: column;
-    padding: calc(18px + env(safe-area-inset-top)) 18px calc(14px + env(safe-area-inset-bottom));
     background: var(--sheet-bg);
+    backdrop-filter: blur(32px) saturate(1.45);
+    -webkit-backdrop-filter: blur(32px) saturate(1.45);
     border-radius: inherit;
     color: var(--ink);
+    overflow: hidden;
+  }
+
+  .nav-shell {
+    flex: none;
+    padding: calc(8px + env(safe-area-inset-top)) 16px 10px;
+    background: var(--sheet-bar);
+    backdrop-filter: blur(24px) saturate(1.5);
+    -webkit-backdrop-filter: blur(24px) saturate(1.5);
+    border-bottom: 0.5px solid var(--ios-sep);
+  }
+
+  .grabber {
+    width: 36px;
+    height: 4.5px;
+    margin: 0 auto 8px;
+    border-radius: 999px;
+    background: var(--ios-grabber);
   }
 
   .sheet-head {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    min-height: 30px;
+  }
+
+  .nav-side {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .nav-side.right {
+    justify-content: flex-end;
   }
 
   h2 {
     margin: 0;
-    font-size: 17px;
-    font-weight: 700;
+    font-size: 16.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    text-align: center;
+    color: var(--ink);
   }
 
-  .head-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .chip {
+  .nav-text-btn {
     border: 0;
-    border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 12px;
-    background: var(--surface-card);
+    background: transparent;
+    padding: 6px 4px;
+    min-height: 32px;
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--accent);
     cursor: pointer;
-    transition: background 0.15s;
+    transition: opacity 0.16s ease;
   }
 
-  .chip:hover {
-    background: var(--surface-card-active);
+  .nav-text-btn.done {
+    font-weight: 600;
   }
 
-  .chip.danger:hover {
-    background: rgba(235, 87, 87, 0.25);
+  .nav-text-btn.danger {
+    font-size: 14px;
+    color: var(--ios-red);
   }
 
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 50%;
-    background: var(--surface-card);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
+  .nav-text-btn:active {
+    opacity: 0.45;
   }
 
-  .close-btn:hover {
-    background: var(--surface-card-active);
-  }
-
-  .close-btn svg {
-    width: 11px;
-    height: 11px;
-    stroke: currentColor;
-    stroke-width: 1.5;
-    fill: none;
-  }
-
-  .list {
+  .body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    margin-top: 10px;
+    -webkit-overflow-scrolling: touch;
+    padding: 14px 16px calc(18px + env(safe-area-inset-bottom));
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 14px;
+  }
+
+  .quick-copy-card {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--sheet-card);
+  }
+
+  .quick-copy-text {
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .copy-pill {
+    flex: none;
+    border: 0;
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  .copy-pill:active {
+    opacity: 0.6;
   }
 
   .empty {
     margin: auto;
-    font-size: 13px;
+    font-size: 14px;
     color: var(--ink-2);
   }
 
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: var(--surface-card);
-    transition: background 0.15s;
+  .ios-list {
+    flex: none;
+    border-radius: 12px;
+    background: var(--sheet-card);
+    overflow: hidden;
   }
 
-  .row:hover {
-    background: var(--surface-card-active);
+  .row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    min-height: 54px;
+    transition: background 0.15s ease;
+  }
+
+  .ios-list > .row + .row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 64px;
+    right: 0;
+    height: 0.5px;
+    background: var(--ios-sep);
+  }
+
+  .row:active {
+    background: var(--sheet-card-hover);
   }
 
   .cover {
-    width: 36px;
-    height: 36px;
-    border-radius: 7px;
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
     object-fit: cover;
     flex: none;
   }
@@ -241,7 +310,7 @@
     place-items: center;
     background: linear-gradient(135deg, var(--c1), var(--c2));
     color: #fff;
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 700;
   }
 
@@ -251,8 +320,9 @@
   }
 
   .song {
-    font-size: 13.5px;
+    font-size: 14px;
     font-weight: 600;
+    color: var(--ink);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -263,11 +333,15 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--ink-2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .time-num {
+    font-variant-numeric: tabular-nums;
   }
 
   .sep {
@@ -276,9 +350,9 @@
 
   .badge {
     margin-left: 2px;
-    padding: 0 5px;
-    border-radius: 4px;
-    background: var(--surface-card-active);
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--ios-seg-track);
     font-size: 10.5px;
   }
 
@@ -290,20 +364,21 @@
 
   .mini-btn {
     border: 0;
-    border-radius: 6px;
-    padding: 4px 7px;
-    font-size: 11.5px;
+    border-radius: 8px;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 500;
     background: transparent;
-    color: var(--ink-2);
+    color: var(--accent);
     cursor: pointer;
+    transition: opacity 0.15s ease;
   }
 
-  .mini-btn:hover {
-    background: var(--surface-card-active);
-    color: var(--ink);
+  .mini-btn:active {
+    opacity: 0.5;
   }
 
-  .mini-btn.del:hover {
-    background: rgba(235, 87, 87, 0.24);
+  .mini-btn.del {
+    color: var(--ios-red);
   }
 </style>

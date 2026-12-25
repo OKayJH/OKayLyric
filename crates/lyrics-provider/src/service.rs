@@ -1,35 +1,64 @@
-//! 多源并发歌词服务（LRCLIB + 网易云中文源）与超时平滑降级策略。
+//! 多源并发歌词服务（LRCLIB + 网易云 + 酷狗）、繁转简规范化与外语全句自动补全翻译。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::kugou::KugouProvider;
-use crate::lrc::Lyrics;
+use crate::lrc::{merge_translations_from_donor, propagate_repeated_line_translations, Lyrics};
 use crate::lrclib::LrclibProvider;
 use crate::netease::NeteaseProvider;
 use crate::store::{CacheLookup, LocalStore};
+use crate::translate::{
+    fill_missing_translations, needs_foreign_translation, LyricsTranslator, OnlineLyricsTranslator,
+};
+use crate::zh::normalize_lyrics_to_simplified;
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
-/// 多源歌词调度器，支持三源并发拉取（LRCLIB + 网易云 + 酷狗）、中文源开关、择优评分与本地缓存。
+/// 多源歌词调度器，支持三源并发拉取（LRCLIB + 网易云 + 酷狗）、中文源开关、择优评分、简体转换与外语译文自动补全。
 pub struct MultiSourceLyricsService {
     lrclib: Arc<dyn LyricsProvider>,
     netease: Arc<dyn LyricsProvider>,
     kugou: Option<Arc<dyn LyricsProvider>>,
+    translator: Option<Arc<dyn LyricsTranslator>>,
     store: Option<Arc<LocalStore>>,
     chinese_source_enabled: Arc<AtomicBool>,
+    auto_translate_enabled: Arc<AtomicBool>,
     per_source_timeout: Duration,
+    failed_translate_cooldown: Mutex<HashMap<String, Instant>>,
+}
+
+const TRANSLATE_FAIL_COOLDOWN: Duration = Duration::from_secs(120);
+
+fn translate_cooldown_key(query: &TrackQuery) -> String {
+    format!(
+        "{}|{}",
+        query.title.trim().to_lowercase(),
+        query.artist.trim().to_lowercase()
+    )
 }
 
 impl MultiSourceLyricsService {
     pub fn new(store: Option<Arc<LocalStore>>, chinese_source_enabled: bool) -> Self {
+        Self::new_with_options(store, chinese_source_enabled, true)
+    }
+
+    pub fn new_with_options(
+        store: Option<Arc<LocalStore>>,
+        chinese_source_enabled: bool,
+        auto_translate_enabled: bool,
+    ) -> Self {
         Self {
             lrclib: Arc::new(LrclibProvider::new("https://lrclib.net")),
             netease: Arc::new(NeteaseProvider::new()),
             kugou: Some(Arc::new(KugouProvider::new())),
+            translator: Some(Arc::new(OnlineLyricsTranslator::new())),
             store,
             chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
+            auto_translate_enabled: Arc::new(AtomicBool::new(auto_translate_enabled)),
             per_source_timeout: Duration::from_secs(5),
+            failed_translate_cooldown: Mutex::new(HashMap::new()),
         }
     }
 
@@ -43,9 +72,33 @@ impl MultiSourceLyricsService {
             lrclib,
             netease,
             kugou: None,
+            translator: None,
             store,
             chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
+            auto_translate_enabled: Arc::new(AtomicBool::new(false)),
             per_source_timeout: Duration::from_secs(5),
+            failed_translate_cooldown: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_providers_and_translator(
+        lrclib: Arc<dyn LyricsProvider>,
+        netease: Arc<dyn LyricsProvider>,
+        translator: Arc<dyn LyricsTranslator>,
+        store: Option<Arc<LocalStore>>,
+        chinese_source_enabled: bool,
+        auto_translate_enabled: bool,
+    ) -> Self {
+        Self {
+            lrclib,
+            netease,
+            kugou: None,
+            translator: Some(translator),
+            store,
+            chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
+            auto_translate_enabled: Arc::new(AtomicBool::new(auto_translate_enabled)),
+            per_source_timeout: Duration::from_secs(5),
+            failed_translate_cooldown: Mutex::new(HashMap::new()),
         }
     }
 
@@ -60,9 +113,12 @@ impl MultiSourceLyricsService {
             lrclib,
             netease,
             kugou: Some(kugou),
+            translator: None,
             store,
             chinese_source_enabled: Arc::new(AtomicBool::new(chinese_source_enabled)),
+            auto_translate_enabled: Arc::new(AtomicBool::new(false)),
             per_source_timeout: Duration::from_secs(5),
+            failed_translate_cooldown: Mutex::new(HashMap::new()),
         }
     }
 
@@ -74,16 +130,88 @@ impl MultiSourceLyricsService {
         self.chinese_source_enabled.load(Ordering::Relaxed)
     }
 
+    pub fn set_auto_translate_enabled(&self, enabled: bool) {
+        self.auto_translate_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_auto_translate_enabled(&self) -> bool {
+        self.auto_translate_enabled.load(Ordering::Relaxed)
+    }
+
     pub fn store(&self) -> Option<Arc<LocalStore>> {
         self.store.clone()
     }
 
-    /// 优先查 SQLite 缓存；未命中时并发请求 LRCLIB 与网易云（若已启用），
-    /// 并结合时长匹配度、逐字/双语完整度择优返回。
+    pub fn clear_translation_cooldown(&self, query: &TrackQuery) {
+        let key = translate_cooldown_key(query);
+        if let Ok(mut guard) = self.failed_translate_cooldown.lock() {
+            guard.remove(&key);
+        }
+    }
+
+    /// 对已有歌词异步检查并补全缺失的外语译文，回写 SQLite 缓存；失败时记录短暂冷却，避免阻塞首屏与重复请求。
+    pub async fn ensure_translations(
+        &self,
+        query: &TrackQuery,
+        lyrics: &Lyrics,
+    ) -> Option<Lyrics> {
+        if !self.is_auto_translate_enabled() {
+            return None;
+        }
+        let translator = self.translator.as_ref()?;
+        if !needs_foreign_translation(lyrics) {
+            return None;
+        }
+        let key = translate_cooldown_key(query);
+        if let Ok(guard) = self.failed_translate_cooldown.lock() {
+            if let Some(failed_at) = guard.get(&key) {
+                if failed_at.elapsed() < TRANSLATE_FAIL_COOLDOWN {
+                    return None;
+                }
+            }
+        }
+        let mut updated = lyrics.clone();
+        let changed = match tokio::time::timeout(
+            Duration::from_secs(12),
+            fill_missing_translations(&mut updated, translator.as_ref()),
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                log::warn!("外语歌词补全翻译超时");
+                false
+            }
+        };
+        if !changed {
+            if let Ok(mut guard) = self.failed_translate_cooldown.lock() {
+                if guard.len() > 256 {
+                    guard.retain(|_, ts| ts.elapsed() < TRANSLATE_FAIL_COOLDOWN);
+                }
+                guard.insert(key, Instant::now());
+            }
+            return None;
+        }
+        if let Ok(mut guard) = self.failed_translate_cooldown.lock() {
+            guard.remove(&key);
+        }
+        normalize_lyrics_to_simplified(&mut updated);
+        updated.recompute_flags();
+        if let Some(store) = &self.store {
+            store.put_lyrics(query, Some(&updated));
+        }
+        Some(updated)
+    }
+
+    /// 优先查 SQLite 缓存；未命中时并发请求 LRCLIB、网易云与酷狗，
+    /// 完成繁转简规范化与跨源译文借用后立即返回原文（外语在线补全交由后台异步推送，不阻塞首屏）。
     pub async fn get(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
         if let Some(store) = &self.store {
             match store.get_lyrics(query) {
-                CacheLookup::Hit(cached) => return Ok(Some(cached)),
+                CacheLookup::Hit(mut cached) => {
+                    normalize_lyrics_to_simplified(&mut cached);
+                    return Ok(Some(cached));
+                }
                 CacheLookup::KnownMiss => return Ok(None),
                 CacheLookup::Unknown => {}
             }
@@ -160,6 +288,12 @@ impl MultiSourceLyricsService {
             }
         }
 
+        let donors: Vec<Lyrics> = candidates
+            .iter()
+            .filter(|c| c.has_translation && c.is_synced())
+            .cloned()
+            .collect();
+
         let chosen = pick_best_lyrics(query, candidates);
         if let Some(mut lyrics) = chosen {
             if let (Some(a), Some(b)) = (query.duration_secs, lyrics.duration_secs) {
@@ -167,6 +301,15 @@ impl MultiSourceLyricsService {
                     lyrics.drop_timings();
                 }
             }
+            if lyrics.is_synced() {
+                for donor in &donors {
+                    if donor.source != lyrics.source {
+                        merge_translations_from_donor(&mut lyrics.synced, &donor.synced);
+                    }
+                }
+                propagate_repeated_line_translations(&mut lyrics.synced);
+            }
+            normalize_lyrics_to_simplified(&mut lyrics);
             lyrics.recompute_flags();
             if let Some(store) = &self.store {
                 store.put_lyrics(query, Some(&lyrics));
@@ -280,5 +423,80 @@ mod tests {
         let hit = service.get(&q).await.unwrap().unwrap();
         assert_eq!(hit.source, "netease");
         assert!(hit.has_translation);
+    }
+
+    struct StubTranslator;
+
+    #[async_trait]
+    impl LyricsTranslator for StubTranslator {
+        async fn translate_batch(&self, lines: &[String]) -> Result<Vec<String>, String> {
+            Ok(lines
+                .iter()
+                .map(|l| format!("完整翻譯:{l}"))
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn simplifies_traditional_and_auto_translates_missing_foreign_lines() {
+        let mut lrc_only = Lyrics {
+            synced: parse_lrc("[00:10.00]Go on, breathe in\n[00:15.00]Never give up"),
+            duration_secs: Some(200.0),
+            source: "lrclib".into(),
+            ..Default::default()
+        };
+        lrc_only.recompute_flags();
+
+        let mut ne_partial = Lyrics {
+            synced: parse_lrc(
+                "[00:10.40]Go on, breathe in\n[00:10.40]繼續深呼吸\n[00:15.00]Never give up",
+            ),
+            duration_secs: Some(200.0),
+            source: "netease".into(),
+            ..Default::default()
+        };
+        ne_partial.recompute_flags();
+
+        let service = MultiSourceLyricsService::with_providers_and_translator(
+            Arc::new(StubProvider {
+                id: "lrclib",
+                result: Ok(Some(lrc_only)),
+            }),
+            Arc::new(StubProvider {
+                id: "netease",
+                result: Ok(Some(ne_partial)),
+            }),
+            Arc::new(StubTranslator),
+            Some(Arc::new(LocalStore::open_in_memory().unwrap())),
+            true,
+            true,
+        );
+
+        let q = TrackQuery {
+            title: "Breathe".into(),
+            artist: "Mackenzie Ziegler".into(),
+            album: None,
+            duration_secs: Some(200.0),
+        };
+        let hit = service.get(&q).await.unwrap().unwrap();
+        // 首屏立即返回已完成跨源借用与繁转简的原文，不阻塞在在线翻译
+        assert!(hit.has_translation);
+        assert_eq!(hit.synced[0].translation.as_deref(), Some("继续深呼吸"));
+        assert!(hit.synced[1].translation.is_none());
+
+        // 后台异步补译并回写 SQLite 缓存
+        let translated = service.ensure_translations(&q, &hit).await.unwrap();
+        assert_eq!(translated.synced[0].translation.as_deref(), Some("继续深呼吸"));
+        assert!(translated.synced[1]
+            .translation
+            .as_deref()
+            .is_some_and(|t| t.contains("完整翻译")));
+
+        // 再次命中缓存即可直接获得完整简体译文
+        let cached = service.get(&q).await.unwrap().unwrap();
+        assert!(cached.synced[1]
+            .translation
+            .as_deref()
+            .is_some_and(|t| t.contains("完整翻译")));
     }
 }

@@ -294,11 +294,12 @@ const previewHarness = {
       playbackDeviceId: null,
       microphoneDeviceId: null,
       layout: "multi",
-      theme: "ambient",
+      theme: "frost-light",
       fontFamily: "default",
       fontSize: 26,
       opacity: 0.88,
       showTranslation: true,
+      autoTranslateMissing: true,
       chineseLyricsEnabled: true,
       holdLyricsUntilNextTrack: true,
       alwaysOnTop: true,
@@ -324,10 +325,10 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.3.0",
+    appVersion: "0.4.0",
     update: {
       stage: "idle",
-      currentVersion: "0.3.0",
+      currentVersion: "0.4.0",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -342,6 +343,12 @@ const previewHarness = {
     const q = new URLSearchParams(location.search);
     if (q.get("layout")) this.state.settings.layout = q.get("layout");
     if (q.get("theme")) this.state.settings.theme = q.get("theme");
+    if (q.get("opacity") !== null) {
+      const parsedOp = Number(q.get("opacity"));
+      if (Number.isFinite(parsedOp)) {
+        this.state.settings.opacity = Math.max(0, Math.min(1, parsedOp));
+      }
+    }
     if (q.get("state")) this.state.state = q.get("state");
     if (q.get("platform")) {
       const p = q.get("platform");
@@ -582,6 +589,9 @@ const previewHarness = {
     if (cmd === "set_lyrics_options") {
       this.state.settings.showTranslation = args.showTranslation;
       this.state.settings.chineseLyricsEnabled = args.chineseLyricsEnabled;
+      if (typeof args.autoTranslateMissing === "boolean") {
+        this.state.settings.autoTranslateMissing = args.autoTranslateMissing;
+      }
       this.emit();
     }
     if (cmd === "set_hold_lyrics_until_next_track") {
