@@ -56,6 +56,17 @@ export async function onOpenHistory(cb) {
   return () => {};
 }
 
+export async function onOpenUpdate(cb) {
+  if (inTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen("okaylyric://open-update", () => cb());
+  }
+  if (new URLSearchParams(location.search).has("update")) {
+    setTimeout(cb, 20);
+  }
+  return () => {};
+}
+
 export async function windowAction(action) {
   if (!inTauri) return;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -293,6 +304,7 @@ const previewHarness = {
       alwaysOnTop: true,
       clickThrough: false,
       launchAtStartup: false,
+      autoCheckUpdates: true,
       companionEnabled: true,
       companionPort: 18765,
       relayEnabled: false,
@@ -312,7 +324,18 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.2.2",
+    appVersion: "0.3.0",
+    update: {
+      stage: "idle",
+      currentVersion: "0.3.0",
+      release: null,
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      downloadedPath: null,
+      error: null,
+      canAutoApply: true,
+    },
   },
   start(cb) {
     this.cb = cb;
@@ -439,6 +462,80 @@ const previewHarness = {
       this.state.state = "idle";
       this.state.track = null;
       this.state.lyrics = null;
+    }
+    this.state.update.canAutoApply = this.state.platformKind !== "ios";
+    const updState = q.get("updateState");
+    if (updState) {
+      const kind =
+        this.state.platformKind === "android"
+          ? "android-apk"
+          : this.state.platformKind === "ios"
+            ? "ios-ipa"
+            : "win-exe";
+      const demoRelease = {
+        version: "0.3.1",
+        downloadUrl:
+          kind === "android-apk"
+            ? "https://okayblog.me/downloads/OKayLyric-0.3.1-android-arm64.apk"
+            : kind === "ios-ipa"
+              ? "https://okayblog.me/downloads/OKayLyric-0.3.1-ios-unsigned.ipa"
+              : "https://okayblog.me/downloads/OKayLyric-0.3.1-windows-x64.exe",
+        sha256: "a".repeat(64),
+        expectedBytes: kind === "android-apk" ? 24_800_000 : kind === "ios-ipa" ? 6_200_000 : 18_400_000,
+        releaseNotes: "1. 优化歌词时间轴平滑过渡与切歌响应速度\n2. 提升跨设备共享连接稳定性",
+        packageKind: kind,
+        sourceName: "okayblog.me",
+      };
+      if (updState === "available") {
+        this.state.update = {
+          stage: "available",
+          currentVersion: this.state.appVersion,
+          release: demoRelease,
+          receivedBytes: 0,
+          totalBytes: demoRelease.expectedBytes,
+          percent: 0,
+          downloadedPath: null,
+          error: null,
+          canAutoApply: this.state.platformKind !== "ios",
+        };
+      } else if (updState === "downloading") {
+        const recv = Math.round(demoRelease.expectedBytes * 0.64);
+        this.state.update = {
+          stage: "downloading",
+          currentVersion: this.state.appVersion,
+          release: demoRelease,
+          receivedBytes: recv,
+          totalBytes: demoRelease.expectedBytes,
+          percent: 64,
+          downloadedPath: null,
+          error: null,
+          canAutoApply: this.state.platformKind !== "ios",
+        };
+      } else if (updState === "ready") {
+        this.state.update = {
+          stage: "ready",
+          currentVersion: this.state.appVersion,
+          release: demoRelease,
+          receivedBytes: demoRelease.expectedBytes,
+          totalBytes: demoRelease.expectedBytes,
+          percent: 100,
+          downloadedPath: "OKayLyric-0.3.1.exe",
+          error: null,
+          canAutoApply: this.state.platformKind !== "ios",
+        };
+      } else if (updState === "latest") {
+        this.state.update = {
+          stage: "latest",
+          currentVersion: this.state.appVersion,
+          release: { ...demoRelease, version: this.state.appVersion },
+          receivedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+          downloadedPath: null,
+          error: null,
+          canAutoApply: this.state.platformKind !== "ios",
+        };
+      }
     }
     this.emit();
     return () => {};
@@ -648,6 +745,45 @@ const previewHarness = {
       this.state.settings.shortcuts = args.shortcuts;
       this.emit();
       return [];
+    }
+    if (cmd === "get_update_status") {
+      return structuredClone(this.state.update);
+    }
+    if (cmd === "set_auto_check_updates") {
+      this.state.settings.autoCheckUpdates = args.enabled;
+      this.emit();
+      return null;
+    }
+    if (cmd === "check_for_updates") {
+      this.state.update.stage = "latest";
+      this.state.update.error = null;
+      this.emit();
+      return structuredClone(this.state.update);
+    }
+    if (cmd === "download_update") {
+      if (this.state.update.release) {
+        this.state.update.stage = "ready";
+        this.state.update.receivedBytes = this.state.update.release.expectedBytes;
+        this.state.update.totalBytes = this.state.update.release.expectedBytes;
+        this.state.update.percent = 100;
+        this.state.update.downloadedPath = "OKayLyric-update.bin";
+        this.state.update.error = null;
+        this.emit();
+      }
+      return structuredClone(this.state.update);
+    }
+    if (cmd === "cancel_update") {
+      this.state.update.stage = this.state.update.release ? "available" : "idle";
+      this.state.update.receivedBytes = 0;
+      this.state.update.percent = 0;
+      this.state.update.error = "已取消更新，现有程序未做改动。";
+      this.emit();
+      return structuredClone(this.state.update);
+    }
+    if (cmd === "apply_update") {
+      this.state.update.stage = "applying";
+      this.emit();
+      return null;
     }
     return null;
   },

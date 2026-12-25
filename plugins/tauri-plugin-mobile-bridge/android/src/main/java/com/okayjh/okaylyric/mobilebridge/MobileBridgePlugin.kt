@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -23,6 +22,7 @@ import android.provider.Settings
 import android.util.Base64
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -33,6 +33,7 @@ import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -67,6 +68,11 @@ class OverlayLyricArgs {
 @InvokeArg
 class RequestPermissionArgs {
     var kind: String = "microphone"
+}
+
+@InvokeArg
+class InstallApkArgs {
+    var path: String = ""
 }
 
 @TauriPlugin(
@@ -264,6 +270,79 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun installApk(invoke: Invoke) {
+        val args = invoke.parseArgs(InstallApkArgs::class.java)
+        val rawPath = args.path.trim()
+        if (rawPath.isEmpty()) {
+            invoke.reject("安装包路径无效")
+            return
+        }
+        val apkFile = try {
+            File(rawPath).canonicalFile
+        } catch (ex: Exception) {
+            invoke.reject("无法解析安装包路径")
+            return
+        }
+        if (!apkFile.isFile || !apkFile.name.endsWith(".apk", ignoreCase = true)) {
+            invoke.reject("找不到有效的 Android 更新安装包")
+            return
+        }
+        val allowedRoots = listOfNotNull(
+            try { File(activity.cacheDir, "updates").canonicalFile } catch (ex: Exception) { null },
+            try { File(activity.filesDir, "updates").canonicalFile } catch (ex: Exception) { null }
+        )
+        val inAllowedDir = allowedRoots.any { root ->
+            val prefix = root.path.trimEnd(File.separatorChar) + File.separator
+            apkFile.path.startsWith(prefix)
+        }
+        if (!inAllowedDir) {
+            invoke.reject("安装包不在应用安全目录内，已拒绝安装")
+            return
+        }
+
+        mainHandler.post {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !activity.packageManager.canRequestPackageInstalls()
+                ) {
+                    val permIntent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${activity.packageName}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(permIntent)
+                    invoke.resolve(
+                        JSObject().apply {
+                            put("started", false)
+                            put("needsPermission", true)
+                        }
+                    )
+                    return@post
+                }
+
+                val apkUri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.okaylyric.fileprovider",
+                    apkFile
+                )
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(apkUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(installIntent)
+                invoke.resolve(
+                    JSObject().apply {
+                        put("started", true)
+                        put("needsPermission", false)
+                    }
+                )
+            } catch (ex: Exception) {
+                invoke.reject("无法启动系统安装器，请检查系统安装权限")
+            }
+        }
+    }
+
+    @Command
     fun requestPermission(invoke: Invoke) {
         val args = invoke.parseArgs(RequestPermissionArgs::class.java)
         when (args.kind) {
@@ -436,7 +515,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             capturing.set(true)
             val deviceName = if (usingPlayback) "Android 系统内录" else "手机麦克风"
             val isMicrophone = !usingPlayback
-            emitStatus(true, if (usingPlayback) "system-loopback" else currentMode, deviceName, null)
+            emitStatus(true, if (usingPlayback) "system-loopback" else "microphone", deviceName, null)
 
             val chunkSamples = (activeSampleRate / 10).coerceAtLeast(1600)
             val sampleRateForThread = activeSampleRate
@@ -490,24 +569,16 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /**
-     * 优先选用 48/44.1 kHz 原生采样率与无语音 DSP 处理的 UNPROCESSED 麦克风源，
-     * 避免 Android 16 kHz 通话通路自动挂载的降噪与 AGC 削弱背景音乐并掩盖停播。
+     * 优先选用标准 MIC 16 kHz 单声道采集（硬件级主麦增益与抗混叠抽取，灵敏度与抗噪均衡稳定），
+     * 避免 UNPROCESSED 原始弱电平和 VOICE_RECOGNITION 窄带人声波束压低背景音乐。
      */
     @SuppressLint("MissingPermission")
     private fun createBestMicRecorder(): Pair<AudioRecord, Int>? {
-        val sources = mutableListOf<Int>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            val supportsUnprocessed =
-                am?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
-            if (supportsUnprocessed) {
-                sources.add(MediaRecorder.AudioSource.UNPROCESSED)
-            }
-        }
-        sources.add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-        sources.add(MediaRecorder.AudioSource.MIC)
-
-        val rates = intArrayOf(48000, 44100, 16000)
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT
+        )
+        val rates = intArrayOf(16000, 44100, 48000)
         for (source in sources) {
             for (rate in rates) {
                 val minBuf = AudioRecord.getMinBufferSize(

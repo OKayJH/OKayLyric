@@ -74,6 +74,7 @@ pub struct AppSettings {
     pub always_on_top: bool,
     pub click_through: bool,
     pub launch_at_startup: bool,
+    pub auto_check_updates: bool,
     pub companion_enabled: bool,
     pub companion_port: u16,
     pub companion_host: Option<String>,
@@ -103,6 +104,7 @@ impl Default for AppSettings {
             always_on_top: true,
             click_through: false,
             launch_at_startup: false,
+            auto_check_updates: true,
             companion_enabled: false,
             companion_port: 18765,
             companion_host: None,
@@ -123,29 +125,44 @@ pub struct AppPaths {
     #[cfg_attr(mobile, allow(dead_code))]
     pub log_dir: PathBuf,
     pub log_file: PathBuf,
+    pub updates_dir: PathBuf,
 }
 
 impl AppPaths {
     /// 解析数据存储目录：桌面端默认 `%APPDATA%\okay\OKayLyric`，移动端使用沙盒应用目录，
     /// 并支持 `OKAYLYRIC_DATA_DIR` 覆盖用于隔离验证。
-    pub fn resolve(app_data_dir: Option<PathBuf>) -> Self {
-        let data_dir = if let Ok(custom) = std::env::var("OKAYLYRIC_DATA_DIR") {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                PathBuf::from(trimmed)
-            } else {
-                default_data_dir(app_data_dir)
-            }
-        } else {
-            default_data_dir(app_data_dir)
-        };
+    /// Android 更新缓存固定落盘在系统 `cacheDir/updates` 下以匹配 `UpdateFileProvider` 授权范围。
+    pub fn resolve(app_data_dir: Option<PathBuf>, app_cache_dir: Option<PathBuf>) -> Self {
+        let custom_dir = std::env::var("OKAYLYRIC_DATA_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let data_dir = custom_dir
+            .clone()
+            .unwrap_or_else(|| default_data_dir(app_data_dir));
 
         let log_dir = data_dir.join("logs");
+        #[cfg(target_os = "android")]
+        let updates_dir = if custom_dir.is_none() {
+            app_cache_dir
+                .map(|c| c.join("updates"))
+                .unwrap_or_else(|| data_dir.join("files").join("updates"))
+        } else {
+            data_dir.join("updates")
+        };
+        #[cfg(not(target_os = "android"))]
+        let updates_dir = {
+            let _ = app_cache_dir;
+            data_dir.join("updates")
+        };
+
         Self {
             settings_file: data_dir.join("settings.json"),
             db_file: data_dir.join("okaylyric.db"),
             log_file: log_dir.join("okaylyric.log"),
             log_dir,
+            updates_dir,
         }
     }
 }

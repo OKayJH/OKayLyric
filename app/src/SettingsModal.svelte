@@ -2,11 +2,15 @@
   import { untrack } from "svelte";
   import { copyToClipboard, invoke } from "./lib/bridge.js";
 
-  let { ui, initialTab = "display", onclose } = $props();
+  let { ui, initialTab = "display", focusUpdateSeq = 0, onclose } = $props();
 
   const initial = untrack(() => ui?.settings ?? {});
   const initTab = untrack(() => initialTab);
   let activeTab = $state(initTab);
+  let updateSectionEl = $state(null);
+  let handledFocusSeq = 0;
+  let updateCopied = $state(false);
+  let updateActionError = $state("");
   let fontFamily = $state(initial.fontFamily ?? "default");
   let fontSize = $state(initial.fontSize ?? 26);
   let opacity = $state(initial.opacity ?? 0.88);
@@ -83,6 +87,23 @@
   });
 
   $effect(() => {
+    if (focusUpdateSeq > handledFocusSeq) {
+      handledFocusSeq = focusUpdateSeq;
+      activeTab = "display";
+      queueMicrotask(() => {
+        updateSectionEl?.scrollIntoView({ behavior: "auto", block: "end" });
+      });
+    }
+  });
+
+  $effect(() => {
+    const stage = ui?.update?.stage;
+    if (stage && stage !== "error") {
+      updateActionError = "";
+    }
+  });
+
+  $effect(() => {
     if (companionBusy) return;
     if (ui?.relay?.running) {
       shareMode = "relay";
@@ -92,6 +113,123 @@
   });
 
   const discoveredPeers = $derived(ui?.discoveredPeers ?? []);
+  const update = $derived(
+    ui?.update ?? {
+      stage: "idle",
+      currentVersion: ui?.appVersion ?? "0.3.0",
+      release: null,
+      receivedBytes: 0,
+      totalBytes: 0,
+      percent: 0,
+      downloadedPath: null,
+      error: null,
+      canAutoApply: platformKind !== "ios",
+    },
+  );
+  const hasUpdateAvailable = $derived(
+    update.stage === "available" || update.stage === "ready",
+  );
+  const updateBadge = $derived.by(() => {
+    if (update.stage === "checking") return { label: "检查中", cls: "" };
+    if (update.stage === "downloading") return { label: `${update.percent ?? 0}%`, cls: "accent" };
+    if (update.stage === "ready") return { label: "已就绪", cls: "ok" };
+    if (update.stage === "applying") return { label: "更新中", cls: "accent" };
+    if (update.stage === "available") return { label: `v${update.release?.version ?? ""}`, cls: "accent" };
+    if (update.stage === "latest") return { label: "已是最新", cls: "ok" };
+    return { label: `v${ui?.appVersion ?? "0.3.0"}`, cls: "" };
+  });
+  const updateTitle = $derived.by(() => {
+    if (update.stage === "checking") return "正在检查新版本…";
+    if (update.stage === "downloading") return `正在下载 v${update.release?.version ?? ""}`;
+    if (update.stage === "ready") return `新版本 v${update.release?.version ?? ""} 已就绪`;
+    if (update.stage === "applying") {
+      return isAndroid ? "正在打开系统安装器…" : "正在覆盖更新并重启…";
+    }
+    if (update.stage === "available") return `发现新版本 v${update.release?.version ?? ""}`;
+    if (update.stage === "latest") return "当前已是最新版本";
+    return `当前版本 v${ui?.appVersion ?? "0.3.0"}`;
+  });
+  const updateSubtitle = $derived.by(() => {
+    if (update.stage === "checking") return "正在连接更新服务并校验版本信息";
+    if (update.stage === "downloading") {
+      return `已下载 ${fmtBytes(update.receivedBytes)} / ${fmtBytes(update.totalBytes)}`;
+    }
+    if (update.stage === "ready") {
+      if (isAndroid) return "安装包完整性校验通过，点击后将覆盖更新当前应用";
+      return "校验通过，确认后将覆盖旧版本、清理历史残留并自动重启";
+    }
+    if (update.stage === "applying") {
+      return isAndroid ? "请在系统弹窗中确认安装新版本" : "原有设置与听歌历史将完整保留";
+    }
+    if (update.stage === "available") {
+      const sizeText = update.release?.expectedBytes ? `${fmtBytes(update.release.expectedBytes)} · ` : "";
+      if (isIos) return `${sizeText}前往获取最新安装包进行覆盖安装`;
+      return `${sizeText}自动覆盖旧版本，本地设置与听歌历史不受影响`;
+    }
+    if (update.stage === "latest") return `v${ui?.appVersion ?? "0.3.0"} 已是当前最新正式版本`;
+    if (isIos) return "支持在线检查新版本并获取最新安装包";
+    return "支持在线原地覆盖更新并自动清理旧版本文件";
+  });
+
+  function fmtBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return "0 MB";
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${n} B`;
+  }
+
+  function jumpToUpdateSection() {
+    activeTab = "display";
+    queueMicrotask(() => {
+      updateSectionEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  async function handleCheckUpdates() {
+    updateActionError = "";
+    try {
+      await invoke("check_for_updates");
+    } catch (err) {
+      updateActionError = String(err);
+    }
+  }
+
+  async function handleDownloadUpdate() {
+    updateActionError = "";
+    try {
+      await invoke("download_update");
+    } catch (err) {
+      updateActionError = String(err);
+    }
+  }
+
+  async function handleCancelUpdate() {
+    updateActionError = "";
+    try {
+      await invoke("cancel_update");
+    } catch (err) {
+      updateActionError = String(err);
+    }
+  }
+
+  async function handleApplyUpdate() {
+    updateActionError = "";
+    try {
+      await invoke("apply_update");
+    } catch (err) {
+      updateActionError = String(err);
+    }
+  }
+
+  async function handleCopyUpdateUrl() {
+    const url = update.release?.downloadUrl;
+    if (!url) return;
+    if (await copyToClipboard(url)) {
+      updateCopied = true;
+      setTimeout(() => (updateCopied = false), 1500);
+    }
+  }
   const remoteSync = $derived(
     ui?.remoteSync ?? {
       active: false,
@@ -643,6 +781,85 @@
               </span>
             </label>
           {/if}
+        </div>
+      </section>
+
+      <section class="group" id="update-section" bind:this={updateSectionEl}>
+        <div class="row-between group-head-row">
+          <span class="group-title">软件更新</span>
+          <span class={["conn-pill", updateBadge.cls]}>{updateBadge.label}</span>
+        </div>
+        <div class="group-card">
+          <div class="group-row stack">
+            <div class="row-copy">
+              <span class="row-title">{updateTitle}</span>
+              <span class="row-desc">{updateSubtitle}</span>
+            </div>
+
+            {#if update.release?.releaseNotes && (update.stage === "available" || update.stage === "downloading" || update.stage === "ready")}
+              <div class="update-notes">{update.release.releaseNotes}</div>
+            {/if}
+
+            {#if update.stage === "downloading"}
+              <div class="progress-track" role="progressbar" aria-valuenow={update.percent ?? 0} aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-fill" style="width:{Math.max(2, Math.min(100, update.percent ?? 0))}%"></div>
+              </div>
+            {/if}
+
+            {#if update.error || updateActionError}
+              <p class="err-note">{update.error || updateActionError}</p>
+            {/if}
+
+            <div class="update-actions">
+              {#if update.stage === "checking"}
+                <button class="action-btn" disabled>正在检查…</button>
+              {:else if update.stage === "downloading"}
+                <button class="action-btn danger-soft" onclick={handleCancelUpdate}>取消下载</button>
+              {:else if update.stage === "applying"}
+                <button class="action-btn accent-btn" disabled>正在更新…</button>
+              {:else if update.stage === "ready"}
+                {#if isIos}
+                  <button class="action-btn accent-btn" onclick={handleApplyUpdate}>前往下载新版</button>
+                  <button class="action-btn" onclick={handleCopyUpdateUrl}>
+                    {updateCopied ? "已复制链接" : "复制下载链接"}
+                  </button>
+                {:else}
+                  <button class="action-btn accent-btn" onclick={handleApplyUpdate}>
+                    {isAndroid ? "安装新版本" : "立即更新并重启"}
+                  </button>
+                  <button class="action-btn" onclick={handleCheckUpdates}>重新检查</button>
+                {/if}
+              {:else if update.stage === "available"}
+                {#if isIos}
+                  <button class="action-btn accent-btn" onclick={handleApplyUpdate}>前往下载新版</button>
+                  <button class="action-btn" onclick={handleCopyUpdateUrl}>
+                    {updateCopied ? "已复制链接" : "复制下载链接"}
+                  </button>
+                {:else}
+                  <button class="action-btn accent-btn" onclick={handleDownloadUpdate}>下载新版本</button>
+                  <button class="action-btn" onclick={handleCheckUpdates}>重新检查</button>
+                {/if}
+              {:else}
+                <button class="action-btn" onclick={handleCheckUpdates}>检查更新</button>
+              {/if}
+            </div>
+          </div>
+
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">启动时自动检查更新</span>
+              <span class="row-desc">打开软件后自动检测是否有新版本可用</span>
+            </div>
+            <span class="switch">
+              <input
+                type="checkbox"
+                checked={ui.settings.autoCheckUpdates ?? true}
+                onchange={(e) =>
+                  invoke("set_auto_check_updates", { enabled: e.currentTarget.checked })}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
         </div>
       </section>
     {:else if activeTab === "audio"}
@@ -1223,7 +1440,10 @@
   </div>
 
   <div class="sheet-foot">
-    <span class="ver">OKayLyric {ui?.appVersion ?? "0.2.2"} · GPL-3.0</span>
+    <button class="ver-btn" onclick={jumpToUpdateSection} title="查看软件更新">
+      {#if hasUpdateAvailable}<i class="ver-dot"></i>{/if}
+      <span>OKayLyric {ui?.appVersion ?? "0.3.0"} · GPL-3.0</span>
+    </button>
     <div class="foot-actions">
       <button class="ghost" onclick={handleClearCache}>
         {cacheCleared ? "已清理" : "清理歌词缓存"}
@@ -1891,6 +2111,50 @@
     color: #15803d;
   }
 
+  .conn-pill.accent {
+    background: var(--accent-soft);
+    color: var(--ink);
+    border: 1px solid var(--accent-border);
+  }
+
+  .update-notes {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--sheet-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
+    white-space: pre-wrap;
+    max-height: 82px;
+    overflow-y: auto;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-card-active);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.2s ease;
+  }
+
+  .update-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .update-actions .action-btn {
+    flex: 1;
+  }
+
   .share-grid {
     display: flex;
     align-items: center;
@@ -2220,9 +2484,28 @@
     gap: 8px;
   }
 
-  .ver {
+  .ver-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 0;
+    background: none;
+    padding: 0;
     font-size: 11.5px;
     color: var(--ink-3);
+    cursor: pointer;
+    transition: color 0.15s;
+  }
+
+  .ver-btn:hover {
+    color: var(--ink-2);
+  }
+
+  .ver-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .foot-actions {
