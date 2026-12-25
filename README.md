@@ -31,7 +31,8 @@ OKayLyric 是一款支持 **Windows 10/11、Android 与 iPhone (iOS)** 的实时
   - 内置画中画（PiP）悬浮歌词模式，切到桌面或其他应用时以系统画中画悬浮窗持续更新当前歌词。
 
 ### 通用核心能力
-- **高精度时间轴、快速首识与换歌前保持歌词**：五态有限状态机（`Idle` → `Listening` → `Recognizing` → `Synced` ⇄ `Resyncing`），3 秒快速首识并在 4 秒后自动 6 秒长切片静默交叉复核纠错；默认开启「换歌前保持当前歌词与进度」（可在「音频与偏移」关闭），声音变弱或间歇静音时不暂停、不清空，识别出第二首歌后再平滑切换。
+- **在线热更新与原地覆盖**：支持开机静默检测与手动检查更新（主源 OKayBlog，备用源 GitHub Releases，均执行 SHA-256 完整性校验）；Windows 端自动覆盖同目录 `OKayLyric.exe`、清理旧版本带版本号可执行文件与缓存并同步刷新开机自启与快捷方式，保留全部本地配置与听歌历史；Android 端采用固定签名并支持应用内校验下载后直接覆盖安装；iOS 端支持检查新版本并快速跳转获取最新侧载包。
+- **高精度时间轴、快速首识与换歌前保持歌词**：五态有限状态机（`Idle` → `Listening` → `Recognizing` → `Synced` ⇄ `Resyncing`），系统内录 3 秒快速首识、麦克风 4.8 秒高灵敏完整切片首识，兼顾识别准确率与停播/切歌响应。
 - **三源时间轴歌词与严格版本匹配**：并发查询 LRCLIB、网易云与酷狗公开歌词源，支持常见繁简字归一化、严格歌名校验与翻唱/伴奏/童声/钢琴版过滤，支持逐字卡拉 OK 扫色与双语翻译弱化显示，内置 SQLite 持久化歌词缓存与听歌历史。
 
 ## Windows 默认快捷键
@@ -53,9 +54,9 @@ OKayLyric 是一款支持 **Windows 10/11、Android 与 iPhone (iOS)** 的实时
 
 | 适用平台 | 直链下载 | 安装与使用方式 |
 | --- | --- | --- |
-| Windows 10/11 (x64) | [OKayLyric-0.2.2-windows-x64.exe](https://okayblog.me/downloads/OKayLyric-0.2.2-windows-x64.exe) | 下载后直接运行，关闭窗口自动隐藏至系统托盘 |
-| Android 8.0+ (ARM64) | [OKayLyric-0.2.2-android-arm64.apk](https://okayblog.me/downloads/OKayLyric-0.2.2-android-arm64.apk) | 下载后直接安装，按引导授予麦克风、悬浮窗与通知媒体读取权限 |
-| iPhone / iPad (iOS 15+, ARM64) | [OKayLyric-0.2.2-ios-unsigned.ipa](https://okayblog.me/downloads/OKayLyric-0.2.2-ios-unsigned.ipa) | 使用电脑端 Sideloadly 或手机端 AltStore、SideStore、自有 Apple 开发者证书签名安装 |
+| Windows 10/11 (x64) | [OKayLyric-0.3.0-windows-x64.exe](https://okayblog.me/downloads/OKayLyric-0.3.0-windows-x64.exe) | 下载后直接运行，支持应用内在线热更新原地覆盖旧版本 |
+| Android 8.0+ (ARM64) | [OKayLyric-0.3.0-android-arm64.apk](https://okayblog.me/downloads/OKayLyric-0.3.0-android-arm64.apk) | 下载后直接安装，后续版本支持应用内在线下载并直接覆盖升级 |
+| iPhone / iPad (iOS 15+, ARM64) | [OKayLyric-0.3.0-ios-unsigned.ipa](https://okayblog.me/downloads/OKayLyric-0.3.0-ios-unsigned.ipa) | 使用电脑端 Sideloadly 或手机端 AltStore、SideStore、自有 Apple 开发者证书签名安装 |
 | 版本与校验清单 | [okaylyric-latest.json](https://okayblog.me/downloads/okaylyric-latest.json) | 查看最新版本号、包体积与 SHA-256 校验值 |
 
 ### 方式二：跨端双向设备共享（局域网直连 / 跨网段共享）
