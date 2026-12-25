@@ -16,6 +16,7 @@ tokio.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 base64.workspace = true
+zhconv = { version = "0.4.2", default-features = false, features = ["mediawiki-hans", "opencc-hans"] }
 
 [dev-dependencies]
 tempfile = "3"

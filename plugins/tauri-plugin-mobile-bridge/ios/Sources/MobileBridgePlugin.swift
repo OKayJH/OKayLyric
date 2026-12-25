@@ -4,6 +4,7 @@ import Foundation
 import MediaPlayer
 import Tauri
 import UIKit
+import WebKit
 
 private struct RegisterChannelArgs: Decodable {
   let handler: Channel
@@ -21,11 +22,15 @@ private struct OverlayToggleArgs: Decodable {
 private struct OverlayLyricArgs: Decodable {
   let title: String
   let artist: String
+  let prevLine: String?
   let currentLine: String
   let nextLine: String
   let translation: String
   let playing: Bool
   let state: String
+  let layout: String?
+  let opacityPct: Int?
+  let theme: String?
 }
 
 private struct RequestPermissionArgs: Decodable {
@@ -92,6 +97,70 @@ class MobileBridgePlugin: Plugin {
   private var pendingRestartWork: DispatchWorkItem?
 
   private var pipControllerBox: AnyObject?
+  private weak var attachedWebView: WKWebView?
+  private var lastRootTheme: String = "frost-light"
+  private var layoutObserversRegistered: Bool = false
+
+  @objc public override func load(webview: WKWebView) {
+    super.load(webview: webview)
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.attachedWebView = webview
+      self.configureWebViewEdgeToEdge(webview)
+      if !self.layoutObserversRegistered {
+        self.layoutObserversRegistered = true
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleLayoutRefresh),
+          name: UIDevice.orientationDidChangeNotification,
+          object: nil
+        )
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleLayoutRefresh),
+          name: UIApplication.didBecomeActiveNotification,
+          object: nil
+        )
+      }
+    }
+  }
+
+  @objc private func handleLayoutRefresh() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, let webview = self.attachedWebView else { return }
+      self.configureWebViewEdgeToEdge(webview)
+    }
+  }
+
+  /// 消除 iOS WKWebView 默认安全区自动内边距造成的底部黑条，令界面铺满刘海屏至底部指示条全屏边缘。
+  private func configureWebViewEdgeToEdge(_ webview: WKWebView) {
+    webview.scrollView.contentInsetAdjustmentBehavior = .never
+    webview.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+    webview.scrollView.bounces = false
+    webview.scrollView.isScrollEnabled = false
+    webview.isOpaque = false
+    webview.backgroundColor = .clear
+    webview.scrollView.backgroundColor = .clear
+
+    let themeBg = rootColorForTheme(lastRootTheme)
+    if #available(iOS 15.0, *) {
+      webview.underPageBackgroundColor = themeBg
+    }
+    if let rootView = self.manager.viewController?.view ?? webview.superview {
+      rootView.backgroundColor = themeBg
+      rootView.window?.backgroundColor = themeBg
+      webview.translatesAutoresizingMaskIntoConstraints = true
+      webview.frame = rootView.bounds
+      webview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    }
+  }
+
+  private func rootColorForTheme(_ theme: String) -> UIColor {
+    if theme == "frost-light" {
+      return UIColor(red: 0.957, green: 0.953, blue: 0.973, alpha: 1.0)
+    }
+    return UIColor(red: 0.11, green: 0.063, blue: 0.125, alpha: 1.0)
+  }
 
   deinit {
     pendingRestartWork?.cancel()
@@ -161,10 +230,11 @@ class MobileBridgePlugin: Plugin {
     }
 
     do {
-      // 保留 A2DP 高音质蓝牙播放通道，避免 .allowBluetooth 强制降质为通话单声道
+      // 使用 .default 保持 iPhone 主麦正常硬件增益与宽频灵敏度（避免 .measurement 关闭增益导致拾音偏弱），
+      // 并保留 .mixWithOthers 与 .allowBluetoothA2DP 避免压低外放音量或降质为通话单声道
       try session.setCategory(
         .playAndRecord,
-        mode: .measurement,
+        mode: .default,
         options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
       )
       try session.setActive(true)
@@ -248,13 +318,22 @@ class MobileBridgePlugin: Plugin {
   @objc public func updateOverlayLyric(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(OverlayLyricArgs.self)
     DispatchQueue.main.async {
+      if let nextTheme = args.theme, nextTheme != self.lastRootTheme {
+        self.lastRootTheme = nextTheme
+        if let webview = self.attachedWebView {
+          self.configureWebViewEdgeToEdge(webview)
+        }
+      }
       if #available(iOS 15.0, *) {
         self.getPipController().updateLyric(
           title: args.title,
           artist: args.artist,
+          prevLine: args.prevLine ?? "",
           currentLine: args.currentLine,
           nextLine: args.nextLine,
-          translation: args.translation
+          translation: args.translation,
+          layout: args.layout ?? "multi",
+          theme: args.theme ?? "frost-light"
         )
       }
       invoke.resolve(["ok": true] as JsonObject)
@@ -511,7 +590,7 @@ class MobileBridgePlugin: Plugin {
       )
     }
     if mediaTimer == nil {
-      let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+      let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
         self?.pollAppleMusicSessionOnMain(force: false)
       }
       RunLoop.main.add(timer, forMode: .common)

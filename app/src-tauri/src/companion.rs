@@ -269,6 +269,7 @@ impl CompanionServer {
                         let Ok((stream, peer_addr)) = accepted else {
                             continue;
                         };
+                        let _ = stream.set_nodelay(true);
                         let _ = peer_addr;
                         let rx = state_rx.clone();
                         let act_tx = action_tx.clone();
@@ -893,13 +894,22 @@ async fn handle_connection(
             let _ = &client_guard;
 
             let initial = state_rx.borrow_and_update().clone();
-            if !initial.is_empty() {
-                stream
-                    .write_all(format!("data: {initial}\n\n").as_bytes())
-                    .await?;
+            if !initial.is_empty()
+                && !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        stream.write_all(format!("data: {initial}\n\n").as_bytes()),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            {
+                return Ok(());
             }
 
-            let mut ping = tokio::time::interval(Duration::from_secs(15));
+            // 每 5 秒发送轻量 SSE 心跳并附带 5 秒写入超时，及时感知半开死连接并配合接收端超时重连
+            let mut ping = tokio::time::interval(Duration::from_secs(5));
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -908,8 +918,14 @@ async fn handle_connection(
                         }
                     }
                     _ = ping.tick() => {
-                        if stream.write_all(b": ping\n\n").await.is_err() {
-                            break;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            stream.write_all(b": ping\n\n"),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
                         }
                     }
                     changed = state_rx.changed() => {
@@ -917,13 +933,16 @@ async fn handle_connection(
                             break;
                         }
                         let payload = state_rx.borrow_and_update().clone();
-                        if !payload.is_empty()
-                            && stream
-                                .write_all(format!("data: {payload}\n\n").as_bytes())
-                                .await
-                                .is_err()
-                        {
-                            break;
+                        if !payload.is_empty() {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                stream.write_all(format!("data: {payload}\n\n").as_bytes()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                _ => break,
+                            }
                         }
                     }
                 }

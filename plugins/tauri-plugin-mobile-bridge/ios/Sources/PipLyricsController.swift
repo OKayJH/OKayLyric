@@ -6,14 +6,15 @@ import CoreVideo
 import Foundation
 import UIKit
 
-/// iOS 画中画跨应用悬浮歌词控制器（基于 AVSampleBufferDisplayLayer 实时渲染歌词帧）。
+/// iOS 画中画跨应用悬浮歌词控制器（高清晰宽幅画布 + 自动换行防截断 + 轻点返回应用）。
 @available(iOS 15.0, *)
 final class PipLyricsController: NSObject,
   AVPictureInPictureControllerDelegate,
   AVPictureInPictureSampleBufferPlaybackDelegate
 {
-  private let width = 640
-  private let height = 220
+  // 更宽高清画布比例，配合自动换行与动态字号缩放，避免长句英文和译文出现省略号截断
+  private let width = 960
+  private let height = 310
 
   private var hostView: UIView?
   private var displayLayer: AVSampleBufferDisplayLayer?
@@ -22,8 +23,12 @@ final class PipLyricsController: NSObject,
   private var isActive = false
 
   private var lastTitle = "OKayLyric"
+  private var lastPrevLine = ""
   private var lastMainLine = "等待播放音乐"
-  private var lastSubLine = ""
+  private var lastNextLine = ""
+  private var lastTranslation = ""
+  private var currentLayout = "multi"
+  private var currentTheme = "frost-light"
 
   deinit {
     pendingStartWork?.cancel()
@@ -38,6 +43,7 @@ final class PipLyricsController: NSObject,
     pendingStartWork?.cancel()
     pendingStartWork = nil
     if enabled {
+      ensurePlaybackAudioSessionForPip()
       ensureSetup(rootView: rootView)
       renderCurrentFrame()
       isActive = true
@@ -49,6 +55,20 @@ final class PipLyricsController: NSObject,
       }
       isActive = false
       return true
+    }
+  }
+
+  /// 远程同步或未开麦克风时也需激活支持后台播放的音频会话，否则系统会拒绝启动画中画。
+  private func ensurePlaybackAudioSessionForPip() {
+    let session = AVAudioSession.sharedInstance()
+    if session.category == .playAndRecord {
+      return
+    }
+    do {
+      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try session.setActive(true)
+    } catch {
+      // 忽略音频会话配置受限异常，继续尝试启动画中画
     }
   }
 
@@ -72,9 +92,12 @@ final class PipLyricsController: NSObject,
   func updateLyric(
     title: String,
     artist: String,
+    prevLine: String,
     currentLine: String,
     nextLine: String,
-    translation: String
+    translation: String,
+    layout: String,
+    theme: String
   ) {
     if !title.isEmpty && !artist.isEmpty {
       lastTitle = "\(title) - \(artist)"
@@ -83,8 +106,12 @@ final class PipLyricsController: NSObject,
     } else {
       lastTitle = "OKayLyric"
     }
+    lastPrevLine = prevLine
     lastMainLine = currentLine.isEmpty ? "等待播放音乐" : currentLine
-    lastSubLine = translation.isEmpty ? nextLine : translation
+    lastNextLine = nextLine
+    lastTranslation = translation
+    currentLayout = layout
+    currentTheme = theme
 
     if isActive || (pipController?.isPictureInPictureActive ?? false) {
       renderCurrentFrame()
@@ -118,6 +145,8 @@ final class PipLyricsController: NSObject,
     let controller = AVPictureInPictureController(contentSource: source)
     controller.delegate = self
     controller.canStartPictureInPictureAutomaticallyFromInline = true
+    // 隐藏无关的快进/快退按钮，轻点画中画时直接凸显系统返回应用（右上角展开）与关闭入口
+    controller.requiresLinearPlayback = true
 
     self.hostView = container
     self.displayLayer = layer
@@ -197,11 +226,16 @@ final class PipLyricsController: NSObject,
     UIGraphicsPushContext(ctx)
     defer { UIGraphicsPopContext() }
 
-    let rect = CGRect(x: 0, y: 0, width: width, height: height)
-    let gradientColors = [
-      UIColor(red: 0.14, green: 0.08, blue: 0.18, alpha: 1.0).cgColor,
-      UIColor(red: 0.08, green: 0.06, blue: 0.13, alpha: 1.0).cgColor,
-    ]
+    let isLight = currentTheme == "frost-light"
+    let gradientColors = isLight
+      ? [
+        UIColor(red: 0.975, green: 0.97, blue: 0.99, alpha: 1.0).cgColor,
+        UIColor(red: 0.935, green: 0.925, blue: 0.965, alpha: 1.0).cgColor,
+      ]
+      : [
+        UIColor(red: 0.16, green: 0.09, blue: 0.21, alpha: 1.0).cgColor,
+        UIColor(red: 0.09, green: 0.06, blue: 0.14, alpha: 1.0).cgColor,
+      ]
     if let gradient = CGGradient(
       colorsSpace: colorSpace,
       colors: gradientColors as CFArray,
@@ -215,47 +249,179 @@ final class PipLyricsController: NSObject,
       )
     }
 
-    let centerStyle = NSMutableParagraphStyle()
-    centerStyle.alignment = .center
-    centerStyle.lineBreakMode = .byTruncatingTail
+    let inkPrimary = isLight ? UIColor(red: 0.086, green: 0.078, blue: 0.114, alpha: 1.0) : UIColor.white
+    let inkSecondary = isLight
+      ? UIColor(red: 0.086, green: 0.078, blue: 0.114, alpha: 0.68)
+      : UIColor(white: 1.0, alpha: 0.74)
+    let inkMuted = isLight
+      ? UIColor(red: 0.086, green: 0.078, blue: 0.114, alpha: 0.42)
+      : UIColor(white: 1.0, alpha: 0.44)
 
+    let singleLineStyle = NSMutableParagraphStyle()
+    singleLineStyle.alignment = .center
+    singleLineStyle.lineBreakMode = .byTruncatingTail
+
+    let padX: CGFloat = 34
+    let contentW = CGFloat(width) - padX * 2
+
+    // 顶部曲目标题
     let headerAttrs: [NSAttributedString.Key: Any] = [
-      .font: UIFont.systemFont(ofSize: 20, weight: .medium),
-      .foregroundColor: UIColor(white: 1.0, alpha: 0.62),
-      .paragraphStyle: centerStyle,
+      .font: UIFont.systemFont(ofSize: 22, weight: .semibold),
+      .foregroundColor: inkMuted,
+      .paragraphStyle: singleLineStyle,
     ]
     (lastTitle as NSString).draw(
-      in: CGRect(x: 28, y: 20, width: width - 56, height: 28),
+      in: CGRect(x: padX, y: 18, width: contentW, height: 30),
       withAttributes: headerAttrs
     )
 
-    let mainStyle = NSMutableParagraphStyle()
-    mainStyle.alignment = .center
-    mainStyle.lineBreakMode = .byTruncatingTail
-    let mainAttrs: [NSAttributedString.Key: Any] = [
-      .font: UIFont.systemFont(ofSize: 34, weight: .bold),
-      .foregroundColor: UIColor.white,
-      .paragraphStyle: mainStyle,
-    ]
-    (lastMainLine as NSString).draw(
-      in: CGRect(x: 24, y: 66, width: width - 48, height: 84),
-      withAttributes: mainAttrs
-    )
-
-    if !lastSubLine.isEmpty {
-      let subAttrs: [NSAttributedString.Key: Any] = [
-        .font: UIFont.systemFont(ofSize: 22, weight: .regular),
-        .foregroundColor: UIColor(white: 1.0, alpha: 0.72),
-        .paragraphStyle: centerStyle,
-      ]
-      (lastSubLine as NSString).draw(
-        in: CGRect(x: 28, y: 158, width: width - 56, height: 34),
-        withAttributes: subAttrs
+    if currentLayout == "single" {
+      drawAutoFitWrappedText(
+        lastMainLine,
+        in: CGRect(x: padX, y: 66, width: contentW, height: 220),
+        maxFontSize: 46,
+        minFontSize: 26,
+        weight: .bold,
+        color: inkPrimary
       )
+    } else if currentLayout == "compact" {
+      let secondary = lastTranslation.isEmpty ? lastNextLine : lastTranslation
+      if secondary.isEmpty {
+        drawAutoFitWrappedText(
+          lastMainLine,
+          in: CGRect(x: padX, y: 68, width: contentW, height: 210),
+          maxFontSize: 44,
+          minFontSize: 26,
+          weight: .bold,
+          color: inkPrimary
+        )
+      } else {
+        drawAutoFitWrappedText(
+          lastMainLine,
+          in: CGRect(x: padX, y: 62, width: contentW, height: 132),
+          maxFontSize: 40,
+          minFontSize: 24,
+          weight: .bold,
+          color: inkPrimary
+        )
+        drawAutoFitWrappedText(
+          secondary,
+          in: CGRect(x: padX, y: 202, width: contentW, height: 88),
+          maxFontSize: 28,
+          minFontSize: 20,
+          weight: .medium,
+          color: inkSecondary
+        )
+      }
+    } else {
+      // 多行模式：上一句（弱化）+ 当前句（自动换行完整显示）+ 译文或下一句
+      if !lastPrevLine.isEmpty {
+        let prevAttrs: [NSAttributedString.Key: Any] = [
+          .font: UIFont.systemFont(ofSize: 21, weight: .medium),
+          .foregroundColor: inkMuted,
+          .paragraphStyle: singleLineStyle,
+        ]
+        (lastPrevLine as NSString).draw(
+          in: CGRect(x: padX, y: 54, width: contentW, height: 28),
+          withAttributes: prevAttrs
+        )
+      }
+
+      let mainTop: CGFloat = lastPrevLine.isEmpty ? 64 : 88
+      let hasTrans = !lastTranslation.isEmpty
+      let hasNext = !lastNextLine.isEmpty
+      let mainHeight: CGFloat = (hasTrans && hasNext) ? 104 : 122
+
+      drawAutoFitWrappedText(
+        lastMainLine,
+        in: CGRect(x: padX, y: mainTop, width: contentW, height: mainHeight),
+        maxFontSize: 38,
+        minFontSize: 23,
+        weight: .bold,
+        color: inkPrimary
+      )
+
+      if hasTrans {
+        let transTop = mainTop + mainHeight + 4
+        let transHeight: CGFloat = hasNext ? 54 : 84
+        drawAutoFitWrappedText(
+          lastTranslation,
+          in: CGRect(x: padX, y: transTop, width: contentW, height: transHeight),
+          maxFontSize: 25,
+          minFontSize: 19,
+          weight: .medium,
+          color: inkSecondary
+        )
+      }
+
+      if hasNext {
+        let nextY: CGFloat = hasTrans ? 268 : (mainTop + mainHeight + 12)
+        let nextAttrs: [NSAttributedString.Key: Any] = [
+          .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+          .foregroundColor: hasTrans ? inkMuted : inkSecondary,
+          .paragraphStyle: singleLineStyle,
+        ]
+        (lastNextLine as NSString).draw(
+          in: CGRect(x: padX, y: nextY, width: contentW, height: 30),
+          withAttributes: nextAttrs
+        )
+      }
     }
 
-    let _ = rect
     return buffer
+  }
+
+  /// 根据矩形区域自动换行并自适应缩放字号，垂直居中绘制完整歌词，彻底消除长句被 `...` 截断的问题。
+  private func drawAutoFitWrappedText(
+    _ text: String,
+    in box: CGRect,
+    maxFontSize: CGFloat,
+    minFontSize: CGFloat,
+    weight: UIFont.Weight,
+    color: UIColor
+  ) {
+    let style = NSMutableParagraphStyle()
+    style.alignment = .center
+    style.lineBreakMode = .byWordWrapping
+    style.lineSpacing = 3
+
+    var chosenSize = maxFontSize
+    var chosenRect = CGRect.zero
+    let nsText = text as NSString
+    let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+
+    while chosenSize >= minFontSize {
+      let attrs: [NSAttributedString.Key: Any] = [
+        .font: UIFont.systemFont(ofSize: chosenSize, weight: weight),
+        .paragraphStyle: style,
+      ]
+      let measured = nsText.boundingRect(
+        with: CGSize(width: box.width, height: .greatestFiniteMagnitude),
+        options: options,
+        attributes: attrs,
+        context: nil
+      )
+      chosenRect = measured
+      if measured.height <= box.height {
+        break
+      }
+      chosenSize -= 2
+    }
+
+    let finalAttrs: [NSAttributedString.Key: Any] = [
+      .font: UIFont.systemFont(ofSize: max(minFontSize, chosenSize), weight: weight),
+      .foregroundColor: color,
+      .paragraphStyle: style,
+    ]
+    let drawHeight = min(box.height, ceil(chosenRect.height))
+    let yOffset = box.minY + max(0, (box.height - drawHeight) / 2)
+    let drawRect = CGRect(x: box.minX, y: yOffset, width: box.width, height: drawHeight)
+    nsText.draw(
+      with: drawRect,
+      options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
+      attributes: finalAttrs,
+      context: nil
+    )
   }
 
   private func wrapSampleBuffer(pixelBuffer: CVPixelBuffer) -> CMSampleBuffer? {
@@ -325,6 +491,14 @@ final class PipLyricsController: NSObject,
     completion completionHandler: @escaping () -> Void
   ) {
     completionHandler()
+  }
+
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+  ) {
+    // 轻点画中画返回应用入口时直接恢复 OKayLyric 主界面
+    completionHandler(true)
   }
 
   func pictureInPictureController(

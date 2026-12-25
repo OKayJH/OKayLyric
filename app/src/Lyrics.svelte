@@ -7,7 +7,9 @@
     layout = "multi",
     fontSize = 26,
     showTranslation = true,
-    theme = "ambient",
+    theme = "frost-light",
+    transparent = false,
+    mobile = false,
   } = $props();
 
   let viewport = $state();
@@ -125,6 +127,8 @@
     isSingle && "single",
     theme === "frost-light" && "light",
     theme === "minimal" && "minimal",
+    transparent && "pure-transparent",
+    mobile && "mobile",
   ]}
   style="--fs:{fontSize}px"
   bind:this={viewport}
@@ -252,16 +256,49 @@
     filter: none;
   }
 
-  .minimal .main-text {
+  .minimal .main-text,
+  .pure-transparent .main-text {
     text-shadow:
       0 2px 10px rgba(0, 0, 0, 0.78),
       0 0 2px rgba(0, 0, 0, 0.92);
   }
 
-  .minimal .trans-text {
+  .minimal .line.on .main-text.has-words,
+  .pure-transparent .line.on .main-text.has-words {
+    filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.92))
+      drop-shadow(0 0 2px rgba(0, 0, 0, 0.95));
+  }
+
+  .minimal .trans-text,
+  .pure-transparent .trans-text {
     text-shadow:
       0 1px 8px rgba(0, 0, 0, 0.75),
       0 0 2px rgba(0, 0, 0, 0.88);
+  }
+
+  .pure-transparent.light .main-text {
+    color: #ffffff;
+    text-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.84),
+      0 0 3px rgba(0, 0, 0, 0.96);
+  }
+
+  .pure-transparent.light .trans-text {
+    color: rgba(255, 255, 255, 0.86);
+    text-shadow:
+      0 1px 8px rgba(0, 0, 0, 0.82),
+      0 0 2px rgba(0, 0, 0, 0.94);
+  }
+
+  .pure-transparent.light .word {
+    background-image: linear-gradient(
+      90deg,
+      #ffffff 0%,
+      #ffffff var(--w, 0%),
+      rgba(255, 255, 255, 0.45) var(--w, 0%),
+      rgba(255, 255, 255, 0.45) 100%
+    );
+    filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.9));
   }
 
   .trans-text {
@@ -333,6 +370,36 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* 手机竖屏单行/双行布局自动换行显示完整歌词，避免被裁切省略 */
+  .mobile.compact .main-text,
+  .mobile.compact .trans-text,
+  .mobile.single .main-text,
+  .mobile.single .trans-text {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+
+  .mobile.compact .main-text {
+    font-size: clamp(20px, calc(var(--fs, 26px) * 0.96), 30px);
+    line-height: 1.3;
+  }
+
+  .mobile.compact .trans-text {
+    font-size: calc(var(--fs, 26px) * 0.54);
+  }
+
+  .mobile.single .main-text {
+    font-size: clamp(22px, calc(var(--fs, 26px) * 1.05), 34px);
+    line-height: 1.32;
+  }
+
+  .mobile.single .trans-text {
+    font-size: calc(var(--fs, 26px) * 0.56);
+    margin-top: 6px;
   }
 
   .gaprow {

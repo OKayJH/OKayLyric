@@ -7,11 +7,16 @@ pub mod netease;
 pub mod normalize;
 pub mod service;
 pub mod store;
+pub mod translate;
+pub mod zh;
 
 use async_trait::async_trait;
 
 pub use kugou::{decode_kugou_lrc_base64, rank_kugou_songs, KugouProvider, KugouSong};
-pub use lrc::{line_at, line_word_progress, merge_translation, parse_lrc, parse_yrc, LyricLine, LyricWord, Lyrics};
+pub use lrc::{
+    line_at, line_word_progress, merge_translation, merge_translations_from_donor, parse_lrc,
+    parse_yrc, propagate_repeated_line_translations, LyricLine, LyricWord, Lyrics,
+};
 pub use lrclib::{select_best_record, LrclibProvider, LrclibRecord};
 pub use netease::{rank_netease_songs, select_best_netease_song, NeteaseProvider, NeteaseSong};
 pub use normalize::{
@@ -21,6 +26,10 @@ pub use normalize::{
 };
 pub use service::MultiSourceLyricsService;
 pub use store::{CacheLookup, DeviceOffsetRecord, HistoryItem, LocalStore, NewHistoryEntry};
+pub use translate::{
+    fill_missing_translations, needs_foreign_translation, LyricsTranslator, OnlineLyricsTranslator,
+};
+pub use zh::{normalize_lyrics_to_simplified, to_simplified_chinese};
 
 #[derive(Clone, Debug)]
 pub struct TrackQuery {

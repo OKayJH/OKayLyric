@@ -126,8 +126,8 @@ fn should_push_now(last: Option<&LastPushed>, payload: &SharedStatePayload, now:
     } else if prev.position_secs.is_some() != payload.snap.position_secs.is_some() {
         return true;
     }
-    // 播放中每 5 秒同步一次时间轴，待机时每 50 秒保活一次
-    let interval = if payload.snap.rate > 0.0 { 5.0 } else { 50.0 };
+    // 播放中每 5 秒同步一次时间轴，待机或暂停时每 12 秒保活一次，防止跨端接收流超时假断
+    let interval = if payload.snap.rate > 0.0 { 5.0 } else { 12.0 };
     elapsed >= interval
 }
 
@@ -142,6 +142,7 @@ impl RelayHost {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
+            .tcp_keepalive(Duration::from_secs(10))
             .timeout(Duration::from_secs(25))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

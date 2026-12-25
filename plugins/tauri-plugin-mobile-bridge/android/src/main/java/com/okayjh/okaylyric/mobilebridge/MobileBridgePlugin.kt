@@ -58,11 +58,15 @@ class OverlayToggleArgs {
 class OverlayLyricArgs {
     var title: String = ""
     var artist: String = ""
+    var prevLine: String = ""
     var currentLine: String = ""
     var nextLine: String = ""
     var translation: String = ""
     var playing: Boolean = false
     var state: String = "idle"
+    var layout: String = "multi"
+    var opacityPct: Int = 88
+    var theme: String = "frost-light"
 }
 
 @InvokeArg
@@ -256,9 +260,13 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             overlay.updateLyric(
                 args.title,
                 args.artist,
+                args.prevLine,
                 args.currentLine,
                 args.nextLine,
-                args.translation
+                args.translation,
+                args.layout,
+                args.opacityPct,
+                args.theme
             )
             invoke.resolve(JSObject().apply { put("ok", true) })
         }

@@ -70,8 +70,8 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
-        // 相对骤降采用迟滞门限（进入 -8.9 dB，退出 -6.9 dB），防止环境底噪轻微波动打断停播窗口
-        let dip_ratio = if self.in_dip { 0.45 } else { 0.36 };
+        // 相对骤降采用迟滞门限（进入 -8.0 dB，退出 -6.4 dB），兼顾灵敏停播捕捉与环境底噪波动抑制
+        let dip_ratio = if self.in_dip { 0.48 } else { 0.40 };
         let dip = is_active
             && self.slow_ready
             && self.slow_rms > rms_threshold * 4.0

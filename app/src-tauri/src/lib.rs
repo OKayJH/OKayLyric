@@ -45,6 +45,8 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 #[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(desktop)]
+use tauri::window::{Effect, EffectsBuilder};
+#[cfg(desktop)]
 use tauri::{LogicalSize, PhysicalPosition, PhysicalSize, WebviewWindow};
 #[cfg(desktop)]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -629,6 +631,27 @@ fn apply_click_through(app: &AppHandle, state: &Arc<AppState>, locked: bool) -> 
 }
 
 #[cfg(desktop)]
+fn apply_desktop_backdrop(app: &AppHandle, state: &AppState) {
+    let Some(w) = main_window(app) else {
+        return;
+    };
+    let modal_open = *state.modal_expanded.lock().unwrap();
+    let (opacity, theme) = {
+        let s = state.settings.lock().unwrap();
+        (s.opacity, s.theme)
+    };
+    // 纯透明模式或极简主题（弹窗关闭时）须撤销 Windows Mica 与窗口阴影，否则背景仍会残留不透明底板
+    let pure_transparent = !modal_open && (opacity <= 0.01 || theme == ThemeMode::Minimal);
+    if pure_transparent {
+        let _ = w.set_effects(None);
+        let _ = w.set_shadow(false);
+    } else {
+        let _ = w.set_effects(EffectsBuilder::new().effect(Effect::Mica).build());
+        let _ = w.set_shadow(true);
+    }
+}
+
+#[cfg(desktop)]
 fn apply_always_on_top(app: &AppHandle, state: &AppState, pinned: bool) -> Result<(), String> {
     if let Some(w) = main_window(app) {
         w.set_always_on_top(pinned).map_err(|e| e.to_string())?;
@@ -1106,10 +1129,31 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
 }
 
 #[cfg(mobile)]
+fn layout_wire_name(layout: LayoutMode) -> String {
+    match layout {
+        LayoutMode::Single => "single".to_string(),
+        LayoutMode::Compact => "compact".to_string(),
+        LayoutMode::Multi => "multi".to_string(),
+    }
+}
+
+#[cfg(mobile)]
+fn theme_wire_name(theme: ThemeMode) -> String {
+    match theme {
+        ThemeMode::Ambient => "ambient".to_string(),
+        ThemeMode::FrostLight => "frost-light".to_string(),
+        ThemeMode::Minimal => "minimal".to_string(),
+    }
+}
+
+#[cfg(mobile)]
 fn compute_overlay_payload(
     snap: &EngineSnapshot,
     at_pos: f64,
     show_translation: bool,
+    layout: LayoutMode,
+    opacity: f32,
+    theme: ThemeMode,
 ) -> OverlayLyricPayload {
     let title = snap
         .track
@@ -1123,12 +1167,20 @@ fn compute_overlay_payload(
         .unwrap_or_default();
     let playing = !snap.monitoring_paused && !snap.playback_paused && snap.rate > 0.0;
     let state_label = format!("{:?}", snap.state).to_lowercase();
+    let layout_str = layout_wire_name(layout);
+    let opacity_pct = (opacity.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let theme_str = theme_wire_name(theme);
 
     if let Some(lyrics) = snap.lyrics.as_ref() {
         let lines = &lyrics.synced;
         if !lines.is_empty() {
             let idx = lines.partition_point(|line| line.time <= at_pos);
             let active = idx.saturating_sub(1);
+            let prev_line = if idx > 1 {
+                lines[active - 1].text.clone()
+            } else {
+                String::new()
+            };
             let current_line = if idx > 0 {
                 lines[active].text.clone()
             } else {
@@ -1147,11 +1199,15 @@ fn compute_overlay_payload(
             return OverlayLyricPayload {
                 title,
                 artist,
+                prev_line,
                 current_line,
                 next_line,
                 translation,
                 playing,
                 state: state_label,
+                layout: layout_str,
+                opacity_pct,
+                theme: theme_str,
             };
         }
     }
@@ -1167,11 +1223,15 @@ fn compute_overlay_payload(
     OverlayLyricPayload {
         title,
         artist,
+        prev_line: String::new(),
         current_line,
         next_line: String::new(),
         translation: String::new(),
         playing,
         state: state_label,
+        layout: layout_str,
+        opacity_pct,
+        theme: theme_str,
     }
 }
 
@@ -1348,6 +1408,22 @@ fn set_theme(
 ) -> Result<(), String> {
     state.settings.lock().unwrap().theme = theme;
     state.save_settings();
+    #[cfg(desktop)]
+    apply_desktop_backdrop(&app, &state);
+    #[cfg(mobile)]
+    {
+        let (show_trans, layout, opacity) = {
+            let s = state.settings.lock().unwrap();
+            (s.show_translation, s.layout, s.opacity)
+        };
+        let (snap, _) = state.effective_snapshot_and_palette();
+        let pos = snap.position_secs.unwrap_or(0.0).max(0.0);
+        let payload = compute_overlay_payload(&snap, pos, show_trans, layout, opacity, theme);
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = app_c.mobile_bridge().update_overlay_lyric(&payload).await;
+        });
+    }
     push_state(&app, &state);
     Ok(())
 }
@@ -1364,9 +1440,11 @@ fn set_appearance(
         let mut s = state.settings.lock().unwrap();
         s.font_family = font_family;
         s.font_size = font_size.clamp(16, 44);
-        s.opacity = opacity.clamp(0.25, 1.0);
+        s.opacity = opacity.clamp(0.0, 1.0);
     }
     state.save_settings();
+    #[cfg(desktop)]
+    apply_desktop_backdrop(&app, &state);
     push_state(&app, &state);
     Ok(())
 }
@@ -1375,18 +1453,28 @@ fn set_appearance(
 async fn set_lyrics_options(
     show_translation: bool,
     chinese_lyrics_enabled: bool,
+    auto_translate_missing: Option<bool>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    {
+    let auto_translate_active = {
         let mut s = state.settings.lock().unwrap();
         s.show_translation = show_translation;
         s.chinese_lyrics_enabled = chinese_lyrics_enabled;
-    }
+        if let Some(v) = auto_translate_missing {
+            s.auto_translate_missing = v;
+        }
+        s.show_translation && s.auto_translate_missing
+    };
     state.save_settings();
     state
         .cmd
         .send(EngineCommand::SetChineseLyricsEnabled(chinese_lyrics_enabled))
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .cmd
+        .send(EngineCommand::SetAutoTranslateEnabled(auto_translate_active))
         .await
         .map_err(|e| e.to_string())?;
     push_state(&app, &state);
@@ -1518,6 +1606,7 @@ fn set_modal_expanded(
                 apply_layout_geometry(&w, &s, s.layout);
             }
         }
+        apply_desktop_backdrop(&app, &state);
     }
     #[cfg(mobile)]
     {
@@ -2027,9 +2116,10 @@ pub fn run() {
         #[cfg(mobile)]
         let initial_devices = Vec::new();
 
-        let lyrics_service = Arc::new(MultiSourceLyricsService::new(
+        let lyrics_service = Arc::new(MultiSourceLyricsService::new_with_options(
             Some(store.clone()),
             settings.chinese_lyrics_enabled,
+            settings.show_translation && settings.auto_translate_missing,
         ));
 
         let recognizers = RecognizerChain {
@@ -2258,9 +2348,15 @@ pub fn run() {
                         }
                         _ = ticker.tick() => {}
                     }
-                    let (overlay_on, show_trans) = {
+                    let (overlay_on, show_trans, layout, opacity, theme) = {
                         let s = st_ov.settings.lock().unwrap();
-                        (s.mobile_overlay_enabled, s.show_translation)
+                        (
+                            s.mobile_overlay_enabled,
+                            s.show_translation,
+                            s.layout,
+                            s.opacity,
+                            s.theme,
+                        )
                     };
                     if !overlay_on {
                         continue;
@@ -2272,7 +2368,14 @@ pub fn run() {
                         snap.position_secs.unwrap_or(0.0)
                             + snap.rate * local_anchor_at.elapsed().as_secs_f64()
                     };
-                    let payload = compute_overlay_payload(&snap, pos.max(0.0), show_trans);
+                    let payload = compute_overlay_payload(
+                        &snap,
+                        pos.max(0.0),
+                        show_trans,
+                        layout,
+                        opacity,
+                        theme,
+                    );
                     if payload != last_sent {
                         if app_ov
                             .mobile_bridge()
@@ -2340,6 +2443,7 @@ pub fn run() {
             if let Some(w) = main_window(app.handle()) {
                 let _ = w.set_always_on_top(settings.always_on_top);
                 apply_layout_geometry(&w, &settings, settings.layout);
+                apply_desktop_backdrop(app.handle(), &state);
                 if settings.click_through {
                     let _ = w.set_ignore_cursor_events(true);
                 }

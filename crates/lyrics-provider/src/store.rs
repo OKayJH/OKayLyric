@@ -122,7 +122,7 @@ impl LocalStore {
 
     pub fn track_cache_key(query: &TrackQuery) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"v2|");
+        hasher.update(b"v3|");
         hasher.update(normalize_text(&query.artist).as_bytes());
         hasher.update(b"|");
         hasher.update(normalize_text(&query.title).as_bytes());

@@ -209,6 +209,11 @@ struct RelayPollResp {
     state: Option<SharedStatePayload>,
 }
 
+const SSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const LAN_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const RECONNECT_BACKOFF: Duration = Duration::from_millis(1600);
+
 pub struct PeerClient {
     lan_http: reqwest::Client,
     relay_http: reqwest::Client,
@@ -216,19 +221,24 @@ pub struct PeerClient {
     latest: Arc<Mutex<Option<RemoteFrame>>>,
     target: Arc<Mutex<Option<PeerTarget>>>,
     stop_tx: Option<watch::Sender<bool>>,
+    lan_idle_timeout: Duration,
+    relay_idle_timeout: Duration,
+    reconnect_backoff: Duration,
 }
 
 impl PeerClient {
     pub fn new() -> Self {
-        // 局域网直连明确绕过系统代理，避免代理软件劫持内网 IP 请求
+        // 局域网直连明确绕过系统代理并开启 TCP 保活，避免代理劫持或半开连接卡死
         let lan_http = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        // 跨网段中转走公网 HTTPS，保留系统代理配置
+        // 跨网段中转走公网 HTTPS，保留系统代理配置并开启 TCP 保活
         let relay_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
+            .tcp_keepalive(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -238,7 +248,19 @@ impl PeerClient {
             latest: Arc::new(Mutex::new(None)),
             target: Arc::new(Mutex::new(None)),
             stop_tx: None,
+            lan_idle_timeout: LAN_SSE_IDLE_TIMEOUT,
+            relay_idle_timeout: RELAY_SSE_IDLE_TIMEOUT,
+            reconnect_backoff: RECONNECT_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeouts(lan_idle: Duration, relay_idle: Duration, backoff: Duration) -> Self {
+        let mut c = Self::new();
+        c.lan_idle_timeout = lan_idle;
+        c.relay_idle_timeout = relay_idle;
+        c.reconnect_backoff = backoff;
+        c
     }
 
     pub fn status_handle(&self) -> Arc<Mutex<RemoteSyncStatus>> {
@@ -296,6 +318,8 @@ impl PeerClient {
         match target.channel {
             PeerChannel::Lan => {
                 let http = self.lan_http.clone();
+                let idle_timeout = self.lan_idle_timeout;
+                let backoff = self.reconnect_backoff;
                 spawn_background(run_lan_loop(
                     http,
                     target,
@@ -303,10 +327,14 @@ impl PeerClient {
                     latest_shared,
                     stop_rx,
                     on_update,
+                    idle_timeout,
+                    backoff,
                 ));
             }
             PeerChannel::Relay => {
                 let http = self.relay_http.clone();
+                let idle_timeout = self.relay_idle_timeout;
+                let backoff = self.reconnect_backoff;
                 spawn_background(run_relay_loop(
                     http,
                     target,
@@ -314,6 +342,8 @@ impl PeerClient {
                     latest_shared,
                     stop_rx,
                     on_update,
+                    idle_timeout,
+                    backoff,
                 ));
             }
         }
@@ -339,6 +369,7 @@ impl PeerClient {
                     .post(&url)
                     .header("X-Pairing-Token", &target.token)
                     .json(&body)
+                    .timeout(Duration::from_secs(6))
                     .send()
                     .await
                     .map_err(|err| format!("发送远程控制指令失败: {err}"))?;
@@ -390,6 +421,7 @@ fn apply_received_payload(
     on_update();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_lan_loop(
     http: reqwest::Client,
     target: PeerTarget,
@@ -397,13 +429,15 @@ async fn run_lan_loop(
     latest_shared: Arc<Mutex<Option<RemoteFrame>>>,
     mut stop_rx: watch::Receiver<bool>,
     on_update: Arc<dyn Fn() + Send + Sync>,
+    idle_timeout: Duration,
+    reconnect_backoff: Duration,
 ) {
     let sse_url = format!("{}/events?token={}", target.base_url, target.token);
     loop {
         if *stop_rx.borrow() {
             break;
         }
-        let connect_fut = http.get(&sse_url).send();
+        let connect_fut = tokio::time::timeout(SSE_HANDSHAKE_TIMEOUT, http.get(&sse_url).send());
         let resp_res = tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() {
@@ -415,7 +449,7 @@ async fn run_lan_loop(
         };
 
         match resp_res {
-            Ok(mut resp) => {
+            Ok(Ok(mut resp)) => {
                 if resp.status() == reqwest::StatusCode::FORBIDDEN {
                     {
                         let mut st = status_shared.lock().unwrap();
@@ -450,10 +484,10 @@ async fn run_lan_loop(
                                 }
                                 continue;
                             }
-                            chunk = resp.chunk() => chunk,
+                            chunk = tokio::time::timeout(idle_timeout, resp.chunk()) => chunk,
                         };
                         match next_chunk {
-                            Ok(Some(bytes)) => {
+                            Ok(Ok(Some(bytes))) => {
                                 raw_buf.extend_from_slice(&bytes);
                                 while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                                     let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
@@ -473,7 +507,10 @@ async fn run_lan_loop(
                                     }
                                 }
                             }
-                            Ok(None) | Err(_) => break,
+                            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+                                // 对端关闭、传输错误或超过静默心跳窗口（半开断流）-> 立即断开并重连刷新最新曲目
+                                break;
+                            }
                         }
                     }
                     if !*stop_rx.borrow() {
@@ -486,7 +523,7 @@ async fn run_lan_loop(
                     }
                 }
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 {
                     let mut st = status_shared.lock().unwrap();
                     st.connected = false;
@@ -502,11 +539,12 @@ async fn run_lan_loop(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(2400)) => {}
+            _ = tokio::time::sleep(reconnect_backoff) => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay_loop(
     http: reqwest::Client,
     target: PeerTarget,
@@ -514,6 +552,8 @@ async fn run_relay_loop(
     latest_shared: Arc<Mutex<Option<RemoteFrame>>>,
     mut stop_rx: watch::Receiver<bool>,
     on_update: Arc<dyn Fn() + Send + Sync>,
+    idle_timeout: Duration,
+    reconnect_backoff: Duration,
 ) {
     let sse_url = format!("{}/room/{}/events", target.base_url, target.token);
     let viewer_id = format!("app-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -526,7 +566,7 @@ async fn run_relay_loop(
         }
 
         if !use_poll {
-            let connect_fut = http.get(&sse_url).send();
+            let connect_fut = tokio::time::timeout(SSE_HANDSHAKE_TIMEOUT, http.get(&sse_url).send());
             let resp_res = tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -538,7 +578,7 @@ async fn run_relay_loop(
             };
 
             match resp_res {
-                Ok(mut resp) => {
+                Ok(Ok(mut resp)) => {
                     if resp.status() == reqwest::StatusCode::NOT_FOUND
                         || resp.status() == reqwest::StatusCode::GONE
                     {
@@ -563,6 +603,7 @@ async fn run_relay_loop(
                     }
                     if !resp.status().is_success() {
                         use_poll = true;
+                        last_seq = 0;
                         continue;
                     }
 
@@ -576,6 +617,7 @@ async fn run_relay_loop(
                     let mut raw_buf: Vec<u8> = Vec::new();
                     let mut closed_by_host = false;
                     let mut got_any_event = false;
+                    let mut stalled = false;
                     loop {
                         let next_chunk = tokio::select! {
                             _ = stop_rx.changed() => {
@@ -584,10 +626,10 @@ async fn run_relay_loop(
                                 }
                                 continue;
                             }
-                            chunk = resp.chunk() => chunk,
+                            chunk = tokio::time::timeout(idle_timeout, resp.chunk()) => chunk,
                         };
                         match next_chunk {
-                            Ok(Some(bytes)) => {
+                            Ok(Ok(Some(bytes))) => {
                                 raw_buf.extend_from_slice(&bytes);
                                 while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                                     let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
@@ -615,7 +657,12 @@ async fn run_relay_loop(
                                     break;
                                 }
                             }
-                            Ok(None) | Err(_) => break,
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Err(_) => {
+                                // 公网代理或移动网络静默中断 SSE 后立即切入可靠长轮询并全量拉新
+                                stalled = true;
+                                break;
+                            }
                         }
                     }
 
@@ -629,12 +676,15 @@ async fn run_relay_loop(
                         let _ = stop_rx.changed().await;
                         break;
                     }
-                    if !got_any_event {
+                    if !got_any_event || stalled {
                         use_poll = true;
+                        last_seq = 0;
+                        continue;
                     }
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     use_poll = true;
+                    last_seq = 0;
                 }
             }
         }
@@ -708,6 +758,7 @@ async fn run_relay_loop(
                             }
                         }
                     }
+                    last_seq = 0;
                     {
                         let mut st = status_shared.lock().unwrap();
                         st.connected = false;
@@ -716,6 +767,7 @@ async fn run_relay_loop(
                     on_update();
                 }
                 Err(_) => {
+                    last_seq = 0;
                     {
                         let mut st = status_shared.lock().unwrap();
                         st.connected = false;
@@ -732,7 +784,7 @@ async fn run_relay_loop(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(2400)) => {}
+            _ = tokio::time::sleep(reconnect_backoff) => {}
         }
     }
 }
@@ -892,5 +944,120 @@ mod tests {
         assert!(!client.status().active);
         drop(state_tx);
         host.stop();
+    }
+
+    #[tokio::test]
+    async fn lan_client_recovers_from_half_open_stalled_sse_and_receives_new_song() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let make_payload = |title: &str, rev: u64| {
+            serde_json::to_string(&SharedStatePayload {
+                snap: EngineSnapshot {
+                    state: EngineState::Synced,
+                    mode: CaptureMode::Microphone,
+                    monitoring_paused: false,
+                    playback_paused: false,
+                    track: Some(Track {
+                        title: title.to_string(),
+                        artist: "测试歌手".to_string(),
+                        album: None,
+                        duration_secs: Some(210.0),
+                        isrc: None,
+                        cover_url: None,
+                        provider: "shazam".to_string(),
+                        provider_track_id: None,
+                    }),
+                    lyrics: None,
+                    lyrics_loading: false,
+                    position_secs: Some(15.0),
+                    rate: 1.0,
+                    level: 0.2,
+                    manual_offset_ms: 0,
+                    output_latency_ms: 0,
+                    active_device_id: "mobile-mic".to_string(),
+                    active_device_name: "iPhone 麦克风".to_string(),
+                    is_bluetooth: false,
+                    last_rtt_ms: Some(100),
+                    not_found_hint: false,
+                    notice: None,
+                    content_rev: rev,
+                },
+                palette: None,
+                device_name: "iPhone".to_string(),
+                platform_kind: "ios".to_string(),
+            })
+            .unwrap()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+        let p1 = make_payload("旧歌卡顿前", 1);
+        let p2 = make_payload("重连后新歌", 5);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let body = if idx == 0 { p1.clone() } else { p2.clone() };
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\ndata: {body}\n\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    // 首条连接刻意保持打开但不再发任何字节（模拟 iPhone 锁屏或切后台造成的半开死连接）
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                });
+            }
+        });
+
+        let mut client = PeerClient::with_timeouts(
+            Duration::from_millis(220),
+            Duration::from_millis(220),
+            Duration::from_millis(60),
+        );
+        let notified = Arc::new(tokio::sync::Notify::new());
+        let n_cb = notified.clone();
+        client.connect(
+            PeerTarget {
+                channel: PeerChannel::Lan,
+                base_url: format!("http://{addr}"),
+                token: "123456".to_string(),
+                display_name: "iPhone".to_string(),
+                platform: "ios".to_string(),
+            },
+            Arc::new(move || n_cb.notify_one()),
+        );
+
+        let mut saw_first = false;
+        let mut saw_second = false;
+        for _ in 0..30 {
+            if let Some(frame) = client.latest_handle().lock().unwrap().as_ref() {
+                let title = frame.payload.snap.track.as_ref().map(|t| t.title.as_str());
+                if title == Some("旧歌卡顿前") {
+                    saw_first = true;
+                } else if title == Some("重连后新歌") {
+                    saw_second = true;
+                    break;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(120), notified.notified()).await;
+        }
+        assert!(saw_first, "首次连接应先收到旧歌快照");
+        assert!(
+            saw_second,
+            "半开连接超过静默超时后应自动重连并同步到新歌（实际连接次数: {}）",
+            conn_count.load(Ordering::SeqCst)
+        );
+
+        client.disconnect();
+        srv.abort();
     }
 }
