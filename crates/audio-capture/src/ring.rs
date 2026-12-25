@@ -37,12 +37,37 @@ impl AudioClip {
     }
 
     /// 将较轻的音频（如环境麦克风采集）平滑归一化到目标峰值 ~0.8，避免 16-bit 量化损失细节。
+    /// 麦克风切片采用抗瞬态尖峰参考值，防止偶发敲击或按键爆音压低整段歌曲电平。
     pub fn normalized(mut self) -> Self {
         let peak = self.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        if peak > 1e-4 && peak < 0.55 {
-            let gain = (0.8 / peak).min(64.0);
+        if peak <= 1e-4 {
+            return self;
+        }
+        let ref_peak = if self.is_microphone {
+            let mut block_peaks: Vec<f32> = self
+                .samples
+                .as_chunks::<800>()
+                .0
+                .iter()
+                .map(|chunk| chunk.iter().fold(0.0f32, |m, s| m.max(s.abs())))
+                .collect();
+            if block_peaks.len() >= 5 {
+                block_peaks.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((block_peaks.len() - 1) * 9) / 10;
+                block_peaks[idx]
+            } else {
+                peak
+            }
+        } else {
+            peak
+        };
+        if ref_peak <= 1e-4 {
+            return self;
+        }
+        if ref_peak < 0.55 {
+            let gain = (0.8 / ref_peak).min(64.0);
             for sample in &mut self.samples {
-                *sample = (*sample * gain).clamp(-1.0, 1.0);
+                *sample = (*sample * gain).clamp(-0.98, 0.98);
             }
         }
         self
@@ -151,6 +176,56 @@ impl MicProcessor {
 
     pub fn noise_floor(&self) -> f32 {
         self.noise_floor
+    }
+}
+
+/// 麦克风线性一阶高通去直流与低频风噪滤波器（16 kHz 下截止约 110 Hz）。
+///
+/// 在不压缩真实声压动态、不扭曲 250 Hz ~ 5.5 kHz 音乐声纹包络的前提下，
+/// 消除手机或桌面麦克风的直流偏置、50/60 Hz 交流嗡鸣与低频喷麦噪声。
+pub struct MicHighPass {
+    alpha: f32,
+    prev_in: f32,
+    prev_out: f32,
+}
+
+impl Default for MicHighPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicHighPass {
+    pub fn new() -> Self {
+        // 16 kHz 下截止 110 Hz: alpha = 1 / (1 + 2 * pi * fc / fs) ≈ 0.9586
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 110.0);
+        let dt = 1.0 / SAMPLE_RATE as f32;
+        let alpha = rc / (rc + dt);
+        Self {
+            alpha,
+            prev_in: 0.0,
+            prev_out: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_in = 0.0;
+        self.prev_out = 0.0;
+    }
+
+    pub fn process(&mut self, samples: &mut [f32]) {
+        let a = self.alpha;
+        let mut x_prev = self.prev_in;
+        let mut y_prev = self.prev_out;
+        for sample in samples.iter_mut() {
+            let x = if sample.is_finite() { *sample } else { 0.0 };
+            let y = a * (y_prev + x - x_prev);
+            *sample = y.clamp(-1.0, 1.0);
+            x_prev = x;
+            y_prev = y;
+        }
+        self.prev_in = x_prev;
+        self.prev_out = y_prev;
     }
 }
 
@@ -421,5 +496,43 @@ mod tests {
             .collect();
         assert!(spectral_activity(&dc) < 0.01);
         assert!(spectral_activity(&music) > 0.05);
+    }
+
+    #[test]
+    fn mic_high_pass_removes_dc_and_preserves_music_dynamics() {
+        let mut hp = MicHighPass::new();
+        let mut dc = vec![0.15; 3200];
+        hp.process(&mut dc);
+        assert!(rms(&dc[1600..]) < 0.005);
+
+        hp.reset();
+        let mut loud: Vec<f32> = (0..3200)
+            .map(|i| (2.0 * std::f32::consts::PI * 660.0 * i as f32 / 16_000.0).sin() * 0.16)
+            .collect();
+        let mut quiet: Vec<f32> = (0..3200)
+            .map(|i| (2.0 * std::f32::consts::PI * 660.0 * i as f32 / 16_000.0).sin() * 0.016)
+            .collect();
+        hp.process(&mut loud);
+        hp.process(&mut quiet);
+        let ratio = rms(&loud[800..]) / rms(&quiet[800..]).max(1e-6);
+        assert!((ratio - 10.0).abs() < 0.8, "动态比例失真: {ratio}");
+    }
+
+    #[test]
+    fn mic_clip_normalization_ignores_single_transient_spike() {
+        let now = Instant::now();
+        let mut samples: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 520.0 * i as f32 / 16_000.0).sin() * 0.04)
+            .collect();
+        samples[4000] = 0.92;
+        let clip = AudioClip {
+            samples,
+            start: now - Duration::from_secs(1),
+            end: now,
+            device_id: "mobile-mic".into(),
+            is_microphone: true,
+        }
+        .normalized();
+        assert!(rms(&clip.samples[8000..]) > 0.35);
     }
 }

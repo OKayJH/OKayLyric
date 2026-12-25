@@ -62,8 +62,20 @@
     };
     rafId = requestAnimationFrame(frame);
 
+    const refreshPermsIfVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      const p = ui?.platformKind;
+      if (p === "android" || p === "ios") {
+        invoke("get_mobile_permissions").catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", refreshPermsIfVisible);
+    window.addEventListener("focus", refreshPermsIfVisible);
+
     return () => {
       cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", refreshPermsIfVisible);
+      window.removeEventListener("focus", refreshPermsIfVisible);
       unState?.();
       unSettings?.();
       unCompanion?.();
@@ -107,6 +119,14 @@
       isMobile &&
       ui?.mobilePermissions?.microphone &&
       ui.mobilePermissions.microphone !== "granted",
+  );
+  const androidMediaListenerRecommended = $derived(
+    !isRemote &&
+      isAndroid &&
+      !micNeedsPermission &&
+      (ui?.mode ?? "auto") === "auto" &&
+      ui?.mobilePermissions?.mediaListener &&
+      ui.mobilePermissions.mediaListener !== "granted",
   );
 
   const fontStack = $derived.by(() => {
@@ -404,6 +424,13 @@
             >
               授予麦克风权限
             </button>
+          {:else if androidMediaListenerRecommended}
+            <button
+              class="perm-cta subtle"
+              onclick={() => invoke("request_mobile_permission", { kind: "mediaListener" })}
+            >
+              开启本机播放器直连
+            </button>
           {/if}
         {/if}
       </div>
@@ -608,14 +635,21 @@
   /* 三种主题颜色变量切换 */
   main.theme-frost {
     --ink: #16141d;
+    --ink-inv: #ffffff;
     --ink-2: rgba(22, 20, 29, 0.68);
     --ink-3: rgba(22, 20, 29, 0.36);
     --surface-control: rgba(255, 255, 255, 0.72);
     --surface-control-hover: rgba(22, 20, 29, 0.1);
     --surface-card: rgba(22, 20, 29, 0.06);
     --surface-card-active: rgba(22, 20, 29, 0.13);
-    --border-subtle: rgba(22, 20, 29, 0.12);
-    --sheet-bg: rgba(246, 245, 249, 0.96);
+    --border-subtle: rgba(22, 20, 29, 0.1);
+    --sheet-bg: rgba(246, 245, 250, 0.92);
+    --sheet-card: rgba(255, 255, 255, 0.78);
+    --sheet-card-hover: rgba(22, 20, 29, 0.06);
+    --sheet-input: rgba(22, 20, 29, 0.05);
+    --accent: #d94664;
+    --accent-soft: rgba(217, 70, 100, 0.14);
+    --accent-border: rgba(217, 70, 100, 0.36);
     --active-shadow: 0 0 18px rgba(255, 255, 255, 0.65);
     color-scheme: light;
   }
@@ -786,7 +820,7 @@
     height: 7px;
     border-radius: 50%;
     flex: none;
-    background: rgba(255, 255, 255, 0.45);
+    background: var(--ink-3);
   }
 
   .status-dot.synced {
@@ -944,10 +978,17 @@
     border-radius: 999px;
     padding: 10px 18px;
     background: var(--ink);
-    color: var(--sheet-bg);
+    color: var(--ink-inv);
     font-size: 13.5px;
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .perm-cta.subtle {
+    background: var(--surface-card);
+    color: var(--ink);
+    border: 1px solid var(--border-subtle);
+    backdrop-filter: blur(10px);
   }
 
   .wave {
@@ -1057,7 +1098,7 @@
 
   .q-row input {
     flex: 1;
-    accent-color: #e0566f;
+    accent-color: var(--accent);
     cursor: pointer;
   }
 
@@ -1125,7 +1166,7 @@
 
   .pill-btn.on {
     background: var(--ink);
-    color: var(--sheet-bg);
+    color: var(--ink-inv);
   }
 
   .icon {
@@ -1152,7 +1193,7 @@
 
   .icon.on {
     background: var(--ink);
-    color: var(--sheet-bg);
+    color: var(--ink-inv);
   }
 
   .icon svg {

@@ -52,7 +52,7 @@ pub struct EngineConfig {
     pub retry_delays_secs: Vec<f64>,
     /// 连续重试均未命中后的冷却时长（秒）。
     pub not_found_cooldown_secs: f64,
-    /// 同步状态下后台静默纠偏间隔（秒，默认 28s 位于 25~35s 区间）。
+    /// 同步状态下后台静默纠偏间隔（秒，默认 7.0s）。
     pub resync_interval_secs: f64,
     /// SMTC 持续维护时间轴时的低频声纹核验间隔（秒）。
     pub smtc_resync_interval_secs: f64,
@@ -109,22 +109,22 @@ impl Default for EngineConfig {
         Self {
             first_clip_secs: 3.0,
             max_clip_secs: 10.0,
-            retry_delays_secs: vec![1.5, 2.5, 4.0],
-            not_found_cooldown_secs: 15.0,
-            resync_interval_secs: 12.0,
+            retry_delays_secs: vec![1.2, 2.0, 3.0],
+            not_found_cooldown_secs: 8.0,
+            resync_interval_secs: 7.0,
             smtc_resync_interval_secs: 60.0,
-            resync_clip_secs: 5.5,
-            quick_confirm_clip_secs: 4.5,
+            resync_clip_secs: 4.5,
+            quick_confirm_clip_secs: 3.5,
             gap_trigger_secs: 0.35,
-            min_check_spacing_secs: 3.5,
+            min_check_spacing_secs: 2.5,
             verify_short_clip_below_secs: 4.2,
-            initial_verify_delay_secs: 4.0,
-            initial_verify_clip_secs: 6.0,
+            initial_verify_delay_secs: 3.5,
+            initial_verify_clip_secs: 5.5,
             hold_lyrics_until_next_track: true,
-            ended_poll_interval_secs: 5.0,
-            max_hold_poll_interval_secs: 15.0,
-            hint_check_spacing_secs: 1.5,
-            mic_gap_trigger_secs: 0.7,
+            ended_poll_interval_secs: 4.0,
+            max_hold_poll_interval_secs: 12.0,
+            hint_check_spacing_secs: 1.2,
+            mic_gap_trigger_secs: 0.35,
             silence_rms: 0.0008,
             mic_silence_rms: 0.0003,
             spectral_activity_threshold: 0.008,
@@ -260,6 +260,10 @@ pub struct SyncEngine {
 
     sound_since: Option<Instant>,
     silent_since: Option<Instant>,
+    /// 仅统计连续彻底无声（`!reading.is_active`）的起始时刻，与相对骤降 `dip` 隔离。
+    hard_silent_since: Option<Instant>,
+    /// 连续满足 `reading.is_active` 的起始时刻（不受旧歌高基线 `dip` 阻断，供冻结态轻音新歌轮询）。
+    active_since: Option<Instant>,
     fresh_from: Instant,
     attempts: usize,
     next_attempt: Instant,
@@ -320,6 +324,8 @@ impl SyncEngine {
             vad: VadDetector::new(),
             sound_since: None,
             silent_since: Some(now),
+            hard_silent_since: Some(now),
+            active_since: None,
             fresh_from: now,
             attempts: 0,
             next_attempt: now,
@@ -482,6 +488,9 @@ impl SyncEngine {
                     self.next_attempt = now;
                     self.attempts = 0;
                     self.not_found_hint = false;
+                    self.silent_since = None;
+                    self.hard_silent_since = None;
+                    self.quiet_probe_at = None;
                     if let Some(cur) = self.current.as_mut() {
                         if !cur.frozen_hold {
                             cur.clock.resume(t);
@@ -684,6 +693,8 @@ impl SyncEngine {
         self.confirm_requested = false;
         self.switch_hint = false;
         self.quiet_probe_at = None;
+        self.hard_silent_since = None;
+        self.active_since = None;
         self.pending_switch = None;
         self.playback_paused = false;
         self.not_found_hint = false;
@@ -728,40 +739,58 @@ impl SyncEngine {
 
         // 麦克风始终拾取环境底噪，音量相对音乐基线骤降同样视为停播或换歌间隙
         let quiet = !reading.is_active || (is_mic && reading.dip);
+        if reading.is_active {
+            self.hard_silent_since = None;
+            self.active_since.get_or_insert(now);
+        } else {
+            self.hard_silent_since.get_or_insert(now);
+            self.active_since = None;
+        }
+        let hard_silent_for = self
+            .hard_silent_since
+            .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f64());
+        let active_for = self
+            .active_since
+            .map_or(0.0, |s| now.saturating_duration_since(s).as_secs_f64());
 
-        let micro_dip_grace = self.cfg.gap_trigger_secs.min(0.30);
+        // 首识阶段容忍乐句间短停顿与换气，避免反复清零计时拖慢识别；已同步阶段精准捕捉切歌间隙
+        let clear_grace = if matches!(self.state, EngineState::Idle | EngineState::Listening) {
+            pause_after.min(if is_mic { 0.85 } else { 0.50 })
+        } else {
+            gap_min.min(0.30)
+        };
         if quiet {
             let silent_start = *self.silent_since.get_or_insert(now);
             let dip_secs = now.saturating_duration_since(silent_start).as_secs_f64();
-            if dip_secs >= micro_dip_grace {
+            if dip_secs >= clear_grace {
                 self.sound_since = None;
             }
         } else {
-            if self.sound_since.is_none() {
-                if self.state == EngineState::Idle {
-                    self.state = EngineState::Listening;
-                    self.attempts = 0;
-                    self.next_attempt = now;
-                    self.not_found_hint = false;
-                }
-                if let Some(silent_start) = self.silent_since {
-                    let gap_secs = now.saturating_duration_since(silent_start).as_secs_f64();
-                    if gap_secs >= gap_min
-                        && matches!(self.state, EngineState::Synced | EngineState::Resyncing)
-                    {
-                        self.confirm_requested = true;
-                        self.switch_hint = true;
-                    }
-                }
+            let prev_gap = self
+                .silent_since
+                .map(|s| now.saturating_duration_since(s).as_secs_f64())
+                .unwrap_or(0.0);
+            if self.sound_since.is_none() && self.state == EngineState::Idle {
+                self.state = EngineState::Listening;
+                self.attempts = 0;
+                self.next_attempt = now;
+                self.not_found_hint = false;
+            }
+            if prev_gap >= gap_min
+                && matches!(self.state, EngineState::Synced | EngineState::Resyncing)
+            {
+                self.confirm_requested = true;
+                self.switch_hint = true;
+                self.fresh_from = now;
             }
             if reading.energy_jump
                 && matches!(self.state, EngineState::Synced | EngineState::Resyncing)
             {
                 self.confirm_requested = true;
+                self.fresh_from = now;
                 if let Some(cur) = self.current.as_mut() {
                     if cur.frozen_hold {
                         cur.resync_misses = 0;
-                        self.fresh_from = now;
                         self.switch_hint = true;
                         self.next_attempt = now;
                     }
@@ -862,6 +891,7 @@ impl SyncEngine {
                         self.playback_paused = false;
                         self.confirm_requested = true;
                         self.switch_hint = true;
+                        self.fresh_from = now;
                     } else if !hold_mode && silent_for >= self.cfg.forget_after_secs {
                         log::info!("音频长时间停止，退回待机状态");
                         self.reset_to_listen(now, false);
@@ -870,11 +900,24 @@ impl SyncEngine {
                     return;
                 }
 
-                // 内录静音即停播：冻结在静音起点；保持模式只冻结进度并保留歌词，
-                // 麦克风保持模式改由下方的停播探测用识曲结果判断，避免轻柔段落被误停
-                if silent_for >= pause_after && (!hold_mode || !is_mic) {
+                // 内录静音即停播，以及麦克风跌至绝对无声（无环境底噪）超过 pause_after_secs 时直接冻结在静音起点；
+                // 麦克风存在环境底噪的相对骤降由下方停播探测用识曲结果判断，避免轻柔段落误停
+                let hard_mic_silence = is_mic && !reading.is_active && hard_silent_for >= self.cfg.pause_after_secs;
+                if (silent_for >= pause_after && (!hold_mode || !is_mic)) || hard_mic_silence {
+                    let pause_at = if hard_mic_silence {
+                        self.hard_silent_since.map(|s| self.secs(s)).unwrap_or(t)
+                    } else {
+                        silence_start_t.unwrap_or(t)
+                    };
                     if let Some(cur) = self.current.as_mut() {
-                        cur.clock.pause(silence_start_t.unwrap_or(t));
+                        cur.clock.pause(pause_at);
+                        if hold_mode {
+                            cur.frozen_hold = true;
+                        }
+                    }
+                    if hard_mic_silence {
+                        // 彻底无声停播后清空旧歌慢基线，防止后续轻音新歌被旧基线误判为骤降
+                        self.vad.reset();
                     }
                     self.playback_paused = true;
                     self.confirm_requested = true;
@@ -886,47 +929,55 @@ impl SyncEngine {
                 if !self.in_flight && now >= self.next_attempt && !self.recognizers.is_empty() {
                     let since_last = now.saturating_duration_since(self.last_check).as_secs_f64();
 
-                    // 麦克风保持模式：音量骤降持续一段时间后，用骤降之后的音频探测是否已停播
+                    // 麦克风保持模式：音量相对基线骤降后，仅截取骤降段音频快速探测是否已停播
                     if hold_mode && is_mic && quiet && !ended_now {
-                        let spacing = if self.quiet_probe_at.is_some() {
-                            self.cfg.resync_interval_secs
+                        let first_probe = self.quiet_probe_at.is_none();
+                        let spacing = if first_probe {
+                            0.0
                         } else {
-                            self.cfg.hint_check_spacing_secs
+                            self.cfg.resync_interval_secs
                         };
-                        if silent_for >= self.cfg.first_clip_secs && since_last >= spacing {
+                        let probe_wait = self.cfg.first_clip_secs.min(2.4);
+                        if silent_for >= probe_wait && since_last >= spacing {
                             let len = silent_for.min(self.cfg.quick_confirm_clip_secs);
-                            self.quiet_probe_at = Some(now);
                             if self.spawn_recognition(RecPurpose::Resync, len, now, true) {
+                                self.quiet_probe_at = Some(now);
                                 self.state = EngineState::Resyncing;
                             }
                         }
                         return;
                     }
 
-                    let (should_check, clip_len, min_fresh) = if needs_verify
+                    let (should_check, clip_len, min_fresh, avail_fresh) = if needs_verify
                         && verify_elapsed >= self.cfg.initial_verify_delay_secs
                     {
                         let target_len = self
                             .cfg
                             .initial_verify_clip_secs
                             .min(self.cfg.max_clip_secs);
-                        (true, target_len, target_len)
+                        (true, target_len, target_len, fresh)
                     } else if ended_now {
-                        // 冻结保持期间：声音刚恢复时尽快识曲，连续未命中后放缓轮询
-                        let spacing = if self.switch_hint {
+                        // 冻结保持期间：声音恢复或处于低音量新歌（reading.is_active 但仍低于旧基线）时按节奏轮询检测
+                        let spacing = if self.switch_hint && !quiet {
                             self.cfg.hint_check_spacing_secs
                         } else if misses > 3 {
                             self.cfg.max_hold_poll_interval_secs
-                        } else {
+                        } else if !quiet {
                             self.cfg
                                 .ended_poll_interval_secs
                                 .min(self.cfg.min_check_spacing_secs)
+                        } else {
+                            self.cfg.ended_poll_interval_secs
                         };
-                        let target_len = fresh.min(self.cfg.resync_clip_secs).max(self.cfg.first_clip_secs);
+                        let usable = if !quiet { fresh } else { active_for };
+                        let target_len = usable
+                            .min(self.cfg.resync_clip_secs)
+                            .max(self.cfg.first_clip_secs);
                         (
-                            since_last >= spacing && !quiet,
+                            since_last >= spacing && reading.is_active,
                             target_len,
                             self.cfg.first_clip_secs,
+                            usable,
                         )
                     } else if self.confirm_requested && self.switch_hint {
                         // 刚经历静音或音量骤降间隙：用间隙之后的短切片尽快确认是否已换歌
@@ -937,6 +988,7 @@ impl SyncEngine {
                             since_last >= self.cfg.hint_check_spacing_secs,
                             target_len,
                             self.cfg.first_clip_secs,
+                            fresh,
                         )
                     } else if self.confirm_requested {
                         let spacing = if self.pending_switch.is_some() {
@@ -944,11 +996,19 @@ impl SyncEngine {
                         } else {
                             self.cfg.min_check_spacing_secs
                         };
-                        (
-                            since_last >= spacing,
-                            self.cfg.quick_confirm_clip_secs,
-                            self.cfg.quick_confirm_clip_secs,
-                        )
+                        let min_needed = if self.pending_switch.is_some() {
+                            self.cfg.first_clip_secs
+                        } else {
+                            self.cfg.quick_confirm_clip_secs
+                        };
+                        let target_len = if self.pending_switch.is_some() {
+                            fresh
+                                .min(self.cfg.quick_confirm_clip_secs)
+                                .max(self.cfg.first_clip_secs)
+                        } else {
+                            self.cfg.quick_confirm_clip_secs
+                        };
+                        (since_last >= spacing, target_len, min_needed, fresh)
                     } else {
                         let interval = if self.smtc_holds_timeline() {
                             self.cfg.smtc_resync_interval_secs
@@ -959,10 +1019,11 @@ impl SyncEngine {
                             since_last >= interval,
                             self.cfg.resync_clip_secs,
                             self.cfg.resync_clip_secs,
+                            fresh,
                         )
                     };
 
-                    if should_check && fresh >= min_fresh {
+                    if should_check && avail_fresh >= min_fresh {
                         self.confirm_requested = false;
                         if self.spawn_recognition(RecPurpose::Resync, clip_len, now, false) {
                             self.state = EngineState::Resyncing;
@@ -1035,7 +1096,10 @@ impl SyncEngine {
         self.confirm_requested = false;
         self.switch_hint = false;
         self.quiet_probe_at = None;
+        self.silent_since = None;
+        self.hard_silent_since = None;
         self.pending_switch = None;
+        self.vad.rebase(self.source.level());
         self.not_found_hint = false;
         self.notice = None;
         self.last_rtt_ms = (rec.rtt_ms > 0).then_some(rec.rtt_ms);
@@ -1076,6 +1140,8 @@ impl SyncEngine {
         if outcome.clip_end < self.fresh_from {
             if self.state == EngineState::Recognizing {
                 self.state = EngineState::Listening;
+            } else if self.state == EngineState::Resyncing {
+                self.state = EngineState::Synced;
             }
             return;
         }
@@ -1124,6 +1190,14 @@ impl SyncEngine {
                 if same_song {
                     self.pending_switch = None;
                     self.switch_hint = false;
+                    if outcome.quiet_probe {
+                        // 停播探测命中原曲说明处于轻柔段落，校准慢基线并清除静音计时防止下一拍误判换歌
+                        self.vad.rebase(self.source.level());
+                        self.silent_since = None;
+                        self.hard_silent_since = None;
+                        self.quiet_probe_at = None;
+                        self.sound_since.get_or_insert(now);
+                    }
                     let mut chosen_offset = pinned_offset;
                     if let Some(cur) = self.current.as_mut() {
                         cur.resync_misses = 0;
@@ -1159,6 +1233,11 @@ impl SyncEngine {
                                 cur.frozen_hold = false;
                                 cur.clock = SyncClock::new(measured, anchor_t);
                                 self.playback_paused = false;
+                                self.vad.rebase(self.source.level());
+                                self.silent_since = None;
+                                self.hard_silent_since = None;
+                                self.quiet_probe_at = None;
+                                self.sound_since.get_or_insert(now);
                             }
                         }
                         if let Some(h) = self
@@ -2014,6 +2093,215 @@ mod tests {
             snap_rx.borrow().track.as_ref().unwrap().title,
             "长切片真实曲目"
         );
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_mic_stop_preserves_dynamic_drop_and_freezes_in_hold_mode() {
+        // 使用真实 ExternalAudioHandle（模拟手机 100ms PCM16 麦克风输入）端到端验证停播冻结
+        let external = audio_capture::ExternalAudioHandle::new(16_000, 1, true);
+        let rec = Arc::new(MockRecognizer {
+            current_song: Mutex::new(Some(("晴天".into(), "周杰伦".into(), 25.0, 260.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.hold_lyrics_until_next_track = true;
+        cfg.first_clip_secs = 0.25;
+        cfg.quick_confirm_clip_secs = 0.25;
+        cfg.resync_interval_secs = 5.0; // 拉长常规纠偏周期，确保只能依靠停播探测快速冻结
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Auto,
+            external.source(),
+            RecognizerChain {
+                recognizers: vec![rec.clone()],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        let push_music = |step: usize| {
+            let mut pcm = Vec::with_capacity(1600);
+            for i in 0..1600usize {
+                let t = (step * 1600 + i) as f32 / 16_000.0;
+                let s = 0.12 * (0.6 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.4 * (2.0 * std::f32::consts::PI * 990.0 * t).sin());
+                pcm.push((s * 32767.0) as i16);
+            }
+            external.push_pcm_i16(&pcm, 16_000, 1, true);
+        };
+        let push_room_noise = |seed: u64| {
+            let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut pcm = Vec::with_capacity(1600);
+            for _ in 0..1600usize {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((state >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
+                // 约 RMS 0.008 的普通室内环境底噪（相对音乐约 -17.5 dB）
+                let s = u * 0.014;
+                pcm.push((s * 32767.0) as i16);
+            }
+            external.push_pcm_i16(&pcm, 16_000, 1, true);
+        };
+
+        // 1. 持续推送 0.8s 真实音乐，建立基线并识别歌曲 A
+        for step in 0..16 {
+            push_music(step);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "晴天");
+        assert!(!snap_rx.borrow().playback_paused);
+
+        // 2. 音乐暂停，改为持续推送普通室内环境底噪 0.9s，必须在远短于 5s 周期内冻结进度
+        *rec.current_song.lock().unwrap() = None;
+        for step in 0..18 {
+            push_room_noise(step as u64 + 100);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let s = snap_rx.borrow();
+            assert_eq!(s.track.as_ref().unwrap().title, "晴天");
+            assert!(s.playback_paused, "普通室内底噪停播后未通过骤降探测及时冻结进度");
+            assert_eq!(s.rate, 0.0);
+        }
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mic_short_breath_pause_keeps_initial_listen_window_and_fast_switch_on_short_gap() {
+        let source = Arc::new(MockSource::new_mic());
+        let rec = Arc::new(MockRecognizer {
+            current_song: Mutex::new(Some(("晴天".into(), "周杰伦".into(), 20.0, 260.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.hold_lyrics_until_next_track = true;
+        cfg.first_clip_secs = 0.24;
+        cfg.mic_gap_trigger_secs = 0.08;
+        cfg.gap_trigger_secs = 0.06;
+        cfg.resync_interval_secs = 4.0;
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Microphone,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec.clone()],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        // 播放 0.14s 后出现 0.09s 短暂乐句停顿，再继续播放 0.16s：不应清零首识计时，应很快识别成功
+        source.set_signal(0.14, 0.15);
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        source.set_signal(0.01, 0.08);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        source.set_signal(0.14, 0.15);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            snap_rx.borrow().track.as_ref().map(|t| t.title.as_str()),
+            Some("晴天"),
+            "首识期间短暂乐句停顿不应清零计时导致无法及时识别"
+        );
+
+        // 播放期间发生彻底静音（无底噪）超过 pause_after_secs 应立即冻结，新歌响起后快速直切
+        *rec.current_song.lock().unwrap() = Some(("一路向北".into(), "周杰伦".into(), 16.0, 295.0));
+        source.set_signal(0.0, 0.0);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(snap_rx.borrow().playback_paused, "麦克风彻底静音应立即冻结进度");
+        source.set_signal(0.15, 0.16);
+        tokio::time::sleep(Duration::from_millis(340)).await;
+        assert_eq!(
+            snap_rx.borrow().track.as_ref().map(|t| t.title.as_str()),
+            Some("一路向北")
+        );
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loud_song_frozen_switches_promptly_to_softer_next_song() {
+        let source = Arc::new(MockSource::new_mic());
+        let rec = Arc::new(MockRecognizer {
+            current_song: Mutex::new(Some(("高响度曲目".into(), "歌手甲".into(), 20.0, 240.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.hold_lyrics_until_next_track = true;
+        cfg.resync_interval_secs = 4.0;
+        cfg.ended_poll_interval_secs = 0.08;
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Auto,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec.clone()],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        // 1. 高响度曲目建立高基线（0.25）并锁定
+        source.set_signal(0.25, 0.16);
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "高响度曲目");
+
+        // 2. 停播进入环境底噪冻结
+        *rec.current_song.lock().unwrap() = None;
+        source.set_signal(0.010, 0.08);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert!(snap_rx.borrow().playback_paused);
+
+        // 3. 紧接着播放低 12 dB 的轻音新歌（0.04，仍远低于旧基线 0.25 * 0.45）：应快速切换而非长时间卡滞
+        *rec.current_song.lock().unwrap() = Some(("轻音新歌".into(), "歌手乙".into(), 12.0, 210.0));
+        source.set_signal(0.040, 0.14);
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        {
+            let s = snap_rx.borrow();
+            assert_eq!(s.track.as_ref().unwrap().title, "轻音新歌");
+            assert!(!s.playback_paused);
+            assert!(s.rate > 0.0);
+        }
 
         cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
         handle.await.unwrap();

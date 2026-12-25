@@ -7,6 +7,7 @@ pub struct VadDetector {
     baseline_ready: bool,
     slow_rms: f32,
     slow_ready: bool,
+    in_dip: bool,
     consecutive_active: u32,
 }
 
@@ -21,7 +22,7 @@ impl Default for VadDetector {
 pub struct VadReading {
     pub is_active: bool,
     pub energy_jump: bool,
-    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -12 dB 以下），指示停播或换歌间隙。
+    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -8.9 dB 以下），指示停播或换歌间隙。
     pub dip: bool,
     pub rms: f32,
     pub activity: f32,
@@ -34,6 +35,7 @@ impl VadDetector {
             baseline_ready: false,
             slow_rms: 0.0,
             slow_ready: false,
+            in_dip: false,
             consecutive_active: 0,
         }
     }
@@ -43,7 +45,19 @@ impl VadDetector {
         self.baseline_ready = false;
         self.slow_rms = 0.0;
         self.slow_ready = false;
+        self.in_dip = false;
         self.consecutive_active = 0;
+    }
+
+    /// 识曲确认当前轻柔段仍为在播曲目时，将慢基线平滑校准至当前响度，避免反复触发停播探测。
+    pub fn rebase(&mut self, rms: f32) {
+        if rms.is_finite() && rms > 0.0 {
+            self.slow_rms = rms;
+            self.slow_ready = true;
+            self.ema_rms = rms;
+            self.baseline_ready = true;
+        }
+        self.in_dip = false;
     }
 
     /// 评估当前 RMS 与频谱活跃度，判断是否存在有效音频、能量骤升或相对基线骤降。
@@ -56,10 +70,13 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
+        // 相对骤降采用迟滞门限（进入 -8.9 dB，退出 -6.9 dB），防止环境底噪轻微波动打断停播窗口
+        let dip_ratio = if self.in_dip { 0.45 } else { 0.36 };
         let dip = is_active
             && self.slow_ready
             && self.slow_rms > rms_threshold * 4.0
-            && rms < self.slow_rms * 0.25;
+            && rms < self.slow_rms * dip_ratio;
+        self.in_dip = dip;
 
         if is_active && !dip {
             self.consecutive_active = self.consecutive_active.saturating_add(1);
@@ -79,18 +96,21 @@ impl VadDetector {
             if !self.slow_ready {
                 self.slow_rms = rms;
                 self.slow_ready = true;
+            } else if rms > self.slow_rms {
+                // 音量回升时快速重建音乐基线，避免轻音过后无法迅速捕捉停播骤降
+                self.slow_rms = self.slow_rms * 0.92 + rms * 0.08;
             } else {
                 self.slow_rms = self.slow_rms * 0.985 + rms * 0.015;
             }
         } else if dip {
-            // 骤降期间放缓慢基线衰减，既撑住停播探测窗口，又避免长期轻音被永久判为骤降
+            // 骤降期间极慢衰减慢基线，稳稳撑过完整停播探测窗口
             self.consecutive_active = 0;
             self.ema_rms = self.ema_rms * 0.94 + rms * 0.06;
-            self.slow_rms *= 0.996;
+            self.slow_rms *= 0.9992;
         } else {
             self.consecutive_active = 0;
             self.ema_rms *= 0.92;
-            self.slow_rms *= 0.992;
+            self.slow_rms *= 0.995;
         }
 
         VadReading {
@@ -157,5 +177,22 @@ mod tests {
         let resumed = vad.evaluate(0.12, 0.14, 0.0003, 0.008);
         assert!(resumed.is_active);
         assert!(!resumed.dip);
+    }
+
+    #[test]
+    fn holds_dip_baseline_through_probe_window_in_moderate_snr() {
+        let mut vad = VadDetector::new();
+        for _ in 0..45 {
+            let r = vad.evaluate(0.055, 0.14, 0.0003, 0.008);
+            assert!(r.is_active);
+            assert!(!r.dip);
+        }
+
+        // 中等信噪比（约 14 dB）停播后，慢基线需撑过完整 3.3 秒（100 帧）停播探测窗口
+        for frame in 0..100 {
+            let r = vad.evaluate(0.011, 0.09, 0.0003, 0.008);
+            assert!(r.is_active);
+            assert!(r.dip, "第 {frame} 帧提前退出了相对骤降状态");
+        }
     }
 }

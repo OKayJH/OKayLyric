@@ -3,17 +3,20 @@ package com.okayjh.okaylyric.mobilebridge
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -75,6 +78,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val overlay = FloatingLyricOverlay(activity.applicationContext)
     private val capturing = AtomicBoolean(false)
+    private val audioLock = Any()
 
     @Volatile
     private var eventChannel: Channel? = null
@@ -90,17 +94,47 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var currentMode: String = "auto"
 
+    @Volatile
+    private var captureDesired: Boolean = false
+
+    private val lifecycleRegistered = AtomicBoolean(false)
+
+    private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityResumed(resumed: Activity) {
+            if (resumed !== activity) return
+            LyricMediaListenerService.requestRebindIfPermitted(activity)
+            if (captureDesired && !capturing.get() && (hasMicPermission() || shouldUsePlaybackProjection())) {
+                beginCaptureInternal()
+            }
+        }
+
+        override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {}
+        override fun onActivityStarted(a: Activity) {}
+        override fun onActivityPaused(a: Activity) {}
+        override fun onActivityStopped(a: Activity) {}
+        override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) {}
+        override fun onActivityDestroyed(a: Activity) {
+            if (a === activity && lifecycleRegistered.compareAndSet(true, false)) {
+                activity.application.unregisterActivityLifecycleCallbacks(this)
+            }
+        }
+    }
+
     @Command
     fun registerEventChannel(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(RegisterChannelArgs::class.java)
             eventChannel = args.handler
+            if (lifecycleRegistered.compareAndSet(false, true)) {
+                activity.application.registerActivityLifecycleCallbacks(lifecycleCallbacks)
+            }
             LyricMediaListenerService.setCallback { mediaPayload ->
                 eventChannel?.send(mediaPayload)
             }
+            LyricMediaListenerService.requestRebindIfPermitted(activity)
             invoke.resolve(JSObject().apply { put("ok", true) })
         } catch (ex: Exception) {
-            invoke.reject(ex.message ?: "注册事件通道失败")
+            invoke.reject("注册音频事件通道失败")
         }
     }
 
@@ -108,49 +142,72 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     fun startCapture(invoke: Invoke) {
         val args = invoke.parseArgs(StartCaptureArgs::class.java)
         currentMode = args.mode
+        captureDesired = true
+        LyricMediaListenerService.requestRebindIfPermitted(activity)
+        val started = beginCaptureInternal()
+        invoke.resolve(JSObject().apply { put("started", started) })
+    }
+
+    private fun beginCaptureInternal(): Boolean {
+        LyricCaptureService.onProjectionReady = null
         stopAudioLoop()
 
-        if (!hasMicPermission()) {
+        val wantPlayback = shouldUsePlaybackProjection()
+        if (!wantPlayback && !hasMicPermission()) {
             emitStatus(false, currentMode, "手机麦克风", "请先授予麦克风权限以开启听歌识曲")
-            invoke.resolve(JSObject().apply { put("started", false) })
-            return
+            return false
         }
 
-        val wantPlayback = currentMode == "system-loopback" &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            projectionResultCode == Activity.RESULT_OK &&
-            projectionResultData != null
-
+        val projCode = projectionResultCode
+        val projData = projectionResultData
         val serviceIntent = Intent(activity, LyricCaptureService::class.java).apply {
             action = LyricCaptureService.ACTION_START
             putExtra(LyricCaptureService.EXTRA_USE_PROJECTION, wantPlayback)
-            if (wantPlayback) {
-                putExtra(LyricCaptureService.EXTRA_RESULT_CODE, projectionResultCode)
-                putExtra(LyricCaptureService.EXTRA_RESULT_DATA, projectionResultData)
+            if (wantPlayback && projData != null) {
+                putExtra(LyricCaptureService.EXTRA_RESULT_CODE, projCode)
+                putExtra(LyricCaptureService.EXTRA_RESULT_DATA, projData)
             }
         }
 
         if (wantPlayback) {
+            // Android 14+ MediaProjection 授权仅可单次消费，发起消费前清空缓存避免失效令牌残留
+            projectionResultCode = 0
+            projectionResultData = null
             LyricCaptureService.onProjectionReady = { projection ->
                 LyricCaptureService.onProjectionReady = null
-                startAudioLoop(usePlaybackProjection = projection != null)
+                if (captureDesired) {
+                    startAudioLoop(usePlaybackProjection = projection != null)
+                }
             }
         }
 
+        var fgsStarted = true
         try {
             ContextCompat.startForegroundService(activity, serviceIntent)
         } catch (ex: Exception) {
-            // 部分厂商省电策略下仍允许前台进程直接录音
+            fgsStarted = false
+        }
+
+        if (wantPlayback && !fgsStarted) {
+            LyricCaptureService.onProjectionReady = null
+            if (hasMicPermission()) {
+                startAudioLoop(usePlaybackProjection = false)
+                return true
+            }
+            emitStatus(false, currentMode, "Android 系统内录", "启动系统内录服务失败，请重新授权或开启麦克风权限")
+            return false
         }
 
         if (!wantPlayback) {
             startAudioLoop(usePlaybackProjection = false)
         }
-        invoke.resolve(JSObject().apply { put("started", true) })
+        return true
     }
 
     @Command
     fun stopCapture(invoke: Invoke) {
+        captureDesired = false
+        LyricCaptureService.onProjectionReady = null
         stopAudioLoop()
         val stopIntent = Intent(activity, LyricCaptureService::class.java).apply {
             action = LyricCaptureService.ACTION_STOP
@@ -265,10 +322,22 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun onDestroy() {
+        captureDesired = false
+        LyricCaptureService.onProjectionReady = null
         stopAudioLoop()
+        if (lifecycleRegistered.compareAndSet(true, false)) {
+            activity.application.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
+        }
         mainHandler.post { overlay.hide() }
         LyricMediaListenerService.setCallback(null)
         super.onDestroy()
+    }
+
+    private fun shouldUsePlaybackProjection(): Boolean {
+        return (currentMode == "system-loopback" || currentMode == "auto") &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            projectionResultCode == Activity.RESULT_OK &&
+            projectionResultData != null
     }
 
     private fun hasMicPermission(): Boolean {
@@ -291,7 +360,10 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             put("playbackCaptureSupported", playbackSupported)
             put(
                 "playbackCaptureGranted",
-                playbackSupported && projectionResultCode == Activity.RESULT_OK && projectionResultData != null
+                playbackSupported && (
+                    LyricCaptureService.activeProjection != null ||
+                        (projectionResultCode == Activity.RESULT_OK && projectionResultData != null)
+                )
             )
             put("pipSupported", false)
         }
@@ -299,121 +371,179 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
     @SuppressLint("MissingPermission")
     private fun startAudioLoop(usePlaybackProjection: Boolean) {
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3200)
+        synchronized(audioLock) {
+            stopAudioLoopLocked()
+            if (!captureDesired) return
 
-        var usingPlayback = false
-        val recorder = if (usePlaybackProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val proj = LyricCaptureService.activeProjection
-            if (proj != null) {
-                try {
-                    val config = AudioPlaybackCaptureConfiguration.Builder(proj)
-                        .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                        .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                        .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                        .build()
-                    val format = AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                        .build()
-                    usingPlayback = true
-                    AudioRecord.Builder()
-                        .setAudioFormat(format)
-                        .setBufferSizeInBytes(minBuf * 2)
-                        .setAudioPlaybackCaptureConfig(config)
-                        .build()
-                } catch (ex: Exception) {
-                    usingPlayback = false
-                    createMicRecorder(sampleRate, minBuf)
-                }
-            } else {
-                createMicRecorder(sampleRate, minBuf)
-            }
-        } else {
-            createMicRecorder(sampleRate, minBuf)
-        }
+            var usingPlayback = false
+            var activeSampleRate = 16000
+            var recorder: AudioRecord? = null
 
-        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder?.release()
-            emitStatus(false, currentMode, "手机麦克风", "音频采集初始化失败，请检查麦克风权限")
-            return
-        }
-
-        audioRecord = recorder
-        capturing.set(true)
-        val deviceName = if (usingPlayback) "Android 系统内录" else "手机麦克风"
-        val isMicrophone = !usingPlayback
-        emitStatus(true, if (usingPlayback) "system-loopback" else currentMode, deviceName, null)
-
-        val worker = Thread({
-            val shortBuf = ShortArray(1600)
-            val byteBuf = ByteArray(shortBuf.size * 2)
-            try {
-                recorder.startRecording()
-                while (capturing.get()) {
-                    val readCount = recorder.read(shortBuf, 0, shortBuf.size)
-                    if (readCount > 0) {
-                        val bb = ByteBuffer.wrap(byteBuf, 0, readCount * 2)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                        for (idx in 0 until readCount) {
-                            bb.putShort(shortBuf[idx])
+            if (usePlaybackProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val proj = LyricCaptureService.activeProjection
+                if (proj != null) {
+                    val pbRate = 16000
+                    val minBuf = AudioRecord.getMinBufferSize(
+                        pbRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(3200)
+                    try {
+                        val config = AudioPlaybackCaptureConfiguration.Builder(proj)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                            .build()
+                        val format = AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(pbRate)
+                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                            .build()
+                        val candidate = AudioRecord.Builder()
+                            .setAudioFormat(format)
+                            .setBufferSizeInBytes(minBuf * 2)
+                            .setAudioPlaybackCaptureConfig(config)
+                            .build()
+                        if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                            recorder = candidate
+                            activeSampleRate = pbRate
+                            usingPlayback = true
+                        } else {
+                            candidate.release()
                         }
-                        val encoded = Base64.encodeToString(byteBuf, 0, readCount * 2, Base64.NO_WRAP)
-                        val chunk = JSObject().apply {
-                            put("type", "audioChunk")
-                            put("encoding", "pcm16")
-                            put("data", encoded)
-                            put("sampleRate", sampleRate)
-                            put("channels", 1)
-                            put("isMicrophone", isMicrophone)
-                        }
-                        eventChannel?.send(chunk)
-                    } else if (readCount < 0) {
-                        break
+                    } catch (ex: Exception) {
+                        usingPlayback = false
                     }
                 }
-            } catch (ex: Exception) {
-                if (capturing.get()) {
-                    emitStatus(false, currentMode, deviceName, "音频采集异常: ${ex.message}")
-                }
-            } finally {
-                try {
-                    recorder.stop()
-                } catch (ex: Exception) {
-                    // 忽略停止异常
-                }
-                try {
-                    recorder.release()
-                } catch (ex: Exception) {
-                    // 忽略释放异常
+            }
+
+            if (recorder == null && hasMicPermission()) {
+                val created = createBestMicRecorder()
+                if (created != null) {
+                    recorder = created.first
+                    activeSampleRate = created.second
                 }
             }
-        }, "okaylyric-android-capture")
-        captureThread = worker
-        worker.start()
+
+            val activeRecorder = recorder
+            if (activeRecorder == null || activeRecorder.state != AudioRecord.STATE_INITIALIZED) {
+                activeRecorder?.release()
+                emitStatus(false, currentMode, "手机麦克风", "音频采集初始化失败，请检查麦克风权限")
+                return
+            }
+
+            audioRecord = activeRecorder
+            capturing.set(true)
+            val deviceName = if (usingPlayback) "Android 系统内录" else "手机麦克风"
+            val isMicrophone = !usingPlayback
+            emitStatus(true, if (usingPlayback) "system-loopback" else currentMode, deviceName, null)
+
+            val chunkSamples = (activeSampleRate / 10).coerceAtLeast(1600)
+            val sampleRateForThread = activeSampleRate
+            val worker = Thread({
+                val shortBuf = ShortArray(chunkSamples)
+                val byteBuf = ByteArray(shortBuf.size * 2)
+                try {
+                    activeRecorder.startRecording()
+                    while (capturing.get()) {
+                        val readCount = activeRecorder.read(shortBuf, 0, shortBuf.size)
+                        if (readCount > 0) {
+                            val bb = ByteBuffer.wrap(byteBuf, 0, readCount * 2)
+                                .order(ByteOrder.LITTLE_ENDIAN)
+                            for (idx in 0 until readCount) {
+                                bb.putShort(shortBuf[idx])
+                            }
+                            val encoded = Base64.encodeToString(byteBuf, 0, readCount * 2, Base64.NO_WRAP)
+                            val chunk = JSObject().apply {
+                                put("type", "audioChunk")
+                                put("encoding", "pcm16")
+                                put("data", encoded)
+                                put("sampleRate", sampleRateForThread)
+                                put("channels", 1)
+                                put("isMicrophone", isMicrophone)
+                            }
+                            eventChannel?.send(chunk)
+                        } else if (readCount < 0) {
+                            break
+                        }
+                    }
+                } catch (ex: Exception) {
+                    if (capturing.get()) {
+                        emitStatus(false, currentMode, deviceName, "音频采集意外中断，请检查麦克风是否被占用")
+                    }
+                } finally {
+                    try {
+                        activeRecorder.stop()
+                    } catch (ex: Exception) {
+                        // 忽略停止异常
+                    }
+                    try {
+                        activeRecorder.release()
+                    } catch (ex: Exception) {
+                        // 忽略释放异常
+                    }
+                }
+            }, "okaylyric-android-capture")
+            captureThread = worker
+            worker.start()
+        }
     }
 
+    /**
+     * 优先选用 48/44.1 kHz 原生采样率与无语音 DSP 处理的 UNPROCESSED 麦克风源，
+     * 避免 Android 16 kHz 通话通路自动挂载的降噪与 AGC 削弱背景音乐并掩盖停播。
+     */
     @SuppressLint("MissingPermission")
-    private fun createMicRecorder(sampleRate: Int, minBuf: Int): AudioRecord? {
-        return try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        } catch (ex: Exception) {
-            null
+    private fun createBestMicRecorder(): Pair<AudioRecord, Int>? {
+        val sources = mutableListOf<Int>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val supportsUnprocessed =
+                am?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+            if (supportsUnprocessed) {
+                sources.add(MediaRecorder.AudioSource.UNPROCESSED)
+            }
         }
+        sources.add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+        sources.add(MediaRecorder.AudioSource.MIC)
+
+        val rates = intArrayOf(48000, 44100, 16000)
+        for (source in sources) {
+            for (rate in rates) {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) continue
+                val bufSize = (minBuf * 2).coerceAtLeast((rate / 5) * 2)
+                try {
+                    val rec = AudioRecord(
+                        source,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize
+                    )
+                    if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                        return rec to rate
+                    }
+                    rec.release()
+                } catch (ex: Exception) {
+                    // 当前音频源与采样率组合不受该机型支持，继续尝试回退组合
+                }
+            }
+        }
+        return null
     }
 
     private fun stopAudioLoop() {
+        synchronized(audioLock) {
+            stopAudioLoopLocked()
+        }
+    }
+
+    private fun stopAudioLoopLocked() {
         capturing.set(false)
         try {
             audioRecord?.stop()

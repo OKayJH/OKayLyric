@@ -6,6 +6,9 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
@@ -28,6 +31,27 @@ class LyricMediaListenerService : NotificationListenerService() {
             activeInstance?.publishActiveSession()
         }
 
+        fun publishCurrentIfConnected() {
+            activeInstance?.publishActiveSession()
+        }
+
+        fun requestRebindIfPermitted(context: Context) {
+            if (!isPermissionGranted(context)) return
+            val existing = activeInstance
+            if (existing != null) {
+                existing.refreshFromManager()
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    val cn = ComponentName(context, LyricMediaListenerService::class.java)
+                    requestRebind(cn)
+                } catch (ex: Exception) {
+                    // 忽略系统尚未完成服务注册的短暂窗口
+                }
+            }
+        }
+
         fun isPermissionGranted(context: Context): Boolean {
             val flat = Settings.Secure.getString(
                 context.contentResolver,
@@ -40,6 +64,9 @@ class LyricMediaListenerService : NotificationListenerService() {
     }
 
     private val sessionLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
     private var sessionManager: MediaSessionManager? = null
     private val observedControllers = mutableListOf<Pair<MediaController, MediaController.Callback>>()
     private var lastReportedController: MediaController? = null
@@ -96,6 +123,21 @@ class LyricMediaListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
     }
 
+    private fun refreshFromManager() {
+        mainHandler.post {
+            try {
+                val mgr = sessionManager
+                    ?: (getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager)
+                    ?: return@post
+                sessionManager = mgr
+                val cn = ComponentName(this, LyricMediaListenerService::class.java)
+                attachControllers(mgr.getActiveSessions(cn))
+            } catch (ex: SecurityException) {
+                // 权限撤销时静默忽略
+            }
+        }
+    }
+
     private fun detachControllers() {
         synchronized(sessionLock) {
             for ((ctrl, callback) in observedControllers) {
@@ -117,7 +159,7 @@ class LyricMediaListenerService : NotificationListenerService() {
                 for (ctrl in controllers) {
                     val callback = createControllerCallback(ctrl)
                     try {
-                        ctrl.registerCallback(callback)
+                        ctrl.registerCallback(callback, mainHandler)
                         observedControllers.add(ctrl to callback)
                     } catch (ex: Exception) {
                         // 忽略单个失效会话
@@ -172,9 +214,12 @@ class LyricMediaListenerService : NotificationListenerService() {
         val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty()
         val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         val state = ctrl.playbackState
-        val isPlaying = state?.state == PlaybackState.STATE_PLAYING
-        val isPaused = state?.state == PlaybackState.STATE_PAUSED ||
-            state?.state == PlaybackState.STATE_STOPPED
+        val stateCode = state?.state
+        val isPlaying = stateCode == PlaybackState.STATE_PLAYING
+        val isPaused = stateCode == PlaybackState.STATE_PAUSED ||
+            stateCode == PlaybackState.STATE_STOPPED ||
+            stateCode == PlaybackState.STATE_NONE ||
+            stateCode == PlaybackState.STATE_ERROR
 
         var positionSecs: Double? = null
         if (state != null && state.position >= 0L) {
