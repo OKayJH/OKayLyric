@@ -5,17 +5,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::resample::Resampler;
-use crate::ring::{AudioSource, MicHighPass, RingBuffer, SAMPLE_RATE};
+use crate::ring::{AudioSource, MicHighPass, MicProcessor, RingBuffer, SAMPLE_RATE};
 use crate::wasapi::RING_SECONDS;
 
 struct ExternalState {
     resampler: Resampler,
     mic_hp: MicHighPass,
+    mic_proc: MicProcessor,
     sample_rate: u32,
     channels: u16,
     is_microphone: bool,
     f32_scratch: Vec<f32>,
     out_scratch: Vec<f32>,
+    raw_scratch: Vec<f32>,
 }
 
 /// 线程安全的外部音频流注入句柄，适配移动端原生采集桥接。
@@ -47,11 +49,13 @@ impl ExternalAudioHandle {
             state: Arc::new(Mutex::new(ExternalState {
                 resampler: Resampler::new(sample_rate.max(8000), channels.max(1)),
                 mic_hp: MicHighPass::new(),
+                mic_proc: MicProcessor::new(),
                 sample_rate: sample_rate.max(8000),
                 channels: channels.max(1),
                 is_microphone,
                 f32_scratch: Vec::with_capacity(4096),
                 out_scratch: Vec::with_capacity(2048),
+                raw_scratch: Vec::with_capacity(2048),
             })),
         }
     }
@@ -72,12 +76,15 @@ impl ExternalAudioHandle {
             if guard.sample_rate != rate || guard.channels != ch {
                 guard.resampler = Resampler::new(rate, ch);
                 guard.mic_hp.reset();
+                guard.mic_proc = MicProcessor::new();
                 guard.sample_rate = rate;
                 guard.channels = ch;
             }
             if guard.is_microphone != is_microphone {
                 guard.mic_hp.reset();
+                guard.mic_proc = MicProcessor::new();
                 guard.is_microphone = is_microphone;
+                self.ring.set_microphone(is_microphone);
             }
         }
     }
@@ -124,8 +131,14 @@ impl ExternalAudioHandle {
             if !state.out_scratch.is_empty() {
                 if state.is_microphone {
                     state.mic_hp.process(&mut state.out_scratch);
+                    state.raw_scratch.clear();
+                    state.raw_scratch.extend_from_slice(&state.out_scratch);
+                    state.mic_proc.process(&mut state.out_scratch);
+                    self.ring
+                        .push_with_raw(&state.out_scratch, &state.raw_scratch, Instant::now());
+                } else {
+                    self.ring.push(&state.out_scratch, Instant::now());
                 }
-                self.ring.push(&state.out_scratch, Instant::now());
             }
         }
     }
@@ -147,8 +160,14 @@ impl ExternalAudioHandle {
             if !state.out_scratch.is_empty() {
                 if state.is_microphone {
                     state.mic_hp.process(&mut state.out_scratch);
+                    state.raw_scratch.clear();
+                    state.raw_scratch.extend_from_slice(&state.out_scratch);
+                    state.mic_proc.process(&mut state.out_scratch);
+                    self.ring
+                        .push_with_raw(&state.out_scratch, &state.raw_scratch, Instant::now());
+                } else {
+                    self.ring.push(&state.out_scratch, Instant::now());
                 }
-                self.ring.push(&state.out_scratch, Instant::now());
             }
         }
     }

@@ -113,10 +113,11 @@ pub fn spectral_activity(samples: &[f32]) -> f32 {
     (zcr * 1.5 + high_freq_ratio * 0.5).clamp(0.0, 1.0)
 }
 
-/// 麦克风基础自适应底噪门限与增益归一化器。
+/// 麦克风基础自适应底噪门限与平滑增益归一化器。
 pub struct MicProcessor {
     noise_floor: f32,
     smooth_gain: f32,
+    last_gain: f32,
     gate_threshold_ratio: f32,
 }
 
@@ -131,47 +132,76 @@ impl MicProcessor {
         Self {
             noise_floor: 0.0004,
             smooth_gain: 1.0,
+            last_gain: 1.0,
             gate_threshold_ratio: 1.8,
         }
     }
 
-    /// 原地执行软底噪门限衰减与平滑自动增益控制，兼顾环境轻音与强音防削波。
+    /// 原地执行时间归一化软底噪门限衰减与防削波平滑自动增益控制，兼顾环境轻音与突发强音连续性。
     pub fn process(&mut self, samples: &mut [f32]) {
         if samples.is_empty() {
             return;
         }
+        let dt_secs = (samples.len() as f32 / SAMPLE_RATE as f32).clamp(0.005, 0.25);
         let frame_rms = rms(samples);
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
 
-        // 缓慢跟踪低能量段作为环境底噪估计
-        if frame_rms < self.noise_floor * 2.5 {
-            self.noise_floor = (self.noise_floor * 0.98 + frame_rms * 0.02).clamp(0.0001, 0.015);
-        } else {
-            self.noise_floor = (self.noise_floor * 0.9995 + frame_rms * 0.0005).clamp(0.0001, 0.015);
+        // 仅在低能量段按时间常数缓慢估计底噪下限，防止持续响亮音乐将底噪推高误杀后续轻柔段落
+        if frame_rms < self.noise_floor {
+            let alpha_down = 1.0 - (-dt_secs / 0.8).exp();
+            self.noise_floor =
+                (self.noise_floor + (frame_rms - self.noise_floor) * alpha_down).clamp(0.0001, 0.012);
+        } else if frame_rms < self.noise_floor * 2.2 {
+            let alpha_up = 1.0 - (-dt_secs / 8.0).exp();
+            self.noise_floor =
+                (self.noise_floor + (frame_rms - self.noise_floor) * alpha_up).clamp(0.0001, 0.012);
         }
 
-        let gate_level = (self.noise_floor * self.gate_threshold_ratio).max(0.0002);
-        if frame_rms < gate_level {
-            // 软门限衰减而非硬截断，保留轻柔演唱段落同时压低持续环境底噪
-            let atten = (frame_rms / gate_level).powi(2).clamp(0.18, 1.0);
-            for s in samples.iter_mut() {
-                *s *= atten;
-            }
-            return;
-        }
-
-        // 活跃段目标峰值向 0.45 缓慢靠拢（留足余量防削波）
-        let target_gain = if peak > 1e-4 {
-            (0.45 / peak).clamp(0.5, 12.0)
+        let gate_level = (self.noise_floor * self.gate_threshold_ratio).max(0.00035);
+        let gate_atten = if frame_rms < gate_level {
+            (frame_rms / gate_level).powi(2).clamp(0.05, 1.0)
         } else {
             1.0
         };
-        let alpha = if target_gain < self.smooth_gain { 0.35 } else { 0.08 };
+
+        // 活跃段目标峰值向 0.45 平滑靠拢，低能量段无缝过渡到软门限衰减，消除门限边界阶跃跳变
+        let target_gain = if frame_rms < gate_level {
+            gate_atten
+        } else if peak > 1e-4 {
+            (0.45 / peak).clamp(0.5, 12.0) * gate_atten
+        } else {
+            1.0
+        };
+
+        let tau = if target_gain < self.smooth_gain {
+            0.08
+        } else {
+            0.85
+        };
+        let alpha = 1.0 - (-dt_secs / tau).exp();
         self.smooth_gain += (target_gain - self.smooth_gain) * alpha;
 
-        for s in samples.iter_mut() {
-            *s = (*s * self.smooth_gain).clamp(-0.98, 0.98);
+        // 突发强音瞬时限幅并同步下调增益包络，避免 100ms 块内出现硬削波失真
+        let max_safe_gain = if peak > 1e-4 {
+            (0.95 / peak).min(12.0)
+        } else {
+            12.0
+        };
+        let end_gain = self.smooth_gain.min(max_safe_gain);
+        self.smooth_gain = end_gain;
+
+        let start_gain = self.last_gain.min(max_safe_gain);
+        let ramp_len = samples.len().min(128);
+        for (idx, s) in samples.iter_mut().enumerate() {
+            let g = if idx < ramp_len && ramp_len > 1 {
+                let frac = idx as f32 / (ramp_len - 1) as f32;
+                start_gain + (end_gain - start_gain) * frac
+            } else {
+                end_gain
+            };
+            *s = (*s * g).clamp(-0.98, 0.98);
         }
+        self.last_gain = end_gain;
     }
 
     pub fn noise_floor(&self) -> f32 {
@@ -318,11 +348,16 @@ pub struct RingBuffer {
 
 struct RingInner {
     samples: VecDeque<f32>,
+    /// 麦克风经高通滤波但未经自动增益压缩的原始近期样本（最多保留 250ms），
+    /// 供状态机准确感知真实音量骤降与停播，不受后续增益均衡影响。
+    raw_recent: VecDeque<f32>,
     last_push: Option<Instant>,
     error: Option<String>,
     device_id: String,
     device_name: String,
 }
+
+const RAW_RECENT_CAPACITY: usize = (SAMPLE_RATE as usize) / 4;
 
 impl RingBuffer {
     pub fn new(seconds: f64) -> Self {
@@ -330,6 +365,7 @@ impl RingBuffer {
         Self {
             inner: Mutex::new(RingInner {
                 samples: VecDeque::with_capacity(capacity),
+                raw_recent: VecDeque::with_capacity(RAW_RECENT_CAPACITY),
                 last_push: None,
                 error: None,
                 device_id: "default".to_string(),
@@ -350,6 +386,10 @@ impl RingBuffer {
         }
     }
 
+    pub fn set_microphone(&self, is_microphone: bool) {
+        self.microphone.store(is_microphone, Ordering::Relaxed);
+    }
+
     pub fn push(&self, samples: &[f32], at: Instant) {
         if let Ok(mut guard) = self.inner.lock() {
             for &s in samples {
@@ -357,6 +397,27 @@ impl RingBuffer {
                     guard.samples.pop_front();
                 }
                 guard.samples.push_back(s);
+            }
+            guard.raw_recent.clear();
+            guard.last_push = Some(at);
+            guard.error = None;
+        }
+    }
+
+    /// 推入经过自适应增益均衡的声纹样本，同时记录增益前原始高通样本用于停播与骤降电平检测。
+    pub fn push_with_raw(&self, processed: &[f32], raw: &[f32], at: Instant) {
+        if let Ok(mut guard) = self.inner.lock() {
+            for &s in processed {
+                if guard.samples.len() >= self.capacity {
+                    guard.samples.pop_front();
+                }
+                guard.samples.push_back(s);
+            }
+            for &s in raw {
+                if guard.raw_recent.len() >= RAW_RECENT_CAPACITY {
+                    guard.raw_recent.pop_front();
+                }
+                guard.raw_recent.push_back(s);
             }
             guard.last_push = Some(at);
             guard.error = None;
@@ -375,6 +436,15 @@ impl RingBuffer {
                     guard.samples.pop_front();
                 }
                 guard.samples.push_back(0.0);
+            }
+            if !guard.raw_recent.is_empty() {
+                let raw_capped = count.min(RAW_RECENT_CAPACITY);
+                for _ in 0..raw_capped {
+                    if guard.raw_recent.len() >= RAW_RECENT_CAPACITY {
+                        guard.raw_recent.pop_front();
+                    }
+                    guard.raw_recent.push_back(0.0);
+                }
             }
             guard.last_push = Some(at);
             guard.error = None;
@@ -396,6 +466,7 @@ impl RingBuffer {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.samples.clear();
+            guard.raw_recent.clear();
             guard.last_push = None;
         }
     }
@@ -424,6 +495,40 @@ impl AudioSource for RingBuffer {
             device_id: guard.device_id.clone(),
             is_microphone: self.is_microphone(),
         })
+    }
+
+    fn level(&self) -> f32 {
+        if let Ok(guard) = self.inner.lock() {
+            let Some(end) = guard.last_push else {
+                return 0.0;
+            };
+            if end.elapsed() > Duration::from_millis(1200) {
+                return 0.0;
+            }
+            if !guard.raw_recent.is_empty() {
+                let raw: Vec<f32> = guard.raw_recent.iter().copied().collect();
+                return rms(&raw);
+            }
+        }
+        self.latest(0.25).map(|c| c.rms()).unwrap_or(0.0)
+    }
+
+    fn activity(&self) -> f32 {
+        if let Ok(guard) = self.inner.lock() {
+            let Some(end) = guard.last_push else {
+                return 0.0;
+            };
+            if end.elapsed() > Duration::from_millis(1200) {
+                return 0.0;
+            }
+            if !guard.raw_recent.is_empty() {
+                let raw: Vec<f32> = guard.raw_recent.iter().copied().collect();
+                return spectral_activity(&raw);
+            }
+        }
+        self.latest(0.25)
+            .map(|c| c.spectral_activity())
+            .unwrap_or(0.0)
     }
 
     fn error(&self) -> Option<String> {
@@ -534,5 +639,79 @@ mod tests {
         }
         .normalized();
         assert!(rms(&clip.samples[8000..]) > 0.35);
+    }
+
+    #[test]
+    fn ring_buffer_dual_track_levels_clip_while_preserving_raw_drop() {
+        let ring = RingBuffer::new(2.0);
+        ring.set_device_meta("mobile-mic".into(), "手机麦克风".into(), false, true);
+        let mut proc = MicProcessor::new();
+        let now = Instant::now();
+
+        // 1. 较轻的音乐信号：经 MicProcessor 提升进声纹缓冲，同时保留原始电平
+        let mut music_raw: Vec<f32> = (0..1600)
+            .map(|i| (2.0 * std::f32::consts::PI * 520.0 * i as f32 / 16_000.0).sin() * 0.04)
+            .collect();
+        for _ in 0..8 {
+            let mut processed = music_raw.clone();
+            proc.process(&mut processed);
+            ring.push_with_raw(&processed, &music_raw, now);
+        }
+        let music_raw_level = ring.level();
+        let music_clip_rms = ring.latest(0.5).unwrap().rms();
+        assert!(
+            music_clip_rms > music_raw_level * 2.0,
+            "声纹缓冲应获得增益提升: clip={music_clip_rms}, raw={music_raw_level}"
+        );
+
+        // 2. 停播跌至 1/10 环境底噪：原始电平应如实回落，不被 AGC 掩盖
+        music_raw.iter_mut().for_each(|v| *v *= 0.1);
+        for _ in 0..4 {
+            let mut processed = music_raw.clone();
+            proc.process(&mut processed);
+            ring.push_with_raw(&processed, &music_raw, now);
+        }
+        let noise_raw_level = ring.level();
+        assert!(
+            noise_raw_level < music_raw_level * 0.2,
+            "停播后原始电平应显著回落: noise={noise_raw_level}, music={music_raw_level}"
+        );
+    }
+
+    #[test]
+    fn mic_processor_prevents_floor_drift_and_sudden_peak_clipping() {
+        let mut proc = MicProcessor::new();
+        // 1. 持续播放 30 秒高响度音乐后，noise_floor 不应漂移至误杀轻柔音乐的水平
+        let loud: Vec<f32> = (0..1600)
+            .map(|i| (2.0 * std::f32::consts::PI * 520.0 * i as f32 / 16_000.0).sin() * 0.25)
+            .collect();
+        for _ in 0..300 {
+            let mut block = loud.clone();
+            proc.process(&mut block);
+        }
+        assert!(
+            proc.noise_floor() < 0.002,
+            "持续播放音乐不应推高底噪估计: {}",
+            proc.noise_floor()
+        );
+
+        // 2. 轻音提升后突遇 0.90 强音不得出现硬削波截顶
+        let mut proc2 = MicProcessor::new();
+        let soft: Vec<f32> = (0..1600)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.015)
+            .collect();
+        for _ in 0..30 {
+            let mut block = soft.clone();
+            proc2.process(&mut block);
+        }
+        let mut sudden_loud: Vec<f32> = (0..1600)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.90)
+            .collect();
+        proc2.process(&mut sudden_loud);
+        let peak_after = sudden_loud.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(
+            peak_after <= 0.96,
+            "突发强音应被平滑限幅而非硬削波: {peak_after}"
+        );
     }
 }

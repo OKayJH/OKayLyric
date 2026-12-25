@@ -122,12 +122,17 @@ impl Recognizer for ShazamRecognizer {
     }
 }
 
-/// 过滤频偏/速偏严重矛盾或偏移非法的低置信误匹配，保留正常版与合理的变速/降调版。
-fn is_plausible_match(offset: f64, timeskew: f64, freqskew: f64) -> bool {
+/// 过滤频偏/速偏严重矛盾或末尾位置非法的低置信误匹配，保留正常版、曲首带前置静音切片与合理变速/降调版。
+fn is_plausible_match(offset: f64, timeskew: f64, freqskew: f64, sent_secs: f64) -> bool {
     if !offset.is_finite() || !timeskew.is_finite() || !freqskew.is_finite() {
         return false;
     }
-    if offset < -3.0 {
+    let rate = if timeskew.abs() > 0.008 {
+        1.0 + timeskew
+    } else {
+        1.0
+    };
+    if offset + sent_secs * rate < -2.0 {
         return false;
     }
     if timeskew.abs() > 0.16 || freqskew.abs() > 0.08 {
@@ -159,7 +164,7 @@ pub fn parse_shazam_response(
             .get("frequencyskew")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        is_plausible_match(off, ts, fs)
+        is_plausible_match(off, ts, fs, sent_secs)
     })?;
     let offset = first.get("offset")?.as_f64()?;
     let t = v.get("track")?;
@@ -198,7 +203,7 @@ pub fn parse_shazam_response(
                 .get("frequencyskew")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            if !is_plausible_match(off, s, fs) {
+            if !is_plausible_match(off, s, fs, sent_secs) {
                 return None;
             }
             let r = if s.abs() > 0.008 { 1.0 + s } else { 1.0 };
@@ -263,6 +268,14 @@ mod tests {
         let hit2 = parse_shazam_response(&slowed, 6.0, 220).unwrap();
         assert!((hit2.rate - 0.95).abs() < 1e-9);
         assert!((hit2.offset_secs - (60.0 + 6.0 * 0.95)).abs() < 1e-9);
+
+        // 曲首带前置静音的长切片（offset 为负但切片末尾已进入歌曲正文）应正常保留
+        let pre_roll = json!({
+            "matches": [{"id": "rec-pre", "offset": -5.2, "timeskew": 0.0}],
+            "track": {"key": "k4", "title": "Intro Song", "subtitle": "Singer"}
+        });
+        let hit_pre = parse_shazam_response(&pre_roll, 8.0, 140).unwrap();
+        assert!((hit_pre.offset_secs - 2.8).abs() < 1e-9);
 
         // 频偏与速偏符号矛盾的伪匹配应被拦截过滤
         let bogus = json!({

@@ -339,37 +339,50 @@ class MobileBridgePlugin: Plugin {
     guard rate > 0 else { return }
 
     if let floatChannels = buffer.floatChannelData {
-      let pcmData: Data
+      // 转为 16-bit 单声道 PCM 降低跨桥 Base64 负载一半，同时保留完整声纹精度交由 Rust 63 阶重采样
+      var mono = [Int16](repeating: 0, count: frames)
       if channels == 1 {
-        pcmData = Data(bytes: floatChannels[0], count: frames * MemoryLayout<Float>.size)
+        let ptr = floatChannels[0]
+        for i in 0..<frames {
+          let raw = ptr[i]
+          let safe: Float = raw.isFinite ? raw : 0.0
+          let clamped = max(-1.0, min(1.0, safe))
+          mono[i] = Int16(clamped * 32767.0)
+        }
       } else if format.isInterleaved {
         let src = floatChannels[0]
-        var mono = [Float](repeating: 0, count: frames)
         let inv = 1.0 / Float(channels)
         for i in 0..<frames {
           var sum: Float = 0
           let base = i * channels
           for ch in 0..<channels {
-            sum += src[base + ch]
+            let v = src[base + ch]
+            if v.isFinite {
+              sum += v
+            }
           }
-          mono[i] = sum * inv
+          let clamped = max(-1.0, min(1.0, sum * inv))
+          mono[i] = Int16(clamped * 32767.0)
         }
-        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
       } else {
-        var mono = [Float](repeating: 0, count: frames)
         let inv = 1.0 / Float(channels)
-        for ch in 0..<channels {
-          let ptr = floatChannels[ch]
-          for i in 0..<frames {
-            mono[i] += ptr[i] * inv
+        for i in 0..<frames {
+          var sum: Float = 0
+          for ch in 0..<channels {
+            let v = floatChannels[ch][i]
+            if v.isFinite {
+              sum += v
+            }
           }
+          let clamped = max(-1.0, min(1.0, sum * inv))
+          mono[i] = Int16(clamped * 32767.0)
         }
-        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
       }
+      let pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
 
       audioSendQueue.async {
         let event = AudioChunkEvent(
-          encoding: "f32",
+          encoding: "pcm16",
           data: pcmData.base64EncodedString(),
           sampleRate: rate,
           channels: 1,

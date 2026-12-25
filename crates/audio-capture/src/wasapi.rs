@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::resample::Resampler;
-use crate::ring::{AudioSource, MicHighPass, RingBuffer, SAMPLE_RATE};
+use crate::ring::{AudioSource, MicHighPass, MicProcessor, RingBuffer, SAMPLE_RATE};
 
 /// 环形缓冲区保留时长（秒），满足 Shazam 最长 12 秒指纹窗口及重采样余量。
 pub const RING_SECONDS: f64 = 15.0;
@@ -703,8 +703,10 @@ mod win_impl {
         let mut active: Option<OpenedStream> = None;
         let mut resampler: Option<Resampler> = None;
         let mut mic_hp = MicHighPass::new();
+        let mut mic_proc = MicProcessor::new();
         let mut conv_buf: Vec<f32> = Vec::with_capacity(4096);
         let mut out_buf: Vec<f32> = Vec::with_capacity(2048);
+        let mut raw_buf: Vec<f32> = Vec::with_capacity(2048);
 
         let mut opened_at = Instant::now();
         let mut last_frame_at = Instant::now();
@@ -736,6 +738,7 @@ mod win_impl {
                                 ring.clear_error();
                                 resampler = Some(Resampler::new(stream.sample_rate, stream.channels));
                                 mic_hp.reset();
+                                mic_proc = MicProcessor::new();
                                 opened_at = Instant::now();
                                 last_frame_at = Instant::now();
                                 failures = 0;
@@ -840,8 +843,13 @@ mod win_impl {
                         if !out_buf.is_empty() {
                             if kind == AudioInputKind::Microphone {
                                 mic_hp.process(&mut out_buf);
+                                raw_buf.clear();
+                                raw_buf.extend_from_slice(&out_buf);
+                                mic_proc.process(&mut out_buf);
+                                ring.push_with_raw(&out_buf, &raw_buf, Instant::now());
+                            } else {
+                                ring.push(&out_buf, Instant::now());
                             }
-                            ring.push(&out_buf, Instant::now());
                         }
                     }
 

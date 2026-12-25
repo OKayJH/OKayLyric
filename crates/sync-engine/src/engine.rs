@@ -44,22 +44,28 @@ pub enum EngineState {
 /// 引擎运行参数配置（测试中可缩短时间参数实现毫秒级确定性验证）。
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
-    /// 首次识曲所需的连续活跃音频时长（秒）。
+    /// 首次识曲所需的连续活跃音频时长（秒，用于系统内录无损通道）。
     pub first_clip_secs: f64,
+    /// 麦克风首次识曲所需的连续活跃音频时长（秒，保证环境声纹充足稳定）。
+    pub mic_first_clip_secs: f64,
     /// 单次识曲发送的最大音频时长（秒）。
     pub max_clip_secs: f64,
     /// 首轮未命中后的重试延迟序列（秒）。
     pub retry_delays_secs: Vec<f64>,
     /// 连续重试均未命中后的冷却时长（秒）。
     pub not_found_cooldown_secs: f64,
-    /// 同步状态下后台静默纠偏间隔（秒，默认 7.0s）。
+    /// 同步状态下后台静默纠偏间隔（秒）。
     pub resync_interval_secs: f64,
     /// SMTC 持续维护时间轴时的低频声纹核验间隔（秒）。
     pub smtc_resync_interval_secs: f64,
-    /// 静默纠偏发送的音频时长（秒）。
+    /// 系统内录静默纠偏发送的音频时长（秒）。
     pub resync_clip_secs: f64,
-    /// 静音间隙或能量突变后的快速确认切片时长（秒）。
+    /// 麦克风静默纠偏发送的音频时长（秒）。
+    pub mic_resync_clip_secs: f64,
+    /// 系统内录静音间隙或能量突变后的快速确认切片时长（秒）。
     pub quick_confirm_clip_secs: f64,
+    /// 麦克风静音间隙或音量骤降后的快速确认切片时长（秒）。
+    pub mic_quick_confirm_clip_secs: f64,
     /// 触发快速确认的静音间隙阈值（秒）。
     pub gap_trigger_secs: f64,
     /// 两次识别之间的最小间隔（秒）。
@@ -108,13 +114,16 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             first_clip_secs: 3.0,
+            mic_first_clip_secs: 4.8,
             max_clip_secs: 10.0,
-            retry_delays_secs: vec![1.2, 2.0, 3.0],
-            not_found_cooldown_secs: 8.0,
-            resync_interval_secs: 7.0,
+            retry_delays_secs: vec![2.0, 3.0, 4.0],
+            not_found_cooldown_secs: 12.0,
+            resync_interval_secs: 15.0,
             smtc_resync_interval_secs: 60.0,
             resync_clip_secs: 4.5,
+            mic_resync_clip_secs: 5.5,
             quick_confirm_clip_secs: 3.5,
+            mic_quick_confirm_clip_secs: 4.2,
             gap_trigger_secs: 0.35,
             min_check_spacing_secs: 2.5,
             verify_short_clip_below_secs: 4.2,
@@ -123,11 +132,11 @@ impl Default for EngineConfig {
             hold_lyrics_until_next_track: true,
             ended_poll_interval_secs: 4.0,
             max_hold_poll_interval_secs: 12.0,
-            hint_check_spacing_secs: 1.2,
+            hint_check_spacing_secs: 1.5,
             mic_gap_trigger_secs: 0.35,
             silence_rms: 0.0008,
-            mic_silence_rms: 0.0003,
-            spectral_activity_threshold: 0.008,
+            mic_silence_rms: 0.0004,
+            spectral_activity_threshold: 0.010,
             pause_after_secs: 1.5,
             mic_pause_after_secs: 6.0,
             forget_after_secs: 30.0,
@@ -737,8 +746,23 @@ impl SyncEngine {
             self.cfg.spectral_activity_threshold,
         );
 
-        // 麦克风始终拾取环境底噪，音量相对音乐基线骤降同样视为停播或换歌间隙
-        let quiet = !reading.is_active || (is_mic && reading.dip);
+        let (first_clip_secs, resync_clip_secs, quick_confirm_clip_secs) = if is_mic {
+            (
+                self.cfg.mic_first_clip_secs,
+                self.cfg.mic_resync_clip_secs,
+                self.cfg.mic_quick_confirm_clip_secs,
+            )
+        } else {
+            (
+                self.cfg.first_clip_secs,
+                self.cfg.resync_clip_secs,
+                self.cfg.quick_confirm_clip_secs,
+            )
+        };
+
+        let in_track = matches!(self.state, EngineState::Synced | EngineState::Resyncing);
+        // 相对骤降仅用于已锁定曲目后的停播与换歌间隙检测；首识阶段仅看绝对活跃度，避免乐句强弱起伏打断缓冲积累
+        let quiet = !reading.is_active || (is_mic && in_track && reading.dip);
         if reading.is_active {
             self.hard_silent_since = None;
             self.active_since.get_or_insert(now);
@@ -816,7 +840,7 @@ impl SyncEngine {
                 if quiet && silent_for >= pause_after {
                     self.state = EngineState::Idle;
                 } else if !self.in_flight
-                    && fresh >= self.cfg.first_clip_secs
+                    && fresh >= first_clip_secs
                     && now >= self.next_attempt
                     && !self.recognizers.is_empty()
                 {
@@ -929,7 +953,7 @@ impl SyncEngine {
                 if !self.in_flight && now >= self.next_attempt && !self.recognizers.is_empty() {
                     let since_last = now.saturating_duration_since(self.last_check).as_secs_f64();
 
-                    // 麦克风保持模式：音量相对基线骤降后，仅截取骤降段音频快速探测是否已停播
+                    // 麦克风保持模式：音量相对基线骤降后，仅截取骤降段音频探测是否已停播
                     if hold_mode && is_mic && quiet && !ended_now {
                         let first_probe = self.quiet_probe_at.is_none();
                         let spacing = if first_probe {
@@ -937,9 +961,9 @@ impl SyncEngine {
                         } else {
                             self.cfg.resync_interval_secs
                         };
-                        let probe_wait = self.cfg.first_clip_secs.min(2.4);
+                        let probe_wait = first_clip_secs.min(3.0);
                         if silent_for >= probe_wait && since_last >= spacing {
-                            let len = silent_for.min(self.cfg.quick_confirm_clip_secs);
+                            let len = silent_for.min(quick_confirm_clip_secs);
                             if self.spawn_recognition(RecPurpose::Resync, len, now, true) {
                                 self.quiet_probe_at = Some(now);
                                 self.state = EngineState::Resyncing;
@@ -957,7 +981,8 @@ impl SyncEngine {
                             .min(self.cfg.max_clip_secs);
                         (true, target_len, target_len, fresh)
                     } else if ended_now {
-                        // 冻结保持期间：声音恢复或处于低音量新歌（reading.is_active 但仍低于旧基线）时按节奏轮询检测
+                        // 冻结保持期间：声音恢复或处于低音量新歌（reading.is_active 但仍低于旧基线）时按节奏轮询检测；
+                        // 连续轮询时放宽切片上限至 max_clip_secs，避免环境噪声下被短切片拖累
                         let spacing = if self.switch_hint && !quiet {
                             self.cfg.hint_check_spacing_secs
                         } else if misses > 3 {
@@ -970,24 +995,21 @@ impl SyncEngine {
                             self.cfg.ended_poll_interval_secs
                         };
                         let usable = if !quiet { fresh } else { active_for };
-                        let target_len = usable
-                            .min(self.cfg.resync_clip_secs)
-                            .max(self.cfg.first_clip_secs);
+                        let target_len = usable.min(self.cfg.max_clip_secs).max(first_clip_secs);
                         (
                             since_last >= spacing && reading.is_active,
                             target_len,
-                            self.cfg.first_clip_secs,
+                            first_clip_secs,
                             usable,
                         )
                     } else if self.confirm_requested && self.switch_hint {
-                        // 刚经历静音或音量骤降间隙：用间隙之后的短切片尽快确认是否已换歌
-                        let target_len = fresh
-                            .min(self.cfg.quick_confirm_clip_secs)
-                            .max(self.cfg.first_clip_secs);
+                        // 刚经历静音或音量骤降间隙：用间隙之后的完整新歌切片尽快确认是否已换歌
+                        let min_needed = first_clip_secs.min(quick_confirm_clip_secs);
+                        let target_len = fresh.min(self.cfg.max_clip_secs).max(min_needed);
                         (
                             since_last >= self.cfg.hint_check_spacing_secs,
                             target_len,
-                            self.cfg.first_clip_secs,
+                            min_needed,
                             fresh,
                         )
                     } else if self.confirm_requested {
@@ -997,16 +1019,14 @@ impl SyncEngine {
                             self.cfg.min_check_spacing_secs
                         };
                         let min_needed = if self.pending_switch.is_some() {
-                            self.cfg.first_clip_secs
+                            first_clip_secs.min(quick_confirm_clip_secs)
                         } else {
-                            self.cfg.quick_confirm_clip_secs
+                            quick_confirm_clip_secs
                         };
                         let target_len = if self.pending_switch.is_some() {
-                            fresh
-                                .min(self.cfg.quick_confirm_clip_secs)
-                                .max(self.cfg.first_clip_secs)
+                            fresh.min(resync_clip_secs).max(min_needed)
                         } else {
-                            self.cfg.quick_confirm_clip_secs
+                            quick_confirm_clip_secs
                         };
                         (since_last >= spacing, target_len, min_needed, fresh)
                     } else {
@@ -1017,8 +1037,8 @@ impl SyncEngine {
                         };
                         (
                             since_last >= interval,
-                            self.cfg.resync_clip_secs,
-                            self.cfg.resync_clip_secs,
+                            resync_clip_secs,
+                            resync_clip_secs,
                             fresh,
                         )
                     };
@@ -1588,13 +1608,16 @@ mod tests {
     fn fast_cfg() -> EngineConfig {
         EngineConfig {
             first_clip_secs: 0.08,
+            mic_first_clip_secs: 0.08,
             max_clip_secs: 0.2,
             retry_delays_secs: vec![0.05],
             not_found_cooldown_secs: 0.2,
             resync_interval_secs: 0.15,
             smtc_resync_interval_secs: 0.5,
             resync_clip_secs: 0.05,
+            mic_resync_clip_secs: 0.05,
             quick_confirm_clip_secs: 0.05,
+            mic_quick_confirm_clip_secs: 0.05,
             gap_trigger_secs: 0.05,
             min_check_spacing_secs: 0.05,
             verify_short_clip_below_secs: 0.0,
@@ -2117,7 +2140,9 @@ mod tests {
         let mut cfg = fast_cfg();
         cfg.hold_lyrics_until_next_track = true;
         cfg.first_clip_secs = 0.25;
+        cfg.mic_first_clip_secs = 0.25;
         cfg.quick_confirm_clip_secs = 0.25;
+        cfg.mic_quick_confirm_clip_secs = 0.25;
         cfg.resync_interval_secs = 5.0; // 拉长常规纠偏周期，确保只能依靠停播探测快速冻结
 
         let engine = SyncEngine::new(
@@ -2200,6 +2225,7 @@ mod tests {
         let mut cfg = fast_cfg();
         cfg.hold_lyrics_until_next_track = true;
         cfg.first_clip_secs = 0.24;
+        cfg.mic_first_clip_secs = 0.24;
         cfg.mic_gap_trigger_secs = 0.08;
         cfg.gap_trigger_secs = 0.06;
         cfg.resync_interval_secs = 4.0;
@@ -2302,6 +2328,57 @@ mod tests {
             assert!(!s.playback_paused);
             assert!(s.rate > 0.0);
         }
+
+        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mic_initial_listening_does_not_reset_on_dynamic_dip() {
+        // 模拟歌曲前奏强弱起伏：首识阶段音量相对前拍骤降但仍高于静音门限，不得清零缓冲计时
+        let source = Arc::new(MockSource::new_mic());
+        let rec = Arc::new(MockRecognizer {
+            current_song: Mutex::new(Some(("稻香".into(), "周杰伦".into(), 12.0, 223.0))),
+            offset_bias: Mutex::new(0.0),
+        });
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let lyrics_svc = Arc::new(MultiSourceLyricsService::with_providers(
+            Arc::new(MockLyrics),
+            Arc::new(MockLyrics),
+            Some(store.clone()),
+            false,
+        ));
+
+        let mut cfg = fast_cfg();
+        cfg.mic_first_clip_secs = 0.24;
+        cfg.mic_pause_after_secs = 0.40;
+        cfg.hold_lyrics_until_next_track = true;
+
+        let engine = SyncEngine::new(
+            cfg,
+            CaptureMode::Microphone,
+            source.clone(),
+            RecognizerChain {
+                recognizers: vec![rec],
+            },
+            lyrics_svc,
+            Some(store),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
+        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+
+        // 0.12s 强音鼓点 -> 0.22s 轻柔人声（低于 0.20 * 0.36 = 0.072，会触发 dip 但仍活跃）
+        source.set_signal(0.20, 0.16);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        source.set_signal(0.03, 0.12);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        assert_eq!(
+            snap_rx.borrow().track.as_ref().map(|t| t.title.as_str()),
+            Some("稻香"),
+            "首识阶段遇到轻柔段落不应被 dip 清零计时"
+        );
 
         cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
         handle.await.unwrap();
