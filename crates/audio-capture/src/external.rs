@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::resample::Resampler;
-use crate::ring::{AudioSource, MicProcessor, RingBuffer, SAMPLE_RATE};
+use crate::ring::{AudioSource, MicHighPass, RingBuffer, SAMPLE_RATE};
 use crate::wasapi::RING_SECONDS;
 
 struct ExternalState {
     resampler: Resampler,
-    mic_proc: MicProcessor,
+    mic_hp: MicHighPass,
     sample_rate: u32,
     channels: u16,
     is_microphone: bool,
@@ -46,7 +46,7 @@ impl ExternalAudioHandle {
             ring,
             state: Arc::new(Mutex::new(ExternalState {
                 resampler: Resampler::new(sample_rate.max(8000), channels.max(1)),
-                mic_proc: MicProcessor::new(),
+                mic_hp: MicHighPass::new(),
                 sample_rate: sample_rate.max(8000),
                 channels: channels.max(1),
                 is_microphone,
@@ -71,11 +71,12 @@ impl ExternalAudioHandle {
         if let Ok(mut guard) = self.state.lock() {
             if guard.sample_rate != rate || guard.channels != ch {
                 guard.resampler = Resampler::new(rate, ch);
+                guard.mic_hp.reset();
                 guard.sample_rate = rate;
                 guard.channels = ch;
             }
             if guard.is_microphone != is_microphone {
-                guard.mic_proc = MicProcessor::new();
+                guard.mic_hp.reset();
                 guard.is_microphone = is_microphone;
             }
         }
@@ -122,7 +123,7 @@ impl ExternalAudioHandle {
             }
             if !state.out_scratch.is_empty() {
                 if state.is_microphone {
-                    state.mic_proc.process(&mut state.out_scratch);
+                    state.mic_hp.process(&mut state.out_scratch);
                 }
                 self.ring.push(&state.out_scratch, Instant::now());
             }
@@ -145,7 +146,7 @@ impl ExternalAudioHandle {
             }
             if !state.out_scratch.is_empty() {
                 if state.is_microphone {
-                    state.mic_proc.process(&mut state.out_scratch);
+                    state.mic_hp.process(&mut state.out_scratch);
                 }
                 self.ring.push(&state.out_scratch, Instant::now());
             }

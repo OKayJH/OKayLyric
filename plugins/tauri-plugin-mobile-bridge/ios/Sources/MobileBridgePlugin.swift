@@ -72,14 +72,43 @@ private struct CaptureStatusEvent: Encodable {
 }
 
 class MobileBridgePlugin: Plugin {
+  private let audioSendQueue = DispatchQueue(
+    label: "com.okayjh.okaylyric.audio-send",
+    qos: .userInitiated
+  )
   private var eventChannel: Channel?
   private var audioEngine: AVAudioEngine?
-  private var audioConverter: AVAudioConverter?
   private var mediaTimer: Timer?
-  private var lastMediaKey: String = ""
+  private var lastMediaTitle: String = ""
+  private var lastMediaArtist: String = ""
+  private var lastMediaPlaying: Bool? = nil
+  private var lastMediaPos: Double? = nil
+  private var lastMediaSampledAt: Date? = nil
+  private var lastMediaActive: Bool = false
   private var currentMode: String = "auto"
+  private var shouldBeCapturing: Bool = false
+  private var audioObserversRegistered: Bool = false
+  private var appleMusicObserversRegistered: Bool = false
+  private var pendingRestartWork: DispatchWorkItem?
 
   private var pipControllerBox: AnyObject?
+
+  deinit {
+    pendingRestartWork?.cancel()
+    NotificationCenter.default.removeObserver(self)
+    if let engine = audioEngine {
+      engine.inputNode.removeTap(onBus: 0)
+      engine.stop()
+    }
+    let timerToStop = mediaTimer
+    let shouldEndMusicNotifications = appleMusicObserversRegistered
+    DispatchQueue.main.async {
+      timerToStop?.invalidate()
+      if shouldEndMusicNotifications {
+        MPMusicPlayerController.systemMusicPlayer.endGeneratingPlaybackNotifications()
+      }
+    }
+  }
 
   @available(iOS 15.0, *)
   private func getPipController() -> PipLyricsController {
@@ -93,14 +122,32 @@ class MobileBridgePlugin: Plugin {
 
   @objc public func registerEventChannel(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(RegisterChannelArgs.self)
-    self.eventChannel = args.handler
-    invoke.resolve(["ok": true] as JsonObject)
+    DispatchQueue.main.async {
+      self.eventChannel = args.handler
+      self.ensureAudioObservers()
+      // 解耦 Apple Music 与麦克风权限：授权音乐媒体库后即可即时直连同步
+      self.startAppleMusicMonitoringOnMain()
+      invoke.resolve(["ok": true] as JsonObject)
+    }
   }
 
   @objc public func startCapture(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(StartCaptureArgs.self)
-    currentMode = args.mode ?? "auto"
-    stopCaptureInternal()
+    let mode = args.mode ?? "auto"
+    DispatchQueue.main.async {
+      self.currentMode = mode
+      self.shouldBeCapturing = true
+      self.ensureAudioObservers()
+      self.startAppleMusicMonitoringOnMain()
+      let started = self.startAudioEngineOnMain()
+      invoke.resolve(["started": started] as JsonObject)
+    }
+  }
+
+  private func startAudioEngineOnMain() -> Bool {
+    pendingRestartWork?.cancel()
+    pendingRestartWork = nil
+    stopAudioEngineOnMain()
 
     let session = AVAudioSession.sharedInstance()
     if session.recordPermission != .granted {
@@ -110,15 +157,15 @@ class MobileBridgePlugin: Plugin {
         deviceName: "iPhone 麦克风",
         error: "请先授予麦克风权限以开启听歌识曲"
       )
-      invoke.resolve(["started": false] as JsonObject)
-      return
+      return false
     }
 
     do {
+      // 保留 A2DP 高音质蓝牙播放通道，避免 .allowBluetooth 强制降质为通话单声道
       try session.setCategory(
         .playAndRecord,
         mode: .measurement,
-        options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth]
+        options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
       )
       try session.setActive(true)
     } catch {
@@ -126,10 +173,9 @@ class MobileBridgePlugin: Plugin {
         running: false,
         mode: currentMode,
         deviceName: "iPhone 麦克风",
-        error: "初始化音频会话失败: \(error.localizedDescription)"
+        error: "初始化音频会话失败，请稍后重试"
       )
-      invoke.resolve(["started": false] as JsonObject)
-      return
+      return false
     }
 
     let engine = AVAudioEngine()
@@ -142,22 +188,13 @@ class MobileBridgePlugin: Plugin {
         deviceName: "iPhone 麦克风",
         error: "未检测到可用麦克风输入流"
       )
-      invoke.resolve(["started": false] as JsonObject)
-      return
+      return false
     }
 
-    let targetFormat = AVAudioFormat(
-      commonFormat: .pcmFormatInt16,
-      sampleRate: 16000,
-      channels: 1,
-      interleaved: true
-    )
-    if let target = targetFormat {
-      audioConverter = AVAudioConverter(from: inputFormat, to: target)
-    }
-
+    let channelRef = eventChannel
+    // 直接透传原生采样率单声道 PCM 给 Rust 63 阶 Sinc 重采样器，消除 AVAudioConverter 帧边界断层
     inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-      self?.handleAudioBuffer(buffer: buffer, inputFormat: inputFormat, targetFormat: targetFormat)
+      self?.handleAudioBuffer(buffer: buffer, channel: channelRef)
     }
 
     do {
@@ -165,24 +202,28 @@ class MobileBridgePlugin: Plugin {
       try engine.start()
       audioEngine = engine
       emitStatus(running: true, mode: currentMode, deviceName: "iPhone 麦克风", error: nil)
-      startAppleMusicPolling()
-      invoke.resolve(["started": true] as JsonObject)
+      return true
     } catch {
       inputNode.removeTap(onBus: 0)
       emitStatus(
         running: false,
         mode: currentMode,
         deviceName: "iPhone 麦克风",
-        error: "启动音频采集失败: \(error.localizedDescription)"
+        error: "启动音频采集失败，请检查麦克风是否被其他应用占用"
       )
-      invoke.resolve(["started": false] as JsonObject)
+      return false
     }
   }
 
   @objc public func stopCapture(_ invoke: Invoke) {
-    stopCaptureInternal()
-    emitStatus(running: false, mode: currentMode, deviceName: "iPhone 麦克风", error: nil)
-    invoke.resolve(["stopped": true] as JsonObject)
+    DispatchQueue.main.async {
+      self.shouldBeCapturing = false
+      self.pendingRestartWork?.cancel()
+      self.pendingRestartWork = nil
+      self.stopAudioEngineOnMain()
+      self.emitStatus(running: false, mode: self.currentMode, deviceName: "iPhone 麦克风", error: nil)
+      invoke.resolve(["stopped": true] as JsonObject)
+    }
   }
 
   @objc public func setOverlayEnabled(_ invoke: Invoke) throws {
@@ -221,26 +262,34 @@ class MobileBridgePlugin: Plugin {
   }
 
   @objc public func getPermissions(_ invoke: Invoke) {
-    invoke.resolve(currentPermissions())
+    DispatchQueue.main.async {
+      invoke.resolve(self.currentPermissions())
+    }
   }
 
   @objc public func requestPermission(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(RequestPermissionArgs.self)
     switch args.kind {
     case "microphone":
-      AVAudioSession.sharedInstance().requestRecordPermission { _ in
+      AVAudioSession.sharedInstance().requestRecordPermission { [weak self] _ in
         DispatchQueue.main.async {
+          guard let self = self else { return }
           invoke.resolve(self.currentPermissions())
         }
       }
     case "appleMusic":
-      MPMediaLibrary.requestAuthorization { _ in
+      MPMediaLibrary.requestAuthorization { [weak self] _ in
         DispatchQueue.main.async {
+          guard let self = self else { return }
+          self.startAppleMusicMonitoringOnMain()
+          self.pollAppleMusicSessionOnMain(force: true)
           invoke.resolve(self.currentPermissions())
         }
       }
     default:
-      invoke.resolve(currentPermissions())
+      DispatchQueue.main.async {
+        invoke.resolve(self.currentPermissions())
+      }
     }
   }
 
@@ -281,69 +330,190 @@ class MobileBridgePlugin: Plugin {
     )
   }
 
-  private func handleAudioBuffer(
-    buffer: AVAudioPCMBuffer,
-    inputFormat: AVAudioFormat,
-    targetFormat: AVAudioFormat?
-  ) {
-    guard let channel = eventChannel else { return }
-    if let converter = audioConverter, let target = targetFormat {
-      let ratio = target.sampleRate / max(1.0, inputFormat.sampleRate)
-      let capacity = AVAudioFrameCount(max(1, Int(Double(buffer.frameLength) * ratio) + 64))
-      guard let outBuffer = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
-        return
-      }
-      var provided = false
-      var convErr: NSError?
-      let status = converter.convert(to: outBuffer, error: &convErr) { _, outStatus in
-        if provided {
-          outStatus.pointee = .noDataNow
-          return nil
+  private func handleAudioBuffer(buffer: AVAudioPCMBuffer, channel: Channel?) {
+    guard let channel = channel, buffer.frameLength > 0 else { return }
+    let format = buffer.format
+    let frames = Int(buffer.frameLength)
+    let channels = max(1, Int(format.channelCount))
+    let rate = Int(format.sampleRate.rounded())
+    guard rate > 0 else { return }
+
+    if let floatChannels = buffer.floatChannelData {
+      let pcmData: Data
+      if channels == 1 {
+        pcmData = Data(bytes: floatChannels[0], count: frames * MemoryLayout<Float>.size)
+      } else if format.isInterleaved {
+        let src = floatChannels[0]
+        var mono = [Float](repeating: 0, count: frames)
+        let inv = 1.0 / Float(channels)
+        for i in 0..<frames {
+          var sum: Float = 0
+          let base = i * channels
+          for ch in 0..<channels {
+            sum += src[base + ch]
+          }
+          mono[i] = sum * inv
         }
-        provided = true
-        outStatus.pointee = .haveData
-        return buffer
+        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
+      } else {
+        var mono = [Float](repeating: 0, count: frames)
+        let inv = 1.0 / Float(channels)
+        for ch in 0..<channels {
+          let ptr = floatChannels[ch]
+          for i in 0..<frames {
+            mono[i] += ptr[i] * inv
+          }
+        }
+        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
       }
-      if status != .error, outBuffer.frameLength > 0, let int16Ptr = outBuffer.int16ChannelData {
-        let byteLen = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
-        let data = Data(bytes: int16Ptr[0], count: byteLen)
+
+      audioSendQueue.async {
         let event = AudioChunkEvent(
-          encoding: "pcm16",
-          data: data.base64EncodedString(),
-          sampleRate: 16000,
+          encoding: "f32",
+          data: pcmData.base64EncodedString(),
+          sampleRate: rate,
           channels: 1,
           isMicrophone: true
         )
         try? channel.send(event)
-        return
       }
+      return
     }
 
-    // 转换器不可用时直接发送单声道 Float32，由 Rust 端重采样
-    if let floatPtr = buffer.floatChannelData, buffer.frameLength > 0 {
-      let byteLen = Int(buffer.frameLength) * MemoryLayout<Float>.size
-      let data = Data(bytes: floatPtr[0], count: byteLen)
-      let event = AudioChunkEvent(
-        encoding: "f32",
-        data: data.base64EncodedString(),
-        sampleRate: Int(inputFormat.sampleRate),
-        channels: 1,
-        isMicrophone: true
+    if let int16Channels = buffer.int16ChannelData {
+      let pcmData: Data
+      if channels == 1 {
+        pcmData = Data(bytes: int16Channels[0], count: frames * MemoryLayout<Int16>.size)
+      } else if format.isInterleaved {
+        let src = int16Channels[0]
+        var mono = [Int16](repeating: 0, count: frames)
+        for i in 0..<frames {
+          var sum: Int32 = 0
+          let base = i * channels
+          for ch in 0..<channels {
+            sum += Int32(src[base + ch])
+          }
+          mono[i] = Int16(clamping: sum / Int32(channels))
+        }
+        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
+      } else {
+        var mono = [Int16](repeating: 0, count: frames)
+        for i in 0..<frames {
+          var sum: Int32 = 0
+          for ch in 0..<channels {
+            sum += Int32(int16Channels[ch][i])
+          }
+          mono[i] = Int16(clamping: sum / Int32(channels))
+        }
+        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
+      }
+
+      audioSendQueue.async {
+        let event = AudioChunkEvent(
+          encoding: "pcm16",
+          data: pcmData.base64EncodedString(),
+          sampleRate: rate,
+          channels: 1,
+          isMicrophone: true
+        )
+        try? channel.send(event)
+      }
+    }
+  }
+
+  private func ensureAudioObservers() {
+    guard !audioObserversRegistered else { return }
+    audioObserversRegistered = true
+    let nc = NotificationCenter.default
+    nc.addObserver(
+      self,
+      selector: #selector(handleAudioInterruption(_:)),
+      name: AVAudioSession.interruptionNotification,
+      object: nil
+    )
+    nc.addObserver(
+      self,
+      selector: #selector(handleAudioRouteChange(_:)),
+      name: AVAudioSession.routeChangeNotification,
+      object: nil
+    )
+  }
+
+  @objc private func handleAudioInterruption(_ notification: Notification) {
+    guard
+      let info = notification.userInfo,
+      let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+      let type = AVAudioSession.InterruptionType(rawValue: rawType),
+      type == .ended
+    else { return }
+    scheduleEngineRestart()
+  }
+
+  @objc private func handleAudioRouteChange(_ notification: Notification) {
+    guard
+      let info = notification.userInfo,
+      let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
+    else { return }
+    // 忽略自身调用 setCategory / setActive 触发的 .categoryChange / .override，避免无限重启循环
+    switch reason {
+    case .newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange:
+      scheduleEngineRestart()
+    default:
+      break
+    }
+  }
+
+  private func scheduleEngineRestart() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, self.shouldBeCapturing else { return }
+      self.pendingRestartWork?.cancel()
+      let work = DispatchWorkItem { [weak self] in
+        guard let self = self, self.shouldBeCapturing else { return }
+        _ = self.startAudioEngineOnMain()
+      }
+      self.pendingRestartWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+  }
+
+  private func startAppleMusicMonitoringOnMain() {
+    guard MPMediaLibrary.authorizationStatus() == .authorized else { return }
+    if !appleMusicObserversRegistered {
+      appleMusicObserversRegistered = true
+      let player = MPMusicPlayerController.systemMusicPlayer
+      player.beginGeneratingPlaybackNotifications()
+      let nc = NotificationCenter.default
+      nc.addObserver(
+        self,
+        selector: #selector(handleAppleMusicChanged),
+        name: .MPMusicPlayerControllerNowPlayingItemDidChange,
+        object: player
       )
-      try? channel.send(event)
+      nc.addObserver(
+        self,
+        selector: #selector(handleAppleMusicChanged),
+        name: .MPMusicPlayerControllerPlaybackStateDidChange,
+        object: player
+      )
     }
-  }
-
-  private func startAppleMusicPolling() {
-    DispatchQueue.main.async {
-      self.mediaTimer?.invalidate()
-      self.mediaTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-        self?.pollAppleMusicSession()
+    if mediaTimer == nil {
+      let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+        self?.pollAppleMusicSessionOnMain(force: false)
       }
+      RunLoop.main.add(timer, forMode: .common)
+      mediaTimer = timer
+    }
+    pollAppleMusicSessionOnMain(force: false)
+  }
+
+  @objc private func handleAppleMusicChanged() {
+    DispatchQueue.main.async { [weak self] in
+      self?.pollAppleMusicSessionOnMain(force: true)
     }
   }
 
-  private func pollAppleMusicSession() {
+  private func pollAppleMusicSessionOnMain(force: Bool) {
     guard let channel = eventChannel else { return }
     guard MPMediaLibrary.authorizationStatus() == .authorized else { return }
     let player = MPMusicPlayerController.systemMusicPlayer
@@ -351,8 +521,13 @@ class MobileBridgePlugin: Plugin {
       let title = item.title,
       !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else {
-      if !lastMediaKey.isEmpty {
-        lastMediaKey = ""
+      if lastMediaActive || force {
+        lastMediaActive = false
+        lastMediaTitle = ""
+        lastMediaArtist = ""
+        lastMediaPlaying = nil
+        lastMediaPos = nil
+        lastMediaSampledAt = nil
         let ev = MediaSessionEvent(
           active: false,
           title: "",
@@ -369,17 +544,48 @@ class MobileBridgePlugin: Plugin {
     }
 
     let artist = item.artist ?? ""
-    let isPlaying = player.playbackState == .playing
+    let pbState = player.playbackState
+    let playingOpt: Bool?
+    switch pbState {
+    case .playing:
+      playingOpt = true
+    case .paused, .stopped, .interrupted:
+      playingOpt = false
+    default:
+      playingOpt = nil
+    }
     let pos = player.currentPlaybackTime
     let validPos = pos.isFinite && pos >= 0 ? pos : nil
     let dur = item.playbackDuration
     let validDur = dur.isFinite && dur > 1.0 ? dur : nil
+    let now = Date()
 
-    let key = "\(title)|\(artist)|\(isPlaying)|\(Int((validPos ?? 0) / 2))"
-    if key == lastMediaKey {
+    var significantChange = force
+      || !lastMediaActive
+      || title != lastMediaTitle
+      || artist != lastMediaArtist
+      || playingOpt != lastMediaPlaying
+
+    if !significantChange, let curPos = validPos, let prevPos = lastMediaPos {
+      let elapsed = lastMediaSampledAt.map { max(0.0, now.timeIntervalSince($0)) } ?? 0.0
+      let expected = (lastMediaPlaying == true) ? (prevPos + elapsed) : prevPos
+      if abs(curPos - expected) > 1.2 {
+        significantChange = true
+      }
+    } else if !significantChange, (validPos == nil) != (lastMediaPos == nil) {
+      significantChange = true
+    }
+
+    if !significantChange {
       return
     }
-    lastMediaKey = key
+
+    lastMediaActive = true
+    lastMediaTitle = title
+    lastMediaArtist = artist
+    lastMediaPlaying = playingOpt
+    lastMediaPos = validPos
+    lastMediaSampledAt = now
 
     let ev = MediaSessionEvent(
       active: true,
@@ -389,22 +595,17 @@ class MobileBridgePlugin: Plugin {
       appId: "com.apple.Music",
       durationSecs: validDur,
       positionSecs: validPos,
-      playing: isPlaying
+      playing: playingOpt
     )
     try? channel.send(ev)
   }
 
-  private func stopCaptureInternal() {
-    DispatchQueue.main.async {
-      self.mediaTimer?.invalidate()
-      self.mediaTimer = nil
-    }
+  private func stopAudioEngineOnMain() {
     if let engine = audioEngine {
       engine.inputNode.removeTap(onBus: 0)
       engine.stop()
       audioEngine = nil
     }
-    audioConverter = nil
   }
 
   private func emitStatus(running: Bool, mode: String, deviceName: String, error: String?) {

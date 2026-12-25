@@ -18,11 +18,16 @@ final class PipLyricsController: NSObject,
   private var hostView: UIView?
   private var displayLayer: AVSampleBufferDisplayLayer?
   private var pipController: AVPictureInPictureController?
+  private var pendingStartWork: DispatchWorkItem?
   private var isActive = false
 
   private var lastTitle = "OKayLyric"
   private var lastMainLine = "等待播放音乐"
   private var lastSubLine = ""
+
+  deinit {
+    pendingStartWork?.cancel()
+  }
 
   func isSupported() -> Bool {
     return AVPictureInPictureController.isPictureInPictureSupported()
@@ -30,13 +35,13 @@ final class PipLyricsController: NSObject,
 
   func setEnabled(_ enabled: Bool, rootView: UIView?) -> Bool {
     guard isSupported() else { return false }
+    pendingStartWork?.cancel()
+    pendingStartWork = nil
     if enabled {
       ensureSetup(rootView: rootView)
       renderCurrentFrame()
-      if let controller = pipController, !controller.isPictureInPictureActive {
-        controller.startPictureInPicture()
-      }
       isActive = true
+      attemptStartPictureInPicture(retriesLeft: 5)
       return true
     } else {
       if let controller = pipController, controller.isPictureInPictureActive {
@@ -45,6 +50,23 @@ final class PipLyricsController: NSObject,
       isActive = false
       return true
     }
+  }
+
+  private func attemptStartPictureInPicture(retriesLeft: Int) {
+    guard isActive, let controller = pipController else { return }
+    if controller.isPictureInPictureActive {
+      return
+    }
+    renderCurrentFrame()
+    if controller.isPictureInPicturePossible || retriesLeft <= 0 {
+      controller.startPictureInPicture()
+      return
+    }
+    let work = DispatchWorkItem { [weak self] in
+      self?.attemptStartPictureInPicture(retriesLeft: retriesLeft - 1)
+    }
+    pendingStartWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
   }
 
   func updateLyric(
@@ -70,7 +92,10 @@ final class PipLyricsController: NSObject,
   }
 
   private func ensureSetup(rootView: UIView?) {
-    if pipController != nil {
+    if let existingHost = hostView, pipController != nil {
+      if existingHost.superview == nil, let target = rootView ?? activeWindow() {
+        target.addSubview(existingHost)
+      }
       return
     }
     let layer = AVSampleBufferDisplayLayer()
@@ -302,9 +327,20 @@ final class PipLyricsController: NSObject,
     completionHandler()
   }
 
+  func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: Error
+  ) {
+    pendingStartWork?.cancel()
+    pendingStartWork = nil
+    isActive = false
+  }
+
   func pictureInPictureControllerDidStopPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
+    pendingStartWork?.cancel()
+    pendingStartWork = nil
     isActive = false
   }
 }

@@ -12,8 +12,8 @@ pub mod wasapi;
 pub use external::ExternalAudioHandle;
 pub use resample::{to_16k_mono, Resampler};
 pub use ring::{
-    encode_wav, rms, spectral_activity, AudioClip, AudioSource, MicProcessor, NoAudio, RingBuffer,
-    SAMPLE_RATE,
+    encode_wav, rms, spectral_activity, AudioClip, AudioSource, MicHighPass, MicProcessor,
+    NoAudio, RingBuffer, SAMPLE_RATE,
 };
 pub use smtc::{read_current_session, watch_media_session, MediaSessionInfo};
 pub use wasapi::{
