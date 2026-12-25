@@ -38,6 +38,14 @@ pub struct MobilePermissions {
     pub pip_supported: bool,
 }
 
+/// Android 原生拉起系统 APK 安装器结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InstallApkResult {
+    pub started: bool,
+    pub needs_permission: bool,
+}
+
 /// 推送给移动端原生悬浮窗或画中画画面的歌词快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -362,6 +370,21 @@ impl<R: Runtime> MobileBridge<R> {
     pub async fn request_permission(&self, kind: &str) -> Result<MobilePermissions, String> {
         let _ = kind;
         self.get_permissions().await
+    }
+
+    /// 调起 Android 系统安装器覆盖安装本地已校验的 APK 更新包。
+    #[cfg(target_os = "android")]
+    pub async fn install_apk(&self, path: &str) -> Result<InstallApkResult, String> {
+        self.handle
+            .run_mobile_plugin_async("installApk", serde_json::json!({ "path": path }))
+            .await
+            .map_err(|err| format!("调起系统安装器失败: {err}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn install_apk(&self, path: &str) -> Result<InstallApkResult, String> {
+        let _ = path;
+        Err("当前系统不支持应用内安装 APK".to_string())
     }
 }
 

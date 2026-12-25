@@ -109,26 +109,52 @@ jobs:
           npx tauri android build --apk --target aarch64
 
       - name: Sign Installable APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f /tmp/okaylyric-release.p12 /tmp/okaylyric-ci.keystore /tmp/okaylyric-aligned.apk' EXIT
           mkdir -p dist-mobile
           RAW_APK=$(find app/src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1)
           echo "Found APK: ${RAW_APK}"
           test -n "${RAW_APK}"
-          keytool -genkeypair -v \
-            -keystore /tmp/okaylyric-ci.keystore \
-            -alias okaylyric \
-            -keyalg RSA -keysize 2048 -validity 3650 \
-            -storepass okaylyric -keypass okaylyric \
-            -dname "CN=OKayLyric,OU=Mobile,O=OKayJH,L=CN,ST=CN,C=CN"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -f -p 4 "${RAW_APK}" /tmp/okaylyric-aligned.apk
-          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
-            --ks /tmp/okaylyric-ci.keystore \
-            --ks-key-alias okaylyric \
-            --ks-pass pass:okaylyric \
-            --key-pass pass:okaylyric \
-            --out dist-mobile/OKayLyric-android-arm64.apk \
-            /tmp/okaylyric-aligned.apk
-          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify dist-mobile/OKayLyric-android-arm64.apk
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            echo "Using persistent release signing keystore."
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > /tmp/okaylyric-release.p12
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-okaylyric}"
+            export SIGN_KEY_PASS="${ANDROID_KEY_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD}}"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
+              --ks /tmp/okaylyric-release.p12 \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:SIGN_KEY_PASS \
+              --out dist-mobile/OKayLyric-android-arm64.apk \
+              /tmp/okaylyric-aligned.apk
+          elif [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+            echo "::error::Missing persistent Android signing secrets on main branch."
+            exit 1
+          else
+            echo "::warning::Persistent signing secrets not configured; using ephemeral CI keystore."
+            keytool -genkeypair -v \
+              -keystore /tmp/okaylyric-ci.keystore \
+              -alias okaylyric \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass okaylyric -keypass okaylyric \
+              -dname "CN=OKayLyric,OU=Mobile,O=OKayJH,L=CN,ST=CN,C=CN"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" sign \
+              --ks /tmp/okaylyric-ci.keystore \
+              --ks-key-alias okaylyric \
+              --ks-pass pass:okaylyric \
+              --key-pass pass:okaylyric \
+              --out dist-mobile/OKayLyric-android-arm64.apk \
+              /tmp/okaylyric-aligned.apk
+          fi
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --print-certs dist-mobile/OKayLyric-android-arm64.apk
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

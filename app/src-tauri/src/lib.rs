@@ -8,6 +8,7 @@ mod palette;
 mod peer_client;
 mod relay;
 mod settings;
+mod updater;
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -31,6 +32,7 @@ use sync_engine::{
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_mobile_bridge::{MobileBridgeExt, MobilePermissions};
 use tokio::sync::{mpsc, watch};
+use updater::{UpdateManager, UpdateStatus};
 
 #[cfg(desktop)]
 use std::collections::HashMap;
@@ -100,6 +102,7 @@ struct AppState {
     remote_status: Arc<Mutex<RemoteSyncStatus>>,
     remote_latest: Arc<Mutex<Option<RemoteFrame>>>,
     mobile_permissions: Mutex<MobilePermissions>,
+    updater: Arc<UpdateManager>,
 }
 
 #[cfg(desktop)]
@@ -122,6 +125,7 @@ struct UiState {
     remote_sync: RemoteSyncStatus,
     discovered_peers: Vec<DiscoveredPeer>,
     mobile_permissions: MobilePermissions,
+    update: UpdateStatus,
 }
 
 fn current_platform_kind() -> &'static str {
@@ -229,6 +233,7 @@ impl AppState {
         let remote_sync = self.remote_status.lock().unwrap().clone();
         let discovered_peers = self.peer_discovery.list();
         let device_name = resolved_device_name(&settings);
+        let update = self.updater.status();
         UiState {
             snap,
             settings,
@@ -243,6 +248,7 @@ impl AppState {
             remote_sync,
             discovered_peers,
             mobile_permissions,
+            update,
         }
     }
 
@@ -282,6 +288,14 @@ fn push_state(app: &AppHandle, state: &AppState) {
         }
     }
     let _ = app.emit("okaylyric://state", ui);
+}
+
+fn make_state_notifier(app: &AppHandle, state: &Arc<AppState>) -> Arc<dyn Fn() + Send + Sync> {
+    let app_cb = app.clone();
+    let st_cb = state.clone();
+    Arc::new(move || {
+        push_state(&app_cb, &st_cb);
+    })
 }
 
 #[cfg(desktop)]
@@ -899,6 +913,7 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
         s.launch_at_startup,
         None::<&str>,
     )?;
+    let check_updates = MenuItem::with_id(app, "check-updates", "检查更新…", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "open-logs", "打开日志目录", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出 OKayLyric", true, None::<&str>)?;
 
@@ -924,6 +939,7 @@ fn build_tray_menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<taur
             &history,
             &prefs,
             &startup,
+            &check_updates,
             &logs,
             &quit,
         ],
@@ -1030,6 +1046,13 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<()> {
                         let _ = rebuild_tray_menu(app, &st);
                         push_state(app, &st);
                     }
+                }
+                "check-updates" => {
+                    open_panel_in_window(app, &st, "okaylyric://open-update");
+                    let notify = make_state_notifier(&app_clone, &st_clone);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = st_clone.updater.check_for_updates(false, notify).await;
+                    });
                 }
                 "open-logs" => {
                     use tauri_plugin_opener::OpenerExt;
@@ -1711,6 +1734,160 @@ fn open_log_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<()
     }
 }
 
+#[tauri::command]
+fn get_update_status(state: State<'_, Arc<AppState>>) -> UpdateStatus {
+    state.updater.status()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<UpdateStatus, String> {
+    let notify = make_state_notifier(&app, state.inner());
+    state.updater.check_for_updates(false, notify).await
+}
+
+#[tauri::command]
+async fn download_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<UpdateStatus, String> {
+    let notify = make_state_notifier(&app, state.inner());
+    state.updater.download_update(notify).await?;
+    Ok(state.updater.status())
+}
+
+#[tauri::command]
+fn cancel_update(app: AppHandle, state: State<'_, Arc<AppState>>) -> UpdateStatus {
+    let notify = make_state_notifier(&app, state.inner());
+    state.updater.cancel(notify.as_ref());
+    state.updater.status()
+}
+
+#[tauri::command]
+async fn apply_update(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let notify = make_state_notifier(&app, state.inner());
+        let (release, downloaded_exe) = state.updater.try_begin_apply(notify.as_ref())?;
+        let raw_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("无法获取当前程序路径: {e}");
+                state.updater.mark_apply_error(msg.clone(), notify.as_ref());
+                return Err(msg);
+            }
+        };
+        let old_exe = updater::strip_verbatim_prefix(&raw_exe);
+        let target_dir = match old_exe.parent() {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let msg = "无法解析程序所在目录。".to_string();
+                state.updater.mark_apply_error(msg.clone(), notify.as_ref());
+                return Err(msg);
+            }
+        };
+
+        let cfg = updater::WindowsApplyConfig {
+            old_pid: std::process::id(),
+            old_exe,
+            target_dir,
+            downloaded_exe,
+            expected_sha256: release.sha256,
+            updates_dir: state.paths.updates_dir.clone(),
+            launch_new_exe: true,
+            sync_shortcuts_and_autostart: true,
+        };
+        if let Err(err) = updater::launch_windows_apply_update(&cfg) {
+            state.updater.mark_apply_error(err.clone(), notify.as_ref());
+            return Err(err);
+        }
+
+        // 停止共享服务、远端连接与本机音频采集，确保旧进程干净退出供原地覆盖替换
+        {
+            let mut relay = state.relay_host.lock().await;
+            relay.stop();
+        }
+        {
+            let mut srv = state.companion_srv.lock().await;
+            srv.stop();
+        }
+        {
+            let mut client = state.peer_client.lock().await;
+            client.disconnect();
+        }
+        drop(state.capture.lock().unwrap().take());
+        let _ = state.cmd.try_send(EngineCommand::Shutdown);
+
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            app_exit.exit(0);
+        });
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let notify = make_state_notifier(&app, state.inner());
+        let (_, downloaded_apk) = state.updater.try_begin_apply(notify.as_ref())?;
+        let downloaded_str = downloaded_apk.to_string_lossy().to_string();
+        match app.mobile_bridge().install_apk(&downloaded_str).await {
+            Ok(res) if res.needs_permission => {
+                state.updater.mark_apply_error(
+                    "请在系统设置中允许安装未知应用，返回后再次点击「安装新版本」。".to_string(),
+                    notify.as_ref(),
+                );
+                Ok(())
+            }
+            Ok(_) => {
+                // 拉起系统安装器后恢复就绪态，便于取消系统弹窗后可随时再次点击安装
+                state.updater.mark_ready(notify.as_ref());
+                Ok(())
+            }
+            Err(err) => {
+                state.updater.mark_apply_error(err.clone(), notify.as_ref());
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        let status = state.updater.status();
+        let url = status
+            .release
+            .as_ref()
+            .map(|r| r.download_url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "https://okayblog.me/#okaylyric".to_string());
+        app.opener()
+            .open_url(&url, None::<&str>)
+            .map_err(|e| format!("无法打开下载页面: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, state);
+        Err("当前系统暂不支持自动覆盖安装。".to_string())
+    }
+}
+
+#[tauri::command]
+fn set_auto_check_updates(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.settings.lock().unwrap().auto_check_updates = enabled;
+    state.save_settings();
+    push_state(&app, &state);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -1819,8 +1996,10 @@ pub fn run() {
 
     let builder = builder.setup(move |app| {
         let app_data_dir = app.path().app_data_dir().ok();
-        let paths = AppPaths::resolve(app_data_dir);
+        let app_cache_dir = app.path().app_cache_dir().ok();
+        let paths = AppPaths::resolve(app_data_dir, app_cache_dir);
         logging::init_rotating_logger(paths.log_file.clone());
+        updater::cleanup_stale_updates(&paths.updates_dir);
         log::info!(
             "OKayLyric {} 启动 ({})",
             env!("CARGO_PKG_VERSION"),
@@ -1908,6 +2087,12 @@ pub fn run() {
             })),
         );
 
+        let updater = Arc::new(UpdateManager::new(
+            env!("CARGO_PKG_VERSION"),
+            current_platform_kind(),
+            paths.updates_dir.clone(),
+        ));
+
         let state = Arc::new(AppState {
             cmd: cmd_tx.clone(),
             #[cfg(desktop)]
@@ -1937,8 +2122,20 @@ pub fn run() {
             remote_status,
             remote_latest,
             mobile_permissions: Mutex::new(MobilePermissions::default()),
+            updater,
         });
         app.manage(state.clone());
+
+        // 延迟静默检查在线更新，不影响首屏启动速度
+        if settings.auto_check_updates {
+            let app_upd = app.handle().clone();
+            let st_upd = state.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let notify = make_state_notifier(&app_upd, &st_upd);
+                let _ = st_upd.updater.check_for_updates(true, notify).await;
+            });
+        }
 
         // 三端通用：若上次开启了本机共享则自动恢复
         if settings.companion_enabled {
@@ -2226,6 +2423,12 @@ pub fn run() {
             clear_history,
             clear_lyrics_cache,
             open_log_folder,
+            get_update_status,
+            check_for_updates,
+            download_update,
+            cancel_update,
+            apply_update,
+            set_auto_check_updates,
         ])
         .run(tauri::generate_context!())
         .expect("启动 OKayLyric 失败");

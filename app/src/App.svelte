@@ -6,6 +6,7 @@
     onOpenSettings,
     onOpenCompanion,
     onOpenHistory,
+    onOpenUpdate,
     windowAction,
   } from "./lib/bridge.js";
   import Lyrics from "./Lyrics.svelte";
@@ -21,6 +22,8 @@
   let hideTimer;
   let activeModal = $state(null); // null | "settings" | "history"
   let settingsInitialTab = $state("display");
+  let settingsFocusUpdateSeq = $state(0);
+  let dismissedUpdateVer = $state("");
   let quickStyleOpen = $state(false);
 
   onMount(() => {
@@ -28,6 +31,7 @@
     let unSettings;
     let unCompanion;
     let unHistory;
+    let unUpdate;
 
     onState((next) => {
       ui = next;
@@ -51,9 +55,10 @@
       }
     }).then((u) => (unState = u));
 
-    onOpenSettings((tab) => openModal("settings", tab || "display")).then((u) => (unSettings = u));
-    onOpenCompanion(() => openModal("settings", "companion")).then((u) => (unCompanion = u));
+    onOpenSettings((tab) => openModal("settings", tab || "display", false)).then((u) => (unSettings = u));
+    onOpenCompanion(() => openModal("settings", "companion", false)).then((u) => (unCompanion = u));
     onOpenHistory(() => openModal("history")).then((u) => (unHistory = u));
+    onOpenUpdate(() => openModal("settings", "display", true)).then((u) => (unUpdate = u));
 
     let rafId;
     const frame = (now) => {
@@ -80,6 +85,7 @@
       unSettings?.();
       unCompanion?.();
       unHistory?.();
+      unUpdate?.();
     };
   });
 
@@ -114,6 +120,16 @@
   );
   const isRemote = $derived(!!remoteSync.active);
   const shareActive = $derived(!!ui?.companion?.running || !!ui?.relay?.running || isRemote);
+  const updateInfo = $derived(ui?.update ?? null);
+  const hasPendingUpdate = $derived(
+    updateInfo?.stage === "available" || updateInfo?.stage === "ready",
+  );
+  const showUpdateBanner = $derived(
+    hasPendingUpdate &&
+      layout === "multi" &&
+      !activeModal &&
+      dismissedUpdateVer !== (updateInfo?.release?.version ?? ""),
+  );
   const micNeedsPermission = $derived(
     !isRemote &&
       isMobile &&
@@ -185,10 +201,13 @@
     }
   });
 
-  function openModal(kind, tab = "display") {
+  function openModal(kind, tab = "display", focusUpdate = false) {
     quickStyleOpen = false;
     if (kind === "settings") {
       settingsInitialTab = tab;
+      if (focusUpdate) {
+        settingsFocusUpdateSeq += 1;
+      }
     }
     activeModal = kind;
     invoke("set_modal_expanded", { expanded: true });
@@ -437,9 +456,32 @@
     {/if}
   </section>
 
-  <!-- 克制的非侵入状态/提示条 -->
+  <!-- 克制的非侵入状态/提示条（瞬时状态与告警优先于新版本提示） -->
   {#if ui?.toast || ui?.notice}
     <div class="toast">{ui.toast ?? ui.notice}</div>
+  {:else if showUpdateBanner}
+    <div class="update-banner">
+      <span class="update-dot" aria-hidden="true"></span>
+      <span class="update-text">
+        {updateInfo.stage === "ready"
+          ? `新版本 v${updateInfo.release?.version} 已就绪`
+          : `发现新版本 v${updateInfo.release?.version}`}
+      </span>
+      <button
+        class="update-cta"
+        onclick={() => openModal("settings", "display", true)}
+      >
+        {updateInfo.stage === "ready" ? "立即更新" : "查看"}
+      </button>
+      <button
+        class="update-close"
+        onclick={() => (dismissedUpdateVer = updateInfo.release?.version ?? "")}
+        aria-label="稍后提醒"
+        title="稍后提醒"
+      >
+        <svg viewBox="0 0 10 10"><path d="M2 2l6 6M8 2l-6 6" /></svg>
+      </button>
+    </div>
   {/if}
 
   <!-- 字号与透明度快捷微调气泡 -->
@@ -595,23 +637,31 @@
     </button>
 
     <button
-      class="icon"
-      onclick={() => openModal("settings", "display")}
+      class="icon has-badge"
+      onclick={() => openModal("settings", "display", false)}
       aria-label="偏好设置"
-      title="偏好设置"
+      title={hasPendingUpdate ? `偏好设置（有新版本 v${updateInfo.release?.version}）` : "偏好设置"}
     >
       <svg viewBox="0 0 16 16">
         <path d="M2.5 5h6.5M12 5h1.5M2.5 11h2M7.5 11h6" />
         <circle cx="10.5" cy="5" r="1.5" />
         <circle cx="6" cy="11" r="1.5" />
       </svg>
+      {#if hasPendingUpdate}
+        <span class="icon-dot" aria-hidden="true"></span>
+      {/if}
     </button>
   </footer>
 
   {#if activeModal === "history"}
     <HistoryModal {currentLineText} onclose={closeModal} />
   {:else if activeModal === "settings" && ui}
-    <SettingsModal {ui} initialTab={settingsInitialTab} onclose={closeModal} />
+    <SettingsModal
+      {ui}
+      initialTab={settingsInitialTab}
+      focusUpdateSeq={settingsFocusUpdateSeq}
+      onclose={closeModal}
+    />
   {/if}
 </main>
 
@@ -1066,6 +1116,103 @@
 
   .layout-single .toast {
     bottom: 6px;
+  }
+
+  .update-banner {
+    position: absolute;
+    left: 50%;
+    bottom: 52px;
+    transform: translateX(-50%);
+    z-index: 7;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100% - 24px);
+    padding: 6px 8px 6px 12px;
+    border-radius: 999px;
+    background: var(--sheet-bg);
+    border: 1px solid var(--accent-border);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    color: var(--ink);
+    font-size: 12px;
+  }
+
+  main.mobile .update-banner {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+
+  .update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: none;
+  }
+
+  .update-text {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .update-cta {
+    border: 0;
+    border-radius: 999px;
+    padding: 3px 10px;
+    background: var(--accent);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .update-cta:hover {
+    opacity: 0.92;
+  }
+
+  .update-close {
+    width: 20px;
+    height: 20px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--ink-2);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .update-close:hover {
+    background: var(--surface-control-hover);
+    color: var(--ink);
+  }
+
+  .update-close svg {
+    width: 8px;
+    height: 8px;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    fill: none;
+  }
+
+  .icon.has-badge {
+    position: relative;
+  }
+
+  .icon-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 1.5px var(--surface-control);
   }
 
   .quick-pop {
