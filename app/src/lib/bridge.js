@@ -327,10 +327,10 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.4.2",
+    appVersion: "0.4.3",
     update: {
       stage: "idle",
-      currentVersion: "0.4.2",
+      currentVersion: "0.4.3",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
