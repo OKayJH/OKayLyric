@@ -10,6 +10,7 @@
     theme = "frost-light",
     transparent = false,
     mobile = false,
+    songKey = "",
   } = $props();
 
   let viewport = $state();
@@ -31,6 +32,26 @@
       else hi = mid;
     }
     return lo - 1;
+  });
+
+  // 逐字时间优先。普通逐行歌词按字形分配句内时长，换行后依然从上一行接着唱。
+  const segmenter = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+  const activeWords = $derived.by(() => {
+    const line = lines[index];
+    if (!line?.text.trim()) return [];
+    if (line.words?.length) return line.words;
+    if (!mobile) return [];
+    const chars = segmenter
+      ? Array.from(segmenter.segment(line.text), (item) => item.segment) : Array.from(line.text);
+    const next = lines[index + 1]?.time ?? Infinity;
+    const end = Math.min(line.endTime ?? next, next);
+    const span = end - line.time;
+    const duration = !Number.isFinite(span) || span <= 0 ? 5 : span > 10 ? 6 : span;
+    const step = duration / chars.length;
+    return chars.map((text, i) => ({
+      text, start: line.time + step * i, end: line.time + step * (i + 1),
+    }));
   });
 
   const isBlank = (i) => !lines[i] || lines[i].text.trim() === "";
@@ -96,11 +117,63 @@
     fontSize;
     showTranslation;
     anchorKey;
-    requestAnimationFrame(measure);
+    const frame = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(frame);
   });
 
   const anchorRatio = $derived(isMulti ? 0.42 : isCompact ? 0.34 : 0.5);
   const shift = $derived(height * anchorRatio - (offsets[anchorKey] ?? 0));
+  const scrollable = $derived(mobile && isMulti);
+  let browsing = $state(false);
+  let touching = $state(false);
+  let returnTimer;
+  let lastTarget;
+
+  function resumeFollowing() {
+    clearTimeout(returnTimer);
+    returnTimer = setTimeout(() => { browsing = false; }, 4000);
+  }
+
+  function beginTouch() {
+    if (!scrollable) return;
+    touching = true;
+    clearTimeout(returnTimer);
+  }
+
+  function browse() {
+    if (!scrollable) return;
+    lastTarget = null;
+    browsing = true;
+    if (!touching) resumeFollowing();
+  }
+
+  function endTouch() {
+    touching = false;
+    if (browsing) resumeFollowing();
+  }
+
+  $effect(() => {
+    songKey;
+    scrollable;
+    browsing = false;
+    touching = false;
+    lastTarget = undefined;
+    return () => clearTimeout(returnTimer);
+  });
+
+  $effect(() => {
+    if (!viewport) return;
+    if (!scrollable) {
+      viewport.scrollTop = 0;
+      return;
+    }
+    if (browsing || touching || !height || !offsets[anchorKey]) return;
+    const target = offsets[anchorKey];
+    if (lastTarget === target) return;
+    const smooth = lastTarget !== undefined && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    lastTarget = target;
+    viewport.scrollTo({ top: target, behavior: smooth ? "smooth" : "auto" });
+  });
 </script>
 
 <svelte:window onresize={measure} />
@@ -129,11 +202,22 @@
     theme === "minimal" && "minimal",
     transparent && "pure-transparent",
     mobile && "mobile",
+    browsing && "browsing",
   ]}
   style="--fs:{fontSize}px"
+  role="region"
+  aria-label="歌词"
   bind:this={viewport}
+  ontouchstart={beginTouch}
+  ontouchmove={browse}
+  ontouchend={endTouch}
+  ontouchcancel={endTouch}
+  onwheel={browse}
+  onscroll={() => { if (browsing || touching) browse(); }}
 >
-  <div class="track" bind:this={track} style="transform: translateY({shift}px)">
+  <div class="track" bind:this={track} style={scrollable
+    ? `margin-top:${height * anchorRatio}px; padding-bottom:${height * (1 - anchorRatio)}px`
+    : `transform: translateY(${shift}px)`}>
     {#if gapSlots.has(-1) && (isMulti || rowActive(-1))}
       {@render gapRow(-1)}
     {/if}
@@ -152,15 +236,15 @@
         data-k={`l${i}`}
         style="--d:{Math.min(Math.abs(i - Math.max(index, 0)), 5)}"
       >
-        <p class={["main-text", i === index && line.words?.length > 0 && "has-words"]}>
+        <p class={["main-text", i === index && activeWords.length > 0 && "has-words"]}>
           {#if isBlank(i)}
             {#if gap && gap.inline && gap.at === i}
               {@render dots()}
             {:else}
               &nbsp;
             {/if}
-          {:else if i === index && !(gap && gap.inline) && line.words?.length > 0}
-            {#each line.words as word, wi (wi)}
+          {:else if i === index && !(gap && gap.inline) && activeWords.length > 0}
+            {#each activeWords as word, wi (wi)}
               <span class="word" style="--w:{wordFillPct(word).toFixed(1)}%">{word.text}</span>
             {/each}
           {:else}
@@ -195,6 +279,29 @@
     padding: 0 34px 0 28px;
     transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
+  }
+
+  .mobile.multi {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    touch-action: pan-y;
+    overflow-anchor: none;
+    scrollbar-width: none;
+  }
+
+  .mobile.multi::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile.multi .track {
+    position: relative;
+    transition: none;
+    will-change: auto;
+  }
+
+  .mobile.multi.browsing .line:not(.on) {
+    opacity: 0.72;
+    filter: none;
   }
 
   .compact .track,

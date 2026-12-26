@@ -476,6 +476,7 @@
         {theme}
         transparent={pureTransparent}
         mobile={isMobile}
+        songKey={JSON.stringify([ui.track.artist, ui.track.title, ui.track.providerTrackId])}
       />
     {:else if hasTrack && ui?.lyricsLoading}
       <div class="center">
