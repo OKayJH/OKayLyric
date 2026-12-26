@@ -66,10 +66,16 @@ pub struct OverlayLyricPayload {
     pub title: String,
     pub artist: String,
     #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
     pub prev_line: String,
     pub current_line: String,
     pub next_line: String,
     pub translation: String,
+    #[serde(default)]
+    pub line_id: u32,
+    #[serde(default)]
+    pub line_progress_pct: u8,
     pub playing: bool,
     pub state: String,
     #[serde(default = "default_overlay_layout")]
@@ -87,10 +93,13 @@ impl Default for OverlayLyricPayload {
         Self {
             title: String::new(),
             artist: String::new(),
+            cover_url: String::new(),
             prev_line: String::new(),
             current_line: String::new(),
             next_line: String::new(),
             translation: String::new(),
+            line_id: 0,
+            line_progress_pct: 0,
             playing: false,
             state: String::new(),
             layout: default_overlay_layout(),

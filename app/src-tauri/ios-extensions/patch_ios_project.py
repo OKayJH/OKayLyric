@@ -17,7 +17,7 @@ def read_tauri_version(gen_apple: Path) -> str:
                 return ver.strip()
         except Exception:
             pass
-    return "0.4.1"
+    return "0.4.2"
 
 
 def main() -> None:

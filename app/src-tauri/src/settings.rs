@@ -65,6 +65,8 @@ pub struct AppSettings {
     pub microphone_device_id: Option<String>,
     pub layout: LayoutMode,
     pub theme: ThemeMode,
+    /// 标记用户是否主动选择过主题；旧版默认写入的深色主题在升级时将一次性迁移为默认浅色磨砂。
+    pub theme_customized: bool,
     pub font_family: String,
     pub font_size: u32,
     pub opacity: f32,
@@ -97,6 +99,7 @@ impl Default for AppSettings {
             microphone_device_id: None,
             layout: LayoutMode::Multi,
             theme: ThemeMode::FrostLight,
+            theme_customized: false,
             font_family: "default".to_string(),
             font_size: 26,
             opacity: 0.88,
@@ -197,6 +200,9 @@ impl AppSettings {
             Ok(mut s) => {
                 s.font_size = s.font_size.clamp(16, 44);
                 s.opacity = s.opacity.clamp(0.0, 1.0);
+                if !s.theme_customized && s.theme == ThemeMode::Ambient {
+                    s.theme = ThemeMode::FrostLight;
+                }
                 s
             }
             Err(err) => {
@@ -251,12 +257,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
 
-        // 模拟旧版 0.3.0 配置文件（无 autoTranslateMissing，含 0% 透明度）
+        // 模拟旧版 0.3.0 配置文件（无 themeCustomized 与 autoTranslateMissing，含 0% 透明度与旧默认 ambient）
         std::fs::write(&file, r#"{"opacity": 0.0, "theme": "ambient"}"#).unwrap();
         let loaded = AppSettings::load(&file);
         assert_eq!(loaded.opacity, 0.0);
-        assert_eq!(loaded.theme, ThemeMode::Ambient);
+        assert_eq!(loaded.theme, ThemeMode::FrostLight);
         assert!(loaded.auto_translate_missing);
+
+        // 用户主动切换深色主题后，必须完整保留用户选择
+        std::fs::write(
+            &file,
+            r#"{"opacity": 0.7, "theme": "ambient", "themeCustomized": true}"#,
+        )
+        .unwrap();
+        let custom = AppSettings::load(&file);
+        assert_eq!(custom.theme, ThemeMode::Ambient);
+        assert!(custom.theme_customized);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

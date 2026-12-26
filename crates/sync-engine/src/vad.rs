@@ -22,8 +22,10 @@ impl Default for VadDetector {
 pub struct VadReading {
     pub is_active: bool,
     pub energy_jump: bool,
-    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -8.4 dB 以下），触发 3.0s+ 停播探测确认。
+    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -10.5 dB 以下），触发停播探测确认。
     pub dip: bool,
+    /// 相对近期音乐慢基线的深度骤降（约 -12 dB 以下，对应真实停播跌至底噪而非轻柔唱段）。
+    pub deep_dip: bool,
     pub rms: f32,
     pub activity: f32,
 }
@@ -70,13 +72,14 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
-        // 相对骤降采用合理迟滞门限（进入 -8.4 dB，退出 -6.7 dB）：
-        // 既能及时捕捉从轻声段落停播跌回环境底噪的下降，又搭配引擎 3.0s+ 停播探测由真实识曲区分轻柔段与真停播
-        let dip_ratio = if self.in_dip { 0.46 } else { 0.38 };
+        // 相对骤降采用迟滞门限（进入 -10.5 dB，退出 -8.4 dB）：
+        // 避免流行歌主副歌间常见的 -8~-10 dB 强弱落差误入骤降态，同时稳定捕捉停播跌落底噪
+        let dip_ratio = if self.in_dip { 0.38 } else { 0.30 };
         let dip = is_active
             && self.slow_ready
             && self.slow_rms > rms_threshold * 4.0
             && rms < self.slow_rms * dip_ratio;
+        let deep_dip = dip && rms < self.slow_rms * 0.25;
         self.in_dip = dip;
 
         if is_active && !dip {
@@ -118,6 +121,7 @@ impl VadDetector {
             is_active,
             energy_jump,
             dip,
+            deep_dip,
             rms,
             activity: spectral_activity,
         }
@@ -167,8 +171,8 @@ mod tests {
             assert!(!r.dip);
         }
 
-        // 常规乐句轻微回落（-7 dB）不得误触发相对骤降
-        let soft_passage = vad.evaluate(0.072, 0.14, 0.0003, 0.008);
+        // 常规乐句轻柔回落（-9.5 dB）不得误触发相对骤降
+        let soft_passage = vad.evaluate(0.054, 0.14, 0.0003, 0.008);
         assert!(soft_passage.is_active);
         assert!(!soft_passage.dip);
 
@@ -177,6 +181,7 @@ mod tests {
             let r = vad.evaluate(0.012, 0.08, 0.0003, 0.008);
             assert!(r.is_active);
             assert!(r.dip);
+            assert!(r.deep_dip);
         }
 
         // 新歌响起立即退出骤降态

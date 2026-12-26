@@ -58,10 +58,13 @@ class OverlayToggleArgs {
 class OverlayLyricArgs {
     var title: String = ""
     var artist: String = ""
+    var coverUrl: String = ""
     var prevLine: String = ""
     var currentLine: String = ""
     var nextLine: String = ""
     var translation: String = ""
+    var lineId: Long = 0L
+    var lineProgressPct: Int = 0
     var playing: Boolean = false
     var state: String = "idle"
     var layout: String = "multi"
@@ -113,6 +116,9 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var lastClickThrough: Boolean = false
+
+    @Volatile
+    private var lastOverlayVisualKey: String = ""
 
     private val lifecycleRegistered = AtomicBoolean(false)
 
@@ -280,6 +286,13 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             lastClickThrough = wantLocked
             updateServiceLockNotification(lastClickThrough)
         }
+        val visualKey =
+            "${args.title}|${args.artist}|${args.prevLine}|${args.currentLine}|${args.nextLine}|${args.translation}|${args.playing}|${args.layout}|${args.opacityPct}|${args.theme}|${args.clickThrough}"
+        if (visualKey == lastOverlayVisualKey) {
+            invoke.resolve(JSObject().apply { put("ok", true) })
+            return
+        }
+        lastOverlayVisualKey = visualKey
         mainHandler.post {
             overlay.updateLyric(
                 args.title,

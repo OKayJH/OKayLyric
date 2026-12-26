@@ -28,6 +28,7 @@
   let mainEl = $state(null);
   let bgEl = $state(null);
   let controlsEl = $state(null);
+  let lastDiagAtByTag = {};
 
   function applyUiState(next) {
     if (!next) return;
@@ -54,6 +55,11 @@
 
   function reportClientLayoutDiag(tag) {
     try {
+      const nowMs = performance.now();
+      if (nowMs - (lastDiagAtByTag[tag] ?? -Infinity) < 220) {
+        return;
+      }
+      lastDiagAtByTag[tag] = nowMs;
       const vv = window.visualViewport;
       const mRect = mainEl?.getBoundingClientRect();
       const bRect = bgEl?.getBoundingClientRect();
@@ -773,16 +779,52 @@
   main.mobile {
     position: fixed;
     inset: 0;
-    width: 100%;
+    width: 100vw;
+    max-width: 100vw;
     height: 100%;
     min-height: 100vh;
     min-height: 100lvh;
+    overflow-x: hidden;
     border-radius: 0;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
   }
 
-  /* 三种主题颜色变量切换 */
+  /* 深色流光与纯净悬浮主题变量 */
+  main.theme-ambient,
+  main.theme-minimal {
+    --ink: #ffffff;
+    --ink-inv: #1b1322;
+    --ink-2: rgba(235, 235, 245, 0.64);
+    --ink-3: rgba(235, 235, 245, 0.36);
+    --surface-control: rgba(16, 12, 22, 0.48);
+    --surface-control-hover: rgba(255, 255, 255, 0.16);
+    --surface-card: rgba(255, 255, 255, 0.08);
+    --surface-card-active: rgba(255, 255, 255, 0.16);
+    --border-subtle: rgba(255, 255, 255, 0.12);
+    --accent: #e5637d;
+    --accent-soft: rgba(229, 99, 125, 0.22);
+    --accent-border: rgba(229, 99, 125, 0.45);
+    --base: #1c1020;
+    --sheet-bg: rgba(18, 13, 25, 0.92);
+    --sheet-bar: rgba(24, 17, 33, 0.78);
+    --sheet-card: rgba(34, 26, 44, 0.82);
+    --sheet-card-hover: rgba(48, 38, 60, 0.9);
+    --sheet-input: rgba(44, 34, 56, 0.72);
+    --ios-sep: rgba(235, 235, 245, 0.14);
+    --ios-seg-track: rgba(118, 118, 128, 0.26);
+    --ios-seg-thumb: rgba(99, 94, 112, 0.78);
+    --ios-switch-off: rgba(120, 120, 128, 0.36);
+    --ios-green: #30d158;
+    --ios-green-soft: rgba(48, 209, 88, 0.18);
+    --ios-red: #ff453a;
+    --ios-red-soft: rgba(255, 69, 58, 0.16);
+    --ios-grabber: rgba(235, 235, 245, 0.3);
+    --active-shadow: 0 0 24px rgba(255, 255, 255, 0.28);
+    color-scheme: dark;
+  }
+
+  /* 浅色磨砂主题变量（默认） */
   main.theme-frost {
     --ink: #16141d;
     --ink-inv: #ffffff;

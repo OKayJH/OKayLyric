@@ -26,10 +26,13 @@ private struct LiveActivityToggleArgs: Decodable {
 private struct OverlayLyricArgs: Decodable {
   let title: String
   let artist: String
+  let coverUrl: String?
   let prevLine: String?
   let currentLine: String
   let nextLine: String
   let translation: String
+  let lineId: Int?
+  let lineProgressPct: Int?
   let playing: Bool
   let state: String
   let layout: String?
@@ -228,6 +231,12 @@ class MobileBridgePlugin: Plugin {
         )
         NotificationCenter.default.addObserver(
           self,
+          selector: #selector(self.handleAppWillResignActive),
+          name: UIApplication.willResignActiveNotification,
+          object: nil
+        )
+        NotificationCenter.default.addObserver(
+          self,
           selector: #selector(self.handleAppEnterBackground),
           name: UIApplication.didEnterBackgroundNotification,
           object: nil
@@ -241,6 +250,11 @@ class MobileBridgePlugin: Plugin {
       guard let self = self, let webview = self.attachedWebView else { return }
       self.configureWebViewEdgeToEdge(webview)
       self.emitLayoutDiagnostic("orientation_change")
+      // 屏幕旋转动画结束后再次校准，确保 scrollView.contentSize 恢复当前方向宽度
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        guard let self = self, let wv = self.attachedWebView else { return }
+        self.configureWebViewEdgeToEdge(wv)
+      }
     }
   }
 
@@ -250,11 +264,23 @@ class MobileBridgePlugin: Plugin {
       if let webview = self.attachedWebView {
         self.configureWebViewEdgeToEdge(webview)
       }
+      if #available(iOS 15.0, *), let pip = self.pipControllerBox as? PipLyricsController {
+        pip.onAppDidBecomeActive(rootView: self.manager.viewController?.view)
+      }
       self.emitDiagnostic(category: "lifecycle", message: "ios_did_become_active capturing=\(self.shouldBeCapturing) engineRunning=\(self.audioEngine?.isRunning ?? false)")
       self.emitLayoutDiagnostic("did_become_active")
       // 回到前台时若引擎被系统静默挂起，则平滑拉起（不影响已识别曲目）
       if self.shouldBeCapturing && !(self.audioEngine?.isRunning ?? false) {
         self.scheduleEngineRestart()
+      }
+    }
+  }
+
+  @objc private func handleAppWillResignActive() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if #available(iOS 15.0, *), let pip = self.pipControllerBox as? PipLyricsController {
+        pip.onAppWillResignActive(rootView: self.manager.viewController?.view)
       }
     }
   }
@@ -308,6 +334,7 @@ class MobileBridgePlugin: Plugin {
       rootView.window?.backgroundColor = themeBg
       webview.translatesAutoresizingMaskIntoConstraints = true
       webview.frame = rootView.bounds
+      webview.scrollView.contentSize = rootView.bounds.size
       webview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     }
   }
@@ -344,6 +371,9 @@ class MobileBridgePlugin: Plugin {
     let created = PipLyricsController()
     created.onStateChanged = { [weak self] active, reason in
       self?.emitOverlayState(active: active, reason: reason)
+    }
+    created.onDiagnostic = { [weak self] category, msg in
+      self?.emitDiagnostic(category: category, message: msg)
     }
     pipControllerBox = created
     return created
@@ -552,9 +582,12 @@ class MobileBridgePlugin: Plugin {
         self.getLiveActivityController().updateLyric(
           title: args.title,
           artist: args.artist,
+          coverUrl: args.coverUrl ?? "",
           currentLine: args.currentLine,
           translation: args.translation,
           nextLine: args.nextLine,
+          lineId: args.lineId ?? 0,
+          lineProgressPct: args.lineProgressPct ?? 0,
           playing: args.playing
         )
       }

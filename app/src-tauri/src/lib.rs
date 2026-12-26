@@ -368,7 +368,7 @@ fn make_state_notifier(app: &AppHandle, state: &Arc<AppState>) -> Arc<dyn Fn() +
     })
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "ios"))]
 fn show_brief_toast(app: &AppHandle, state: &Arc<AppState>, text: impl Into<String>) {
     *state.toast_text.lock().unwrap() = Some(text.into());
     push_state(app, state);
@@ -710,6 +710,11 @@ fn apply_desktop_backdrop(app: &AppHandle, state: &AppState) {
     };
     // 纯透明模式或极简主题（弹窗关闭时）须撤销 Windows Mica 与窗口阴影，否则背景仍会残留不透明底板
     let pure_transparent = !modal_open && (opacity <= 0.01 || theme == ThemeMode::Minimal);
+    let _ = w.set_theme(Some(if theme == ThemeMode::FrostLight {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    }));
     if pure_transparent {
         let _ = w.set_effects(None);
         let _ = w.set_shadow(false);
@@ -1215,6 +1220,19 @@ fn theme_wire_name(theme: ThemeMode) -> String {
 }
 
 #[cfg(mobile)]
+fn lyric_line_id(title: &str, artist: &str, active_idx: usize, text: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for part in [title.as_bytes(), b"\0", artist.as_bytes(), b"\0", text.as_bytes()] {
+        for &b in part {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(16777619);
+        }
+    }
+    hash ^= (active_idx as u32).wrapping_mul(2654435761);
+    (hash & 0x7FFF_FFFF).max(1)
+}
+
+#[cfg(mobile)]
 fn compute_overlay_payload(
     snap: &EngineSnapshot,
     at_pos: f64,
@@ -1223,6 +1241,7 @@ fn compute_overlay_payload(
     opacity: f32,
     theme: ThemeMode,
     click_through: bool,
+    include_line_progress: bool,
 ) -> OverlayLyricPayload {
     let title = snap
         .track
@@ -1233,6 +1252,11 @@ fn compute_overlay_payload(
         .track
         .as_ref()
         .map(|t| t.artist.clone())
+        .unwrap_or_default();
+    let cover_url = snap
+        .track
+        .as_ref()
+        .and_then(|t| t.cover_url.clone())
         .unwrap_or_default();
     let playing = !snap.monitoring_paused && !snap.playback_paused && snap.rate > 0.0;
     let state_label = format!("{:?}", snap.state).to_lowercase();
@@ -1265,13 +1289,35 @@ fn compute_overlay_payload(
             } else {
                 String::new()
             };
+            let line_id = lyric_line_id(&title, &artist, idx, &current_line);
+            // 仅在启用灵动岛实时活动时上报句内进度，避免 Android/仅画中画模式每 250ms 产生多余跨桥调用；
+            // 暂停时保持当前进度百分比而不归零，防止灵动岛跑马灯回弹句首
+            let line_progress_pct = if include_line_progress && idx > 0 {
+                let start = lines[active].time;
+                let end = if active + 1 < lines.len() {
+                    lines[active + 1].time
+                } else {
+                    snap.track
+                        .as_ref()
+                        .and_then(|t| t.duration_secs)
+                        .unwrap_or(start + 5.0)
+                };
+                let dur = (end - start).clamp(1.2, 20.0);
+                let raw = (((at_pos - start) / dur).clamp(0.0, 1.0) * 100.0).round() as u8;
+                (raw / 5) * 5
+            } else {
+                0
+            };
             return OverlayLyricPayload {
                 title,
                 artist,
+                cover_url,
                 prev_line,
                 current_line,
                 next_line,
                 translation,
+                line_id,
+                line_progress_pct,
                 playing,
                 state: state_label,
                 layout: layout_str,
@@ -1289,14 +1335,18 @@ fn compute_overlay_payload(
     } else {
         "等待播放音乐".to_string()
     };
+    let line_id = lyric_line_id(&title, &artist, 0, &current_line);
 
     OverlayLyricPayload {
         title,
         artist,
+        cover_url,
         prev_line: String::new(),
         current_line,
         next_line: String::new(),
         translation: String::new(),
+        line_id,
+        line_progress_pct: 0,
         playing,
         state: state_label,
         layout: layout_str,
@@ -1478,15 +1528,25 @@ fn set_theme(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.settings.lock().unwrap().theme = theme;
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.theme = theme;
+        s.theme_customized = true;
+    }
     state.save_settings();
     #[cfg(desktop)]
     apply_desktop_backdrop(&app, &state);
     #[cfg(mobile)]
     {
-        let (show_trans, layout, opacity, click_through) = {
+        let (show_trans, layout, opacity, click_through, live_on) = {
             let s = state.settings.lock().unwrap();
-            (s.show_translation, s.layout, s.opacity, s.click_through)
+            (
+                s.show_translation,
+                s.layout,
+                s.opacity,
+                s.click_through,
+                s.live_activity_enabled,
+            )
         };
         let (snap, _) = state.effective_snapshot_and_palette();
         let pos = snap.position_secs.unwrap_or(0.0).max(0.0);
@@ -1498,6 +1558,7 @@ fn set_theme(
             opacity,
             theme,
             click_through,
+            live_on,
         );
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -1863,6 +1924,16 @@ async fn set_mobile_overlay(
     state.settings.lock().unwrap().mobile_overlay_enabled = enabled;
     state.save_settings();
     push_state(&app, &state);
+    #[cfg(target_os = "ios")]
+    show_brief_toast(
+        &app,
+        state.inner(),
+        if enabled {
+            "已开启画中画，切到桌面或其它应用时自动浮现"
+        } else {
+            "已关闭画中画"
+        },
+    );
     Ok(enabled)
 }
 
@@ -2608,6 +2679,33 @@ pub fn run() {
                 }
                 if let Ok(perms) = app_mob.mobile_bridge().get_permissions().await {
                     *st_mob.mobile_permissions.lock().unwrap() = perms.clone();
+                    #[cfg(target_os = "ios")]
+                    {
+                        let (want_pip, want_live, click_through) = {
+                            let s = st_mob.settings.lock().unwrap();
+                            (s.mobile_overlay_enabled, s.live_activity_enabled, s.click_through)
+                        };
+                        if want_pip && perms.pip_supported {
+                            if app_mob
+                                .mobile_bridge()
+                                .set_overlay_enabled(true, click_through)
+                                .await
+                                .is_err()
+                            {
+                                st_mob.settings.lock().unwrap().mobile_overlay_enabled = false;
+                                st_mob.save_settings();
+                            }
+                        }
+                        if want_live && perms.live_activity == "granted" {
+                            match app_mob.mobile_bridge().set_live_activity_enabled(true).await {
+                                Ok(true) => {}
+                                _ => {
+                                    st_mob.settings.lock().unwrap().live_activity_enabled = false;
+                                    st_mob.save_settings();
+                                }
+                            }
+                        }
+                    }
                     push_state(&app_mob, &st_mob);
                 }
                 if let Ok(native) = app_mob.mobile_bridge().collect_native_diagnostics().await {
@@ -2668,6 +2766,7 @@ pub fn run() {
                         opacity,
                         theme,
                         click_through,
+                        live_on,
                     );
                     if payload != last_sent {
                         if app_ov
