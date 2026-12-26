@@ -90,12 +90,16 @@ struct DiscoveryBeaconPacket {
 /// 推送给所有已连接远程设备的实时状态 JSON 字符串通道。
 pub type JsonBroadcastRx = watch::Receiver<String>;
 
+/// 诊断报告生成器（供局域网 `/api/diag` 携带配对码拉取真机实时日志与布局数据）。
+pub type DiagProvider = Arc<dyn Fn() -> String + Send + Sync>;
+
 pub struct CompanionServer {
     status: Arc<Mutex<CompanionStatus>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     device_id: String,
     platform: String,
     track_summary: Arc<Mutex<(String, String)>>,
+    diag_provider: Arc<Mutex<Option<DiagProvider>>>,
 }
 
 impl CompanionServer {
@@ -109,6 +113,13 @@ impl CompanionServer {
             device_id,
             platform,
             track_summary: Arc::new(Mutex::new((String::new(), String::new()))),
+            diag_provider: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_diag_provider(&self, provider: DiagProvider) {
+        if let Ok(mut guard) = self.diag_provider.lock() {
+            *guard = Some(provider);
         }
     }
 
@@ -256,6 +267,7 @@ impl CompanionServer {
 
         let status_shared = self.status.clone();
         let platform_for_http = self.platform.clone();
+        let diag_shared = self.diag_provider.clone();
         tokio::spawn(async move {
             log::info!("局域网双向共享服务已启动: {}", info.url);
             loop {
@@ -277,6 +289,7 @@ impl CompanionServer {
                         let st = status_shared.clone();
                         let plat = platform_for_http.clone();
                         let notify = on_clients_changed.clone();
+                        let diag = diag_shared.clone();
                         let mut conn_stop = stop_rx.clone();
                         tokio::spawn(async move {
                             let _ = handle_connection(
@@ -287,6 +300,7 @@ impl CompanionServer {
                                 st,
                                 plat,
                                 notify,
+                                diag,
                                 &mut conn_stop,
                             )
                             .await;
@@ -795,6 +809,7 @@ async fn handle_connection(
     status: Arc<Mutex<CompanionStatus>>,
     platform: String,
     on_clients_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    diag_provider: Arc<Mutex<Option<DiagProvider>>>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let mut buf = vec![0u8; 8192];
@@ -848,6 +863,41 @@ async fn handle_connection(
                 "200 OK",
                 "application/json; charset=utf-8",
                 info_json.as_bytes(),
+            )
+            .await
+        }
+        ("GET", "/api/diag") => {
+            let q_token = extract_query_param(query, "token").unwrap_or_default();
+            let header_token = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-pairing-token"))
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default();
+            let provided = if !header_token.is_empty() {
+                header_token
+            } else {
+                q_token
+            };
+            if expected_token.is_empty() || provided != expected_token {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":false,"error":"unauthorized"}"#,
+                )
+                .await;
+            }
+            let payload = diag_provider
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|f| f())
+                .unwrap_or_else(|| r#"{"ok":true,"logs":[]}"#.to_string());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                payload.as_bytes(),
             )
             .await
         }
@@ -1146,6 +1196,27 @@ mod tests {
         let received = act_rx.recv().await.unwrap();
         assert_eq!(received.action, "adjustOffset");
         assert_eq!(received.delta_ms, 100);
+
+        // 5. 诊断日志端点校验口令并返回完整 JSON
+        srv.set_diag_provider(Arc::new(|| r#"{"platform":"windows","ok":true}"#.to_string()));
+        let mut s_diag_bad = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        s_diag_bad
+            .write_all(b"GET /api/diag?token=000000 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let n_db = s_diag_bad.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n_db]).starts_with("HTTP/1.1 403"));
+
+        let mut s_diag_ok = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        let req_diag = format!(
+            "GET /api/diag?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            info.token
+        );
+        s_diag_ok.write_all(req_diag.as_bytes()).await.unwrap();
+        let n_do = s_diag_ok.read(&mut resp).await.unwrap();
+        let diag_text = String::from_utf8_lossy(&resp[..n_do]);
+        assert!(diag_text.starts_with("HTTP/1.1 200 OK"));
+        assert!(diag_text.contains(r#""platform":"windows""#));
 
         drop(tx);
         srv.stop();

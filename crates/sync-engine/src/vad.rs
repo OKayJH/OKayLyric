@@ -22,7 +22,7 @@ impl Default for VadDetector {
 pub struct VadReading {
     pub is_active: bool,
     pub energy_jump: bool,
-    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -8.9 dB 以下），指示停播或换歌间隙。
+    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -8.4 dB 以下），触发 3.0s+ 停播探测确认。
     pub dip: bool,
     pub rms: f32,
     pub activity: f32,
@@ -70,8 +70,9 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
-        // 相对骤降采用迟滞门限（进入 -8.0 dB，退出 -6.4 dB），兼顾灵敏停播捕捉与环境底噪波动抑制
-        let dip_ratio = if self.in_dip { 0.48 } else { 0.40 };
+        // 相对骤降采用合理迟滞门限（进入 -8.4 dB，退出 -6.7 dB）：
+        // 既能及时捕捉从轻声段落停播跌回环境底噪的下降，又搭配引擎 3.0s+ 停播探测由真实识曲区分轻柔段与真停播
+        let dip_ratio = if self.in_dip { 0.46 } else { 0.38 };
         let dip = is_active
             && self.slow_ready
             && self.slow_rms > rms_threshold * 4.0
@@ -165,6 +166,11 @@ mod tests {
             assert!(r.is_active);
             assert!(!r.dip);
         }
+
+        // 常规乐句轻微回落（-7 dB）不得误触发相对骤降
+        let soft_passage = vad.evaluate(0.072, 0.14, 0.0003, 0.008);
+        assert!(soft_passage.is_active);
+        assert!(!soft_passage.dip);
 
         // 音乐停播跌至环境底噪：仍高于绝对静音门限，但相对基线骤降持续超过探测窗口
         for _ in 0..120 {

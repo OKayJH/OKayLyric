@@ -16,6 +16,8 @@ fn main() {
                 "NSLocalNetworkUsageDescription".into(),
                 "用于在局域网内发现并与电脑或其他手机互相共享实时歌词".into(),
             );
+            dict.insert("NSSupportsLiveActivities".into(), true.into());
+            dict.insert("NSSupportsLiveActivitiesFrequentUpdates".into(), true.into());
             let mut modes = dict
                 .get("UIBackgroundModes")
                 .and_then(|v| v.as_array())

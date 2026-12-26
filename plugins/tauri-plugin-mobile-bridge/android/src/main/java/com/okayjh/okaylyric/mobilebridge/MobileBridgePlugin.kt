@@ -67,6 +67,7 @@ class OverlayLyricArgs {
     var layout: String = "multi"
     var opacityPct: Int = 88
     var theme: String = "frost-light"
+    var clickThrough: Boolean = false
 }
 
 @InvokeArg
@@ -107,6 +108,12 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var captureDesired: Boolean = false
 
+    @Volatile
+    private var activeSampleRateHz: Int = 0
+
+    @Volatile
+    private var lastClickThrough: Boolean = false
+
     private val lifecycleRegistered = AtomicBoolean(false)
 
     private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
@@ -141,6 +148,15 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             LyricMediaListenerService.setCallback { mediaPayload ->
                 eventChannel?.send(mediaPayload)
             }
+            overlay.onStateChanged = { active, reason ->
+                emitOverlayState(active, reason)
+            }
+            overlay.onAction = { action, deltaMs ->
+                emitOverlayAction(action, deltaMs)
+            }
+            LyricCaptureService.onUnlockClickThrough = {
+                emitOverlayAction("setClickThrough", 0L)
+            }
             LyricMediaListenerService.requestRebindIfPermitted(activity)
             invoke.resolve(JSObject().apply { put("ok", true) })
         } catch (ex: Exception) {
@@ -173,6 +189,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
         val serviceIntent = Intent(activity, LyricCaptureService::class.java).apply {
             action = LyricCaptureService.ACTION_START
             putExtra(LyricCaptureService.EXTRA_USE_PROJECTION, wantPlayback)
+            putExtra(LyricCaptureService.EXTRA_CLICK_THROUGH, lastClickThrough)
             if (wantPlayback && projData != null) {
                 putExtra(LyricCaptureService.EXTRA_RESULT_CODE, projCode)
                 putExtra(LyricCaptureService.EXTRA_RESULT_DATA, projData)
@@ -234,6 +251,8 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun setOverlayEnabled(invoke: Invoke) {
         val args = invoke.parseArgs(OverlayToggleArgs::class.java)
+        lastClickThrough = args.enabled && args.clickThrough
+        updateServiceLockNotification(lastClickThrough)
         mainHandler.post {
             if (args.enabled) {
                 if (!overlay.canDraw()) {
@@ -256,6 +275,11 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun updateOverlayLyric(invoke: Invoke) {
         val args = invoke.parseArgs(OverlayLyricArgs::class.java)
+        val wantLocked = overlay.isShowing() && args.clickThrough
+        if (lastClickThrough != wantLocked) {
+            lastClickThrough = wantLocked
+            updateServiceLockNotification(lastClickThrough)
+        }
         mainHandler.post {
             overlay.updateLyric(
                 args.title,
@@ -264,11 +288,31 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 args.currentLine,
                 args.nextLine,
                 args.translation,
+                args.playing,
                 args.layout,
                 args.opacityPct,
-                args.theme
+                args.theme,
+                args.clickThrough
             )
             invoke.resolve(JSObject().apply { put("ok", true) })
+        }
+    }
+
+    @Command
+    fun collectDiagnostics(invoke: Invoke) {
+        mainHandler.post {
+            val dm = activity.resources.displayMetrics
+            val diag = JSObject().apply {
+                put("platform", "android")
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("screenPx", "${dm.widthPixels}x${dm.heightPixels}")
+                put("density", dm.density.toDouble())
+                put("capturing", capturing.get())
+                put("sampleRateHz", activeSampleRateHz)
+                put("mode", currentMode)
+                put("overlay", overlay.diagnosticsSummary())
+            }
+            invoke.resolve(diag)
         }
     }
 
@@ -411,6 +455,9 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     override fun onDestroy() {
         captureDesired = false
         LyricCaptureService.onProjectionReady = null
+        LyricCaptureService.onUnlockClickThrough = null
+        overlay.onStateChanged = null
+        overlay.onAction = null
         stopAudioLoop()
         if (lifecycleRegistered.compareAndSet(true, false)) {
             activity.application.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
@@ -453,6 +500,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 )
             )
             put("pipSupported", false)
+            put("liveActivity", "unsupported")
         }
     }
 
@@ -520,7 +568,9 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             }
 
             audioRecord = activeRecorder
+            activeSampleRateHz = activeSampleRate
             capturing.set(true)
+            emitDiagnostic("audio", "android_capture_start rate=$activeSampleRateHz playback=$usingPlayback")
             val deviceName = if (usingPlayback) "Android 系统内录" else "手机麦克风"
             val isMicrophone = !usingPlayback
             emitStatus(true, if (usingPlayback) "system-loopback" else "microphone", deviceName, null)
@@ -647,5 +697,45 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             if (error != null) put("error", error)
         }
         eventChannel?.send(payload)
+    }
+
+    private fun emitOverlayState(active: Boolean, reason: String) {
+        val payload = JSObject().apply {
+            put("type", "overlayState")
+            put("active", active)
+            put("reason", reason)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun emitOverlayAction(action: String, deltaMs: Long) {
+        val payload = JSObject().apply {
+            put("type", "overlayAction")
+            put("action", action)
+            put("deltaMs", deltaMs)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun emitDiagnostic(category: String, message: String) {
+        val payload = JSObject().apply {
+            put("type", "diagnostic")
+            put("category", category)
+            put("message", message)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun updateServiceLockNotification(locked: Boolean) {
+        if (!capturing.get()) return
+        try {
+            val intent = Intent(activity, LyricCaptureService::class.java).apply {
+                action = LyricCaptureService.ACTION_UPDATE_LOCK
+                putExtra(LyricCaptureService.EXTRA_CLICK_THROUGH, locked)
+            }
+            activity.startService(intent)
+        } catch (ex: Exception) {
+            // 忽略后台启动受限异常
+        }
     }
 }

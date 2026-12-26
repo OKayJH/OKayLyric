@@ -22,6 +22,8 @@ final class PipLyricsController: NSObject,
   private var pendingStartWork: DispatchWorkItem?
   private var isActive = false
 
+  var onStateChanged: ((Bool, String) -> Void)?
+
   private var lastTitle = "OKayLyric"
   private var lastPrevLine = ""
   private var lastMainLine = "等待播放音乐"
@@ -38,6 +40,10 @@ final class PipLyricsController: NSObject,
     return AVPictureInPictureController.isPictureInPictureSupported()
   }
 
+  func isPipRunning() -> Bool {
+    return isActive && (pipController?.isPictureInPictureActive ?? false)
+  }
+
   func setEnabled(_ enabled: Bool, rootView: UIView?) -> Bool {
     guard isSupported() else { return false }
     pendingStartWork?.cancel()
@@ -47,13 +53,14 @@ final class PipLyricsController: NSObject,
       ensureSetup(rootView: rootView)
       renderCurrentFrame()
       isActive = true
-      attemptStartPictureInPicture(retriesLeft: 5)
+      attemptStartPictureInPicture(retriesLeft: 6)
       return true
     } else {
       if let controller = pipController, controller.isPictureInPictureActive {
         controller.stopPictureInPicture()
       }
       isActive = false
+      onStateChanged?(false, "stopped_by_user")
       return true
     }
   }
@@ -501,6 +508,13 @@ final class PipLyricsController: NSObject,
     completionHandler(true)
   }
 
+  func pictureInPictureControllerDidStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    isActive = true
+    onStateChanged?(true, "pip_started")
+  }
+
   func pictureInPictureController(
     _ pictureInPictureController: AVPictureInPictureController,
     failedToStartPictureInPictureWithError error: Error
@@ -508,6 +522,7 @@ final class PipLyricsController: NSObject,
     pendingStartWork?.cancel()
     pendingStartWork = nil
     isActive = false
+    onStateChanged?(false, "pip_failed:\(error.localizedDescription)")
   }
 
   func pictureInPictureControllerDidStopPictureInPicture(
@@ -516,5 +531,6 @@ final class PipLyricsController: NSObject,
     pendingStartWork?.cancel()
     pendingStartWork = nil
     isActive = false
+    onStateChanged?(false, "pip_stopped")
   }
 }

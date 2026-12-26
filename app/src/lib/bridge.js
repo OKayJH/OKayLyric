@@ -288,6 +288,7 @@ const previewHarness = {
       playbackCaptureSupported: true,
       playbackCaptureGranted: false,
       pipSupported: false,
+      liveActivity: "unsupported",
     },
     settings: {
       audioMode: "auto",
@@ -310,6 +311,7 @@ const previewHarness = {
       companionPort: 18765,
       relayEnabled: false,
       mobileOverlayEnabled: false,
+      liveActivityEnabled: false,
       shortcuts: {
         toggleWindow: "Ctrl+Alt+L",
         togglePause: "Ctrl+Alt+P",
@@ -325,10 +327,10 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.4.0",
+    appVersion: "0.4.1",
     update: {
       stage: "idle",
-      currentVersion: "0.4.0",
+      currentVersion: "0.4.1",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -389,6 +391,7 @@ const previewHarness = {
           playbackCaptureSupported: true,
           playbackCaptureGranted: false,
           pipSupported: false,
+          liveActivity: "unsupported",
         };
       } else if (p === "ios") {
         this.state.deviceName = "iPhone";
@@ -426,8 +429,19 @@ const previewHarness = {
           playbackCaptureSupported: false,
           playbackCaptureGranted: false,
           pipSupported: true,
+          liveActivity: "granted",
         };
       }
+    }
+    if (q.get("mode")) {
+      this.state.mode = q.get("mode");
+      this.state.settings.audioMode = q.get("mode");
+    }
+    if (q.get("overlay") === "1") {
+      this.state.settings.mobileOverlayEnabled = true;
+    }
+    if (q.get("liveActivity") === "1") {
+      this.state.settings.liveActivityEnabled = true;
     }
     if (q.get("relay") === "1") {
       this.state.companion.running = false;
@@ -750,6 +764,30 @@ const previewHarness = {
       this.state.settings.mobileOverlayEnabled = args.enabled;
       this.emit();
       return args.enabled;
+    }
+    if (cmd === "set_live_activity") {
+      this.state.settings.liveActivityEnabled = args.enabled;
+      this.emit();
+      return args.enabled;
+    }
+    if (cmd === "report_client_diag") {
+      return null;
+    }
+    if (cmd === "export_diagnostic_report") {
+      return JSON.stringify(
+        {
+          appVersion: this.state.appVersion,
+          platform: this.state.platformKind,
+          mode: this.state.mode,
+          state: this.state.state,
+          recentLogs: ["[preview] diagnostic report sample"],
+        },
+        null,
+        2,
+      );
+    }
+    if (cmd === "open_log_folder") {
+      return null;
     }
     if (cmd === "update_shortcuts") {
       this.state.settings.shortcuts = args.shortcuts;

@@ -25,6 +25,61 @@
   let settingsFocusUpdateSeq = $state(0);
   let dismissedUpdateVer = $state("");
   let quickStyleOpen = $state(false);
+  let mainEl = $state(null);
+  let bgEl = $state(null);
+  let controlsEl = $state(null);
+
+  function applyUiState(next) {
+    if (!next) return;
+    ui = next;
+    if (next.positionSecs != null) {
+      clockBase = {
+        pos: next.positionSecs,
+        t: performance.now(),
+        rate: next.rate ?? 0,
+      };
+    }
+    const colors = next.palette?.colors;
+    const root = document.documentElement.style;
+    if (colors?.length >= 3) {
+      root.setProperty("--c1", colors[0]);
+      root.setProperty("--c2", colors[1]);
+      root.setProperty("--c3", colors[2]);
+    } else {
+      root.setProperty("--c1", "#e0566f");
+      root.setProperty("--c2", "#6a2f7a");
+      root.setProperty("--c3", "#f0a35e");
+    }
+  }
+
+  function reportClientLayoutDiag(tag) {
+    try {
+      const vv = window.visualViewport;
+      const mRect = mainEl?.getBoundingClientRect();
+      const bRect = bgEl?.getBoundingClientRect();
+      const cRect = controlsEl?.getBoundingClientRect();
+      const cs = mainEl ? getComputedStyle(mainEl) : null;
+      const payload = {
+        tag,
+        dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+        inner: `${window.innerWidth}x${window.innerHeight}`,
+        client: `${document.documentElement.clientWidth}x${document.documentElement.clientHeight}`,
+        screen: `${window.screen?.width ?? 0}x${window.screen?.height ?? 0}`,
+        vv: vv ? `${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetTop)}` : "none",
+        main: mRect ? `${Math.round(mRect.left)},${Math.round(mRect.top)},${Math.round(mRect.width)}x${Math.round(mRect.height)}` : "none",
+        bg: bRect ? `${Math.round(bRect.left)},${Math.round(bRect.top)},${Math.round(bRect.width)}x${Math.round(bRect.height)}` : "none",
+        controls: cRect ? `${Math.round(cRect.left)},${Math.round(cRect.top)},${Math.round(cRect.width)}x${Math.round(cRect.height)}` : "none",
+        padTop: cs?.paddingTop ?? "",
+        padBottom: cs?.paddingBottom ?? "",
+      };
+      invoke("report_client_diag", {
+        category: "layout",
+        message: JSON.stringify(payload),
+      }).catch(() => {});
+    } catch {
+      // 诊断采样异常不影响主界面渲染
+    }
+  }
 
   onMount(() => {
     let unState;
@@ -34,25 +89,7 @@
     let unUpdate;
 
     onState((next) => {
-      ui = next;
-      if (next.positionSecs != null) {
-        clockBase = {
-          pos: next.positionSecs,
-          t: performance.now(),
-          rate: next.rate ?? 0,
-        };
-      }
-      const colors = next.palette?.colors;
-      const root = document.documentElement.style;
-      if (colors?.length >= 3) {
-        root.setProperty("--c1", colors[0]);
-        root.setProperty("--c2", colors[1]);
-        root.setProperty("--c3", colors[2]);
-      } else {
-        root.setProperty("--c1", "#e0566f");
-        root.setProperty("--c2", "#6a2f7a");
-        root.setProperty("--c3", "#f0a35e");
-      }
+      applyUiState(next);
     }).then((u) => (unState = u));
 
     onOpenSettings((tab) => openModal("settings", tab || "display", false)).then((u) => (unSettings = u));
@@ -67,20 +104,33 @@
     };
     rafId = requestAnimationFrame(frame);
 
-    const refreshPermsIfVisible = () => {
+    const t1 = setTimeout(() => reportClientLayoutDiag("mount_150ms"), 150);
+    const t2 = setTimeout(() => reportClientLayoutDiag("mount_800ms"), 800);
+
+    const refreshOnVisible = () => {
       if (document.visibilityState === "hidden") return;
+      // 从后台或悬浮窗切回前台时立即同步最新引擎状态并重新校准本地歌词时钟，避免进度停滞
+      invoke("get_ui_state")
+        .then((fresh) => applyUiState(fresh))
+        .catch(() => {});
       const p = ui?.platformKind;
       if (p === "android" || p === "ios") {
         invoke("get_mobile_permissions").catch(() => {});
+        reportClientLayoutDiag("visible");
       }
     };
-    document.addEventListener("visibilitychange", refreshPermsIfVisible);
-    window.addEventListener("focus", refreshPermsIfVisible);
+    const onResize = () => reportClientLayoutDiag("resize");
+    document.addEventListener("visibilitychange", refreshOnVisible);
+    window.addEventListener("focus", refreshOnVisible);
+    window.addEventListener("resize", onResize);
 
     return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
       cancelAnimationFrame(rafId);
-      document.removeEventListener("visibilitychange", refreshPermsIfVisible);
-      window.removeEventListener("focus", refreshPermsIfVisible);
+      document.removeEventListener("visibilitychange", refreshOnVisible);
+      window.removeEventListener("focus", refreshOnVisible);
+      window.removeEventListener("resize", onResize);
       unState?.();
       unSettings?.();
       unCompanion?.();
@@ -339,6 +389,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <main
+  bind:this={mainEl}
   class={[
     theme === "ambient" && "theme-ambient",
     theme === "frost-light" && "theme-frost",
@@ -358,7 +409,7 @@
   onclick={onStageClick}
 >
   <!-- 封面三主色慢漂移流光底 -->
-  <div class="bg-layer" aria-hidden="true">
+  <div class="bg-layer" bind:this={bgEl} aria-hidden="true">
     <div class="glow"><i></i><i></i><i></i></div>
     <div class="veil"></div>
   </div>
@@ -551,14 +602,14 @@
   {/if}
 
   <!-- 悬停 / 轻触控制条 -->
-  <footer class={["controls", !!activeModal && "behind-modal"]}>
+  <footer class={["controls", !!activeModal && "behind-modal"]} bind:this={controlsEl}>
     {#if isRemote}
       <button
         class="pill-btn on"
         onclick={() => invoke("disconnect_remote_peer")}
         title={`断开「${remoteSync.peerName || "其他设备"}」并恢复本机独立识曲`}
       >
-        断开同步
+        {isMobile ? "断开" : "断开同步"}
       </button>
     {:else}
       <button
@@ -574,9 +625,11 @@
       <button
         class={["pill-btn", mobileOverlayOn && "on"]}
         onclick={toggleMobileOverlay}
-        title={isAndroid ? "开启或关闭系统悬浮歌词窗" : "开启或关闭画中画悬浮歌词"}
+        title={isAndroid
+          ? (mobileOverlayOn ? "关闭系统悬浮歌词窗" : "开启系统悬浮歌词窗")
+          : (mobileOverlayOn ? "退出画中画悬浮歌词" : "开启画中画悬浮歌词")}
       >
-        {isAndroid ? (mobileOverlayOn ? "关闭悬浮" : "悬浮窗") : (mobileOverlayOn ? "退出画中画" : "画中画")}
+        {isAndroid ? "悬浮窗" : "画中画"}
       </button>
     {/if}
 
@@ -722,7 +775,8 @@
     inset: 0;
     width: 100%;
     height: 100%;
-    min-height: 100dvh;
+    min-height: 100vh;
+    min-height: 100lvh;
     border-radius: 0;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
@@ -777,6 +831,10 @@
   main.mobile .bg-layer {
     position: fixed;
     inset: 0;
+    width: 100vw;
+    height: 100%;
+    min-height: 100vh;
+    min-height: 100lvh;
     opacity: 1;
   }
 
@@ -1370,7 +1428,14 @@
     left: 6px;
     right: 6px;
     justify-content: center;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     gap: 3px;
+  }
+
+  main.mobile .controls::-webkit-scrollbar {
+    display: none;
   }
 
   .awake .controls {
@@ -1391,12 +1456,13 @@
     cursor: pointer;
     backdrop-filter: blur(8px);
     white-space: nowrap;
+    flex: none;
   }
 
   main.mobile .pill-btn {
-    height: 28px;
-    padding: 0 7px;
-    font-size: 11px;
+    height: 27px;
+    padding: 0 6px;
+    font-size: 10.5px;
   }
 
   .pill-btn:hover {
@@ -1419,11 +1485,12 @@
     place-items: center;
     cursor: pointer;
     backdrop-filter: blur(8px);
+    flex: none;
   }
 
   main.mobile .icon {
-    width: 27px;
-    height: 27px;
+    width: 26px;
+    height: 26px;
   }
 
   .icon:hover {
@@ -1454,10 +1521,12 @@
     backdrop-filter: blur(8px);
     font-size: 11px;
     font-family: var(--font-mono);
+    flex: none;
   }
 
   main.mobile .nudge {
-    height: 28px;
+    height: 27px;
+    font-size: 10.5px;
   }
 
   .nudge button {
@@ -1485,6 +1554,7 @@
   }
 
   main.mobile .nudge .nudge-val {
-    min-width: 30px;
+    min-width: 28px;
+    padding: 0 2px;
   }
 </style>

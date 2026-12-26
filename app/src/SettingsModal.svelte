@@ -37,6 +37,9 @@
   let manualPin = $state("");
   let peerBusy = $state(false);
   let peerError = $state("");
+  let diagBusy = $state(false);
+  let diagMessage = $state("");
+  let liveActivityBusy = $state(false);
 
   const platformKind = $derived(ui?.platformKind ?? "windows");
   const isAndroid = $derived(platformKind === "android");
@@ -142,7 +145,7 @@
   const update = $derived(
     ui?.update ?? {
       stage: "idle",
-      currentVersion: ui?.appVersion ?? "0.4.0",
+      currentVersion: ui?.appVersion ?? "0.4.1",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -162,7 +165,7 @@
     if (update.stage === "applying") return { label: "更新中", cls: "accent" };
     if (update.stage === "available") return { label: `v${update.release?.version ?? ""}`, cls: "accent" };
     if (update.stage === "latest") return { label: "已是最新", cls: "ok" };
-    return { label: `v${ui?.appVersion ?? "0.4.0"}`, cls: "" };
+    return { label: `v${ui?.appVersion ?? "0.4.1"}`, cls: "" };
   });
   const updateTitle = $derived.by(() => {
     if (update.stage === "checking") return "正在检查新版本…";
@@ -173,7 +176,7 @@
     }
     if (update.stage === "available") return `发现新版本 v${update.release?.version ?? ""}`;
     if (update.stage === "latest") return "当前已是最新版本";
-    return `当前版本 v${ui?.appVersion ?? "0.4.0"}`;
+    return `当前版本 v${ui?.appVersion ?? "0.4.1"}`;
   });
   const updateSubtitle = $derived.by(() => {
     if (update.stage === "checking") return "正在连接更新服务并校验版本信息";
@@ -192,7 +195,7 @@
       if (isIos) return `${sizeText}前往获取最新安装包进行覆盖安装`;
       return `${sizeText}自动覆盖旧版本，本地设置与听歌历史不受影响`;
     }
-    if (update.stage === "latest") return `v${ui?.appVersion ?? "0.4.0"} 已是当前最新正式版本`;
+    if (update.stage === "latest") return `v${ui?.appVersion ?? "0.4.1"} 已是当前最新正式版本`;
     if (isIos) return "支持在线检查新版本并获取最新安装包";
     return "支持在线原地覆盖更新并自动清理旧版本文件";
   });
@@ -453,6 +456,43 @@
       await invoke("set_mobile_overlay", { enabled });
     } catch (err) {
       mobileNotice = String(err);
+    }
+  }
+
+  async function toggleLiveActivity(enabled) {
+    mobileNotice = "";
+    liveActivityBusy = true;
+    try {
+      await invoke("set_live_activity", { enabled });
+    } catch (err) {
+      mobileNotice = String(err);
+    } finally {
+      liveActivityBusy = false;
+    }
+  }
+
+  async function handleCopyDiagnosticReport() {
+    diagBusy = true;
+    diagMessage = "";
+    try {
+      const report = await invoke("export_diagnostic_report");
+      const text = typeof report === "string" ? report : JSON.stringify(report, null, 2);
+      const ok = await copyToClipboard(text);
+      const kb = (text.length / 1024).toFixed(1);
+      diagMessage = ok ? `已复制日志（${kb} KB）` : "复制失败，请检查剪贴板权限";
+    } catch (err) {
+      diagMessage = String(err);
+    } finally {
+      diagBusy = false;
+    }
+  }
+
+  async function handleOpenLogFolder() {
+    diagMessage = "";
+    try {
+      await invoke("open_log_folder");
+    } catch (err) {
+      diagMessage = String(err);
     }
   }
 
@@ -1058,6 +1098,38 @@
           </div>
         </div>
       </section>
+
+      <section class="group">
+        <div class="group-title">运行日志</div>
+        <div class="group-card">
+          <div class="group-row stack">
+            <div class="row-copy">
+              <span class="row-title">导出运行状态与日志</span>
+              <span class="row-desc">
+                复制当前运行状态、音频输入信息与最近记录，便于排查异常
+              </span>
+            </div>
+            {#if diagMessage}
+              <p class="hint">{diagMessage}</p>
+            {/if}
+            <div class="update-actions">
+              <button
+                class="ios-btn accent-btn"
+                disabled={diagBusy}
+                onclick={handleCopyDiagnosticReport}
+              >
+                {diagBusy ? "正在整理…" : "复制日志"}
+              </button>
+              {#if !isMobile}
+                <button class="ios-btn" onclick={handleOpenLogFolder}>打开日志目录</button>
+              {/if}
+            </div>
+          </div>
+        </div>
+        <p class="group-footer">
+          开启局域网共享后，同一无线网络下也可在电脑端获取本机运行日志。
+        </p>
+      </section>
     {:else if activeTab === "companion"}
       {#if remoteSync.active}
         <section class="group">
@@ -1335,8 +1407,8 @@
               </span>
               <span class="row-desc">
                 {isAndroid
-                  ? "拖向屏幕左右边缘可贴边收起，轻点浮标展开，轻点歌词窗可快速返回应用"
-                  : "切到桌面或其他应用时以宽幅画中画持续显示完整歌词，轻点画中画可快速返回应用"}
+                  ? "轻点悬浮窗展开或收起快捷工具栏，点右上角箭头返回应用，拖向左右边缘贴边收起"
+                  : "切到桌面或其他应用时以宽幅画中画持续显示当前歌词，切回应用自动同步开关状态"}
               </span>
             </div>
             <span class="ios-switch">
@@ -1349,11 +1421,36 @@
             </span>
           </label>
 
+          {#if isIos}
+            <label class="switch-row">
+              <div class="row-copy">
+                <span class="row-title">
+                  灵动岛与锁屏实时歌词
+                  {#if ui?.mobilePermissions?.liveActivity === "granted"}
+                    <span class="rec-badge">可用</span>
+                  {/if}
+                </span>
+                <span class="row-desc">
+                  在灵动岛顶部胶囊与锁屏卡片实时滚动当前歌词与译文，不遮挡其他应用画面
+                </span>
+              </div>
+              <span class="ios-switch">
+                <input
+                  type="checkbox"
+                  disabled={liveActivityBusy}
+                  checked={!!ui.settings.liveActivityEnabled}
+                  onchange={(e) => toggleLiveActivity(e.currentTarget.checked)}
+                />
+                <span class="switch-track"></span>
+              </span>
+            </label>
+          {/if}
+
           {#if isAndroid}
             <label class="switch-row">
               <div class="row-copy">
                 <span class="row-title">悬浮窗触摸穿透</span>
-                <span class="row-desc">锁定后点击悬浮条直接穿透到底层应用</span>
+                <span class="row-desc">锁定后点击悬浮窗穿透到底层应用，下拉通知栏点「解除穿透」可一键恢复</span>
               </div>
               <span class="ios-switch">
                 <input
@@ -1367,6 +1464,11 @@
             </label>
           {/if}
         </div>
+        {#if isIos}
+          <p class="group-footer">
+            灵动岛实时歌词需 iOS 16.2 及以上系统，且在系统设置中允许实时活动；侧载安装时请勾选保留扩展组件。
+          </p>
+        {/if}
       </section>
 
       {#if mobileNotice}
@@ -1490,7 +1592,7 @@
     <div class="body-footer">
       <button class="ver-btn" onclick={jumpToUpdateSection} title="查看软件更新">
         {#if hasUpdateAvailable}<i class="ver-dot"></i>{/if}
-        <span>OKayLyric {ui?.appVersion ?? "0.4.0"} · GPL-3.0</span>
+        <span>OKayLyric {ui?.appVersion ?? "0.4.1"} · GPL-3.0</span>
       </button>
     </div>
   </div>

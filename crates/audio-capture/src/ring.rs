@@ -476,8 +476,8 @@ impl AudioSource for RingBuffer {
     fn latest(&self, secs: f64) -> Option<AudioClip> {
         let guard = self.inner.lock().ok()?;
         let end = guard.last_push?;
-        // 超过 1.2 秒未推入任何样本（包括静音补帧）说明采集流已断流
-        if end.elapsed() > Duration::from_millis(1200) {
+        // 超过 3.0 秒未推入任何样本（包括静音补帧）才视为采集流已断流，容忍手机切后台与音频路由重建瞬断
+        if end.elapsed() > Duration::from_millis(3000) {
             return None;
         }
         let wanted = ((secs * SAMPLE_RATE as f64) as usize).min(guard.samples.len());
@@ -502,7 +502,7 @@ impl AudioSource for RingBuffer {
             let Some(end) = guard.last_push else {
                 return 0.0;
             };
-            if end.elapsed() > Duration::from_millis(1200) {
+            if end.elapsed() > Duration::from_millis(3000) {
                 return 0.0;
             }
             if !guard.raw_recent.is_empty() {
@@ -518,7 +518,7 @@ impl AudioSource for RingBuffer {
             let Some(end) = guard.last_push else {
                 return 0.0;
             };
-            if end.elapsed() > Duration::from_millis(1200) {
+            if end.elapsed() > Duration::from_millis(3000) {
                 return 0.0;
             }
             if !guard.raw_recent.is_empty() {
