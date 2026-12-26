@@ -873,7 +873,9 @@ impl SyncEngine {
                 self.not_found_hint = false;
             }
             // 短暂停顿也可能来自拖动进度。只触发校准，保留换歌与重复副歌的复核。
-            if is_mic && in_track && (0.15..gap_min).contains(&prev_gap) && !self.in_flight {
+            if is_mic && in_track && (0.15..gap_min).contains(&prev_gap)
+                && !self.in_flight && !self.confirm_requested
+            {
                 self.confirm_requested = true;
                 self.fresh_from = now;
             }
@@ -1131,11 +1133,6 @@ impl SyncEngine {
                             usable,
                             true,
                         )
-                    } else if self.pending_switch.is_some() && self.confirm_requested && ended_now {
-                        let usable = self.current.as_ref().and_then(|c| c.frozen_since)
-                            .map_or(fresh, |s| fresh.min(now.saturating_duration_since(s).as_secs_f64()));
-                        (reading.is_active && since_last >= self.cfg.hint_check_spacing_secs,
-                         usable.min(resync_clip_secs), first_clip_secs, usable, true)
                     } else if needs_verify
                         && verify_elapsed >= self.cfg.initial_verify_delay_secs
                     {
@@ -1153,7 +1150,8 @@ impl SyncEngine {
                     } else if ended_now {
                         // 冻结保持期间：声音恢复或处于低音量新歌（reading.is_active 但仍低于旧基线）时按节奏轮询检测；
                         // 严格限制切片不倒溯至停播前（frozen_since），避免把旧歌残音误识别为自动续播
-                        let spacing = if self.switch_hint && !quiet {
+                        let verifying_switch = self.pending_switch.is_some() && self.confirm_requested;
+                        let spacing = if verifying_switch || (self.switch_hint && !quiet) {
                             self.cfg.hint_check_spacing_secs
                         } else if misses > 3 {
                             self.cfg.max_hold_poll_interval_secs
@@ -1171,7 +1169,11 @@ impl SyncEngine {
                             .map_or(active_for, |fs| {
                                 now.saturating_duration_since(fs).as_secs_f64()
                             });
-                        let usable = (if !quiet { fresh } else { active_for }).min(since_frozen);
+                        let mut usable = (if !quiet { fresh } else { active_for }).min(since_frozen);
+                        if verifying_switch {
+                            // 轻音新歌会低于旧基线，按连续有效采音和上次切片末尾截取独立样本。
+                            usable = usable.min(now.saturating_duration_since(self.fresh_from).as_secs_f64());
+                        }
                         let cap = if !quiet {
                             self.cfg.max_clip_secs
                         } else {
@@ -3095,6 +3097,38 @@ mod tests {
         rec.offset_secs += 3.1;
         engine.on_recognition(second, at + Duration::from_secs(3));
         assert!(engine.current.is_some());
+    }
+
+    #[tokio::test]
+    async fn frozen_mic_rechecks_a_soft_new_variant_using_only_new_audio() {
+        let mut e = mic_engine();
+        let start = Instant::now();
+        e.tick(start);
+        let at = start + Duration::from_secs(10);
+        e.tick(at);
+        let mut initial = e.rec_rx.recv().await.unwrap();
+        initial.clip_end = at;
+        e.on_recognition(initial, at);
+        let current = e.current.as_mut().unwrap();
+        current.frozen_hold = true;
+        current.frozen_since = Some(at);
+        current.resync_misses = 5;
+        e.vad.rebase(1.0);
+        let first = at + Duration::from_secs(14);
+        e.tick(first);
+        assert!(e.in_flight);
+        let mut result = e.rec_rx.recv().await.unwrap();
+        result.clip_end = first;
+        let hit = result.result.as_mut().unwrap().as_mut().unwrap();
+        hit.track.title = "新歌".into();
+        hit.rate = 1.041;
+        e.on_recognition(result, first);
+        assert_eq!(e.current.as_ref().unwrap().track.title, "晴天");
+        e.tick(first + Duration::from_secs(2));
+        assert!(!e.in_flight);
+        e.tick(first + Duration::from_secs(3));
+        assert!(e.in_flight);
+        assert!(e.rec_rx.recv().await.unwrap().clip_secs <= 3.01);
     }
 
     #[tokio::test]
