@@ -12,7 +12,7 @@ use crate::lrc::Lyrics;
 use crate::normalize::normalize_text;
 use crate::TrackQuery;
 
-const MISS_TTL_SECS: i64 = 600;
+const MISS_TTL_SECS: i64 = 60;
 /// 同一首歌在 5 分钟内重复识别时不重复刷写听歌历史。
 const HISTORY_DEDUP_WINDOW_SECS: i64 = 300;
 
@@ -156,7 +156,8 @@ impl LocalStore {
             return CacheLookup::Unknown;
         };
         match json_opt {
-            Some(raw) => serde_json::from_str::<Lyrics>(&raw)
+            Some(raw) => serde_json::from_str::<Lyrics>(&raw).ok()
+                .filter(|l| l.is_synced() || unix_now() - saved_at < MISS_TTL_SECS)
                 .map(CacheLookup::Hit)
                 .unwrap_or(CacheLookup::Unknown),
             None => {
@@ -333,6 +334,18 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
+
+    #[test]
+    fn retries_when_only_plain_lyrics_were_cached() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let q = TrackQuery {
+            title: "I Do".into(), artist: "Eason Chan".into(), album: None, duration_secs: None,
+        };
+        store.put_lyrics(&q, Some(&Lyrics { plain: Some("text".into()), ..Default::default() }));
+        assert!(matches!(store.get_lyrics(&q), CacheLookup::Hit(_)));
+        store.conn.lock().unwrap().execute("UPDATE lyrics_cache SET saved_at = 0", []).unwrap();
+        assert!(matches!(store.get_lyrics(&q), CacheLookup::Unknown));
+    }
 
     #[test]
     fn sqlite_persists_lyrics_device_offsets_and_deduped_history() {

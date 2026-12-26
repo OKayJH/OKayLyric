@@ -209,10 +209,14 @@ impl MultiSourceLyricsService {
         if let Some(store) = &self.store {
             match store.get_lyrics(query) {
                 CacheLookup::Hit(mut cached) => {
+                    log::info!("[LYR] 缓存来源={} 同步行={} 逐字={}", cached.source, cached.synced.len(), cached.has_word_timing);
                     normalize_lyrics_to_simplified(&mut cached);
                     return Ok(Some(cached));
                 }
-                CacheLookup::KnownMiss => return Ok(None),
+                CacheLookup::KnownMiss => {
+                    log::info!("[LYR] 暂无匹配，等待缓存过期");
+                    return Ok(None);
+                }
                 CacheLookup::Unknown => {}
             }
         }
@@ -288,6 +292,8 @@ impl MultiSourceLyricsService {
             }
         }
 
+        log::info!("[LYR] 中文源={use_cn} 返回={:?}", candidates.iter()
+            .map(|l| (&l.source, l.synced.len(), l.has_word_timing)).collect::<Vec<_>>());
         let donors: Vec<Lyrics> = candidates
             .iter()
             .filter(|c| c.has_translation && c.is_synced())
@@ -309,6 +315,7 @@ impl MultiSourceLyricsService {
                 }
                 propagate_repeated_line_translations(&mut lyrics.synced);
             }
+            log::info!("[LYR] 选用={} 同步行={} 逐字={}", lyrics.source, lyrics.synced.len(), lyrics.has_word_timing);
             normalize_lyrics_to_simplified(&mut lyrics);
             lyrics.recompute_flags();
             if let Some(store) = &self.store {

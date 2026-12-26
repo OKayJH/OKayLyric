@@ -126,6 +126,18 @@ impl NeteaseProvider {
         Ok(parsed.result.map(|r| r.songs).unwrap_or_default())
     }
 
+    async fn lookup_artist(&self, name: &str) -> Result<Option<String>, LyricsError> {
+        let response = self.http.get("https://music.163.com/api/search/get/web")
+            .header("Referer", "https://music.163.com/")
+            .query(&[("s", name), ("type", "100"), ("limit", "10"), ("offset", "0")])
+            .send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| LyricsError::Network(e.without_url().to_string()))?
+            .json::<serde_json::Value>().await
+            .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
+        Ok(verified_artist(name, &response))
+    }
+
     async fn fetch_lyric_by_id(&self, song_id: u64) -> Result<NeteaseLyricResponse, LyricsError> {
         let id_str = song_id.to_string();
         let resp = self
@@ -134,9 +146,9 @@ impl NeteaseProvider {
             .header("Referer", "https://music.163.com/")
             .query(&[
                 ("id", id_str.as_str()),
-                ("lv", "1"),
-                ("tv", "1"),
-                ("yv", "1"),
+                ("lv", "-1"),
+                ("tv", "-1"),
+                ("yv", "-1"),
             ])
             .send()
             .await
@@ -153,6 +165,21 @@ impl NeteaseProvider {
             .await
             .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))
     }
+}
+
+// 跨语言艺名需由歌手目录中的完整别名证实，不采用同名搜索排名。
+fn verified_artist(name: &str, response: &serde_json::Value) -> Option<String> {
+    let target = normalize_text(name);
+    let mut matches = response.get("result")?.get("artists")?.as_array()?.iter()
+        .filter_map(|artist| {
+            let canonical = artist.get("name")?.as_str()?;
+            let aliases = artist.get("alias")?.as_array()?;
+            (is_cross_script_artist_pair(name, canonical)
+                && aliases.iter().filter_map(|v| v.as_str()).any(|v| normalize_text(v) == target))
+                .then_some(canonical)
+        });
+    let first = matches.next()?;
+    matches.all(|other| other == first).then(|| first.to_string())
 }
 
 /// 根据清洗后的歌名、歌手一致性、版本标签与时长误差对网易云候选曲目严格排序。
@@ -247,15 +274,35 @@ impl LyricsProvider for NeteaseProvider {
     }
 
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
-        let songs = self.search_songs(query).await?;
-        let ranked = rank_netease_songs(query, &songs);
+        let mut songs = self.search_songs(query).await?;
+        let mut lookup = query.clone();
+        if rank_netease_songs(query, &songs).is_empty() && songs.iter().any(|song| {
+            title_matches(&query.title, &song.name)
+                && song.artists.iter().any(|a| is_cross_script_artist_pair(&query.artist, &a.name))
+        }) {
+            let primary = query.artist.split([',', '&', '/', ';', '、']).next().unwrap_or("").trim();
+            if let Some(name) = self.lookup_artist(primary).await? {
+                lookup.artist = name;
+                if rank_netease_songs(&lookup, &songs).is_empty() {
+                    songs = self.search_songs(&lookup).await?;
+                }
+                log::info!("[LYR] 已核对跨语言艺名");
+            }
+        }
+        let ranked = rank_netease_songs(&lookup, &songs);
+        log::info!("[LYR] 网易云 搜索={} 匹配={}", songs.len(), ranked.len());
+        let mut failure = None;
         let mut fallback_instrumental: Option<Lyrics> = None;
 
         // 依次尝试前 3 个高匹配候选，避免首条无歌词或版权空壳直接放弃
         for best in ranked.into_iter().take(3) {
             let cand_dur = (best.duration > 0).then_some(best.duration as f64 / 1000.0);
-            let Ok(lyric_resp) = self.fetch_lyric_by_id(best.id).await else {
-                continue;
+            let lyric_resp = match self.fetch_lyric_by_id(best.id).await {
+                Ok(response) => response,
+                Err(e) => {
+                    failure = Some(e);
+                    continue;
+                }
             };
 
             if lyric_resp.nolyric {
@@ -323,6 +370,9 @@ impl LyricsProvider for NeteaseProvider {
             }
         }
 
+        if let Some(e) = failure {
+            return Err(e);
+        }
         Ok(fallback_instrumental)
     }
 }
@@ -330,6 +380,18 @@ impl LyricsProvider for NeteaseProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifies_cross_script_alias_without_trusting_a_similar_name() {
+        let mut result = serde_json::json!({"result":{"artists":[
+            {"name":"陈奕迅","alias":["Eason Chan"]},
+            {"name":"同名歌手","alias":["Eason Chan Band"]}
+        ]}});
+        assert_eq!(verified_artist("Eason Chan", &result).as_deref(), Some("陈奕迅"));
+        assert!(verified_artist("Eason", &result).is_none());
+        result["result"]["artists"][1]["alias"][0] = "Eason Chan".into();
+        assert!(verified_artist("Eason Chan", &result).is_none());
+    }
 
     #[test]
     fn selects_studio_version_over_live_by_duration() {
