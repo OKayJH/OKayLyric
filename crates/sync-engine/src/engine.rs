@@ -243,6 +243,8 @@ struct RecOutcome {
 struct PendingSwitch {
     track: Track,
     first_offset: f64,
+    anchor_t: f64,
+    rate: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -870,6 +872,11 @@ impl SyncEngine {
                 self.next_attempt = now;
                 self.not_found_hint = false;
             }
+            // 短暂停顿也可能来自拖动进度。只触发校准，保留换歌与重复副歌的复核。
+            if is_mic && in_track && (0.15..gap_min).contains(&prev_gap) && !self.in_flight {
+                self.confirm_requested = true;
+                self.fresh_from = now;
+            }
             if prev_gap >= gap_min
                 && matches!(self.state, EngineState::Synced | EngineState::Resyncing)
             {
@@ -1124,6 +1131,11 @@ impl SyncEngine {
                             usable,
                             true,
                         )
+                    } else if self.pending_switch.is_some() && self.confirm_requested && ended_now {
+                        let usable = self.current.as_ref().and_then(|c| c.frozen_since)
+                            .map_or(fresh, |s| fresh.min(now.saturating_duration_since(s).as_secs_f64()));
+                        (reading.is_active && since_last >= self.cfg.hint_check_spacing_secs,
+                         usable.min(resync_clip_secs), first_clip_secs, usable, true)
                     } else if needs_verify
                         && verify_elapsed >= self.cfg.initial_verify_delay_secs
                     {
@@ -1214,6 +1226,9 @@ impl SyncEngine {
                     } else {
                         let interval = if self.smtc_holds_timeline() {
                             self.cfg.smtc_resync_interval_secs
+                        } else if is_mic {
+                            // 没有播放器进度时，即使音量平稳也需要定期检查同曲快进。
+                            self.cfg.resync_interval_secs.min(5.5)
                         } else {
                             self.cfg.resync_interval_secs
                         };
@@ -1252,6 +1267,9 @@ impl SyncEngine {
         }
         let limit = if urgent {
             max_per_min
+        } else if self.source.is_microphone() || self.mode == CaptureMode::Microphone {
+            // 保留两次紧急请求用于复核或切歌，所有请求共用原有的滚动上限。
+            max_per_min.saturating_sub(2).max(1)
         } else {
             ((max_per_min * 6) / 10).max(6).min(max_per_min)
         };
@@ -1263,7 +1281,7 @@ impl SyncEngine {
                 .unwrap_or_else(|| now + Duration::from_secs(2))
                 .min(now + Duration::from_secs(5))
                 .max(now + Duration::from_secs(2));
-            self.last_check = now;
+            // 未送出的请求不重置校准周期，冷却结束后即可重新检查。
             self.next_attempt = self.next_attempt.max(cooldown_until);
             log::info!(
                 "[REC] 频控预算保护跳过识曲 (60s内已发={}, 限额={}, urgent={})",
@@ -1556,6 +1574,10 @@ impl SyncEngine {
                         }
 
                         let measured = chosen_offset.unwrap_or(rec.offset_secs);
+                        log::info!(
+                            "[SYNC] 预测={predicted_here:.2}s 采用={measured:.2}s 冻结={} 待复核={}",
+                            cur.frozen_hold, cur.pending_seek.is_some()
+                        );
                         let mut unfroze_now = false;
                         if cur.frozen_hold {
                             let total = cur
@@ -1693,6 +1715,35 @@ impl SyncEngine {
                     return;
                 }
 
+                // 首次出现的明显变速版本可能只匹配到相似伴奏。用全新音频核对曲目与时间轴后再展示。
+                let suspicious = (self.source.is_microphone() || self.mode == CaptureMode::Microphone)
+                    && (rec.rate - 1.0).abs() >= 0.03
+                    && rec.alternatives.len() <= 1;
+                let confirmed = self.pending_switch.as_ref().is_some_and(|p| {
+                    let elapsed = anchor_t - p.anchor_t;
+                    p.track.same_song(&rec.track)
+                        && elapsed > 0.0 && elapsed <= 12.0
+                        && (rec.offset_secs - p.first_offset - elapsed * p.rate).abs() <= 2.0
+                });
+                let verifying_variant = self.pending_switch.as_ref().is_some_and(|p| {
+                    (p.rate - 1.0).abs() >= 0.03 && p.track.same_song(&rec.track)
+                });
+                if (suspicious || verifying_variant) && !confirmed
+                    && !self.smtc.as_ref().is_some_and(|h| smtc_matches_track(h, &rec.track))
+                {
+                    log::info!("[REC] 单候选变速版本等待独立切片复核 rate={:.3}", rec.rate);
+                    self.pending_switch = Some(PendingSwitch {
+                        track: rec.track,
+                        first_offset: rec.offset_secs,
+                        anchor_t,
+                        rate: rec.rate,
+                    });
+                    self.fresh_from = outcome.clip_end;
+                    self.confirm_requested = true;
+                    self.state = if self.current.is_some() { EngineState::Synced } else { EngineState::Listening };
+                    return;
+                }
+
                 // 换歌防抖确认（在 Resync 期间识别出不同曲目）
                 if outcome.purpose == RecPurpose::Resync {
                     let smtc_matches_new = self
@@ -1718,11 +1769,7 @@ impl SyncEngine {
                             cur.needs_initial_verify || cur.frozen_hold
                         });
 
-                    let confirmed_by_debounce = self.pending_switch.as_ref().is_some_and(|p| {
-                        p.track.same_song(&rec.track) && rec.offset_secs >= p.first_offset - 1.5
-                    });
-
-                    if !smtc_matches_new && !immediate_switch && !confirmed_by_debounce {
+                    if !smtc_matches_new && !immediate_switch && !confirmed {
                         log::info!(
                             "检测到潜在换歌 ({} - {})，触发二次确认防抖",
                             rec.track.artist,
@@ -1731,6 +1778,8 @@ impl SyncEngine {
                         self.pending_switch = Some(PendingSwitch {
                             track: rec.track,
                             first_offset: rec.offset_secs,
+                            anchor_t,
+                            rate: rec.rate,
                         });
                         self.confirm_requested = true;
                         self.next_attempt =
@@ -1743,6 +1792,7 @@ impl SyncEngine {
                 self.adopt(rec, anchor_t, now, outcome.clip_secs);
             }
             Ok(None) | Err(_) => {
+                self.pending_switch = None;
                 if outcome.result.is_ok() {
                     self.notice = None;
                 } else if let Err(err) = &outcome.result {
@@ -2967,6 +3017,97 @@ mod tests {
 
         cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
         handle.await.unwrap();
+    }
+
+    fn mic_engine() -> SyncEngine {
+        let source = Arc::new(MockSource::new_mic());
+        source.set_playing(true);
+        SyncEngine::new(
+            EngineConfig::default(),
+            CaptureMode::Microphone,
+            source,
+            RecognizerChain {
+                recognizers: vec![Arc::new(SequenceOffsetRecognizer {
+                    responses: Mutex::new(VecDeque::from([(30.0, vec![])])),
+                })],
+            },
+            Arc::new(MultiSourceLyricsService::with_providers(
+                Arc::new(MockLyrics), Arc::new(MockLyrics), None, false,
+            )),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn microphone_seek_after_steady_audio_uses_two_timely_observations() {
+        let mut engine = mic_engine();
+        let start = Instant::now();
+        engine.tick(start);
+        let seek_at = start + Duration::from_secs(10);
+        engine.tick(seek_at);
+        let mut initial = engine.rec_rx.recv().await.unwrap();
+        initial.clip_end = seek_at;
+        engine.on_recognition(initial, seek_at);
+        let mut checks = 0;
+        for step in 1..=80 {
+            let dt = f64::from(step) / 10.0;
+            let now = seek_at + Duration::from_secs_f64(dt);
+            if now < engine.next_attempt { continue; }
+            engine.tick(now);
+            if !engine.in_flight { continue; }
+            let mut result = engine.rec_rx.recv().await.unwrap();
+            result.clip_end = now;
+            result.result.as_mut().unwrap().as_mut().unwrap().offset_secs = 120.0 + dt;
+            let received = now + Duration::from_millis(350);
+            engine.on_recognition(result, received);
+            checks += 1;
+            let pos = engine.snapshot(received).position_secs.unwrap();
+            if checks == 1 {
+                assert!(pos < 40.0);
+            } else {
+                assert!((pos - 120.0 - dt - 0.35).abs() < 0.5);
+                assert!(dt + 0.35 <= 8.0);
+                return;
+            }
+        }
+        panic!("音量平稳时快进，8 秒内仅校准 {checks} 次");
+    }
+
+    #[tokio::test]
+    async fn microphone_rechecks_a_single_speed_shift_before_displaying_a_new_title() {
+        let mut engine = mic_engine();
+        let now = Instant::now();
+        engine.tick(now);
+        let at = now + Duration::from_secs(10);
+        engine.tick(at);
+        let mut hit = engine.rec_rx.recv().await.unwrap();
+        hit.clip_end = at;
+        hit.result.as_mut().unwrap().as_mut().unwrap().rate = 1.041;
+        engine.on_recognition(hit, at);
+        assert!(engine.current.is_none());
+        engine.tick(at + Duration::from_secs(3));
+        assert!(engine.in_flight);
+        let mut second = engine.rec_rx.recv().await.unwrap();
+        assert!(second.clip_secs <= 3.01);
+        second.clip_end = at + Duration::from_secs(3);
+        let rec = second.result.as_mut().unwrap().as_mut().unwrap();
+        rec.rate = 1.041;
+        rec.offset_secs += 3.1;
+        engine.on_recognition(second, at + Duration::from_secs(3));
+        assert!(engine.current.is_some());
+    }
+
+    #[tokio::test]
+    async fn skipped_budget_check_is_not_a_new_audio_observation() {
+        let mut engine = mic_engine();
+        let now = Instant::now();
+        let last = now - Duration::from_secs(7);
+        engine.last_check = last;
+        for i in 0..14 {
+            assert!(engine.allow_recognition_budget(last - Duration::from_secs(14 - i), true));
+        }
+        assert!(!engine.allow_recognition_budget(now, false));
+        assert_eq!(engine.last_check, last);
     }
 
     #[tokio::test]
