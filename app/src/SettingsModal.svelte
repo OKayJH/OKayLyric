@@ -1106,7 +1106,7 @@
             <div class="row-copy">
               <span class="row-title">导出运行状态与日志</span>
               <span class="row-desc">
-                复制当前运行状态、音频输入信息与最近记录，便于排查异常
+                复制当前运行状态与本机保留的日志，包含识别过的歌曲和音频输入信息
               </span>
             </div>
             {#if diagMessage}

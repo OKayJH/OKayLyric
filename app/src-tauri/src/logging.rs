@@ -3,11 +3,13 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RING_LINES: usize = 1500;
+// 写入与轮换期间不读取半行或跨两次轮换的文件。记录本次运行是否有写入失败。
+static FILE_ERROR: Mutex<bool> = Mutex::new(false);
 
 fn ring_buffer() -> &'static Mutex<VecDeque<String>> {
     static RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
@@ -45,6 +47,35 @@ pub fn recent_logs(limit: usize) -> Vec<String> {
     };
     let skip = guard.len().saturating_sub(cap);
     guard.iter().skip(skip).cloned().collect()
+}
+
+fn retained_files(path: &Path) -> io::Result<(String, bool)> {
+    let previous = path.with_extension("old.log");
+    let mut text = match fs::read_to_string(previous) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let has_previous = !text.is_empty();
+    if has_previous && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&fs::read_to_string(path)?);
+    Ok((text, has_previous))
+}
+
+/// 导出仍保存在本机的两份日志，磁盘异常时明确标记内存记录的范围。
+pub fn diagnostic_logs(path: &Path) -> (Vec<String>, &'static str) {
+    let files = FILE_ERROR.lock().ok().and_then(|failed| {
+        if *failed { None } else { retained_files(path).ok() }
+    });
+    if let Some((text, previous)) = files {
+        let source = if previous { "previous_and_current" } else { "current" };
+        return (text.lines().map(super::redact_sensitive_query).collect(), source);
+    }
+    let memory = recent_logs(MAX_RING_LINES).iter()
+        .map(|line| super::redact_sensitive_query(line)).collect();
+    (memory, "memory_only")
 }
 
 pub fn init_rotating_logger(log_path: PathBuf) {
@@ -90,8 +121,10 @@ struct TeeLogWriter {
 
 impl Write for TeeLogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(fw) = self.file.as_mut() {
-            let _ = fw.write_all(buf);
+        if let Ok(mut failed) = FILE_ERROR.lock() {
+            if self.file.as_mut().is_none_or(|fw| fw.write_all(buf).is_err()) {
+                *failed = true;
+            }
         }
         let text = String::from_utf8_lossy(buf);
         for ch in text.chars() {
@@ -143,8 +176,10 @@ impl RotatingFileWriter {
     fn rotate_and_create(path: PathBuf) -> io::Result<Self> {
         if path.exists() {
             let old = path.with_extension("old.log");
-            let _ = fs::remove_file(&old);
-            let _ = fs::rename(&path, old);
+            if old.try_exists()? {
+                fs::remove_file(&old)?;
+            }
+            fs::rename(&path, old)?;
         }
         let file = File::create(&path)?;
         Ok(Self {
@@ -158,9 +193,7 @@ impl RotatingFileWriter {
 impl Write for RotatingFileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.written >= Self::MAX_BYTES {
-            if let Ok(fresh) = Self::rotate_and_create(self.path.clone()) {
-                *self = fresh;
-            }
+            *self = Self::rotate_and_create(self.path.clone())?;
         }
         let n = self.file.write(buf)?;
         self.written += n as u64;
@@ -169,5 +202,30 @@ impl Write for RotatingFileWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_both_generations_in_order_without_pairing_secrets() {
+        let path = std::env::temp_dir().join(format!("{}.log", uuid::Uuid::new_v4()));
+        let mut log = RotatingFileWriter::open(path.clone()).unwrap();
+        for i in 0..1550 {
+            writeln!(log, "{i}").unwrap();
+        }
+        log.written = RotatingFileWriter::MAX_BYTES;
+        writeln!(log, "token=abc123&code=xyz&accesskey=example").unwrap();
+        let (lines, source) = diagnostic_logs(&path);
+        assert_eq!(source, "previous_and_current");
+        assert_eq!(lines.len(), 1551);
+        assert_eq!(lines[0], "0");
+        assert_eq!(lines[1549], "1549");
+        assert_eq!(lines[1550], "token=***&code=***&accesskey=***");
+        drop(log);
+        fs::remove_file(path.with_extension("old.log")).unwrap();
+        fs::remove_file(path).unwrap();
     }
 }

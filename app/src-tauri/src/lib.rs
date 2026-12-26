@@ -270,10 +270,7 @@ impl AppState {
         let client_diag = self.diag_client.lock().unwrap().clone();
         let native_diag = self.diag_native.lock().unwrap().clone();
         let device_name = resolved_device_name(&settings);
-        let logs: Vec<String> = logging::recent_logs(600)
-            .into_iter()
-            .map(|line| redact_sensitive_query(&line))
-            .collect();
+        let (logs, log_source) = logging::diagnostic_logs(&self.paths.log_file);
 
         let report = serde_json::json!({
             "appVersion": env!("CARGO_PKG_VERSION"),
@@ -303,6 +300,11 @@ impl AppState {
             "permissions": perms,
             "nativeLayout": native_diag,
             "clientLayout": client_diag,
+            "logSource": log_source,
+            "logLineCount": logs.len(),
+            "lyricsSource": snap.lyrics.as_ref().map(|l| l.source.as_str()),
+            "syncedLines": snap.lyrics.as_ref().map_or(0, |l| l.synced.len()),
+            "hasWordTiming": snap.lyrics.as_ref().is_some_and(|l| l.has_word_timing),
             "logs": logs,
         });
         serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
@@ -312,7 +314,7 @@ impl AppState {
 /// 导出运行日志前脱敏地址中的配对口令与跨网段共享码，避免复制分享时泄露有效凭据。
 fn redact_sensitive_query(line: &str) -> String {
     let mut out = line.to_string();
-    for key in ["token=", "code="] {
+    for key in ["token=", "code=", "accesskey="] {
         let mut cursor = 0usize;
         while let Some(pos) = out[cursor..].find(key) {
             let val_start = cursor + pos + key.len();

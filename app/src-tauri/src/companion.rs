@@ -269,7 +269,7 @@ impl CompanionServer {
         let platform_for_http = self.platform.clone();
         let diag_shared = self.diag_provider.clone();
         tokio::spawn(async move {
-            log::info!("局域网双向共享服务已启动: {}", info.url);
+            log::info!("局域网双向共享服务已启动");
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
