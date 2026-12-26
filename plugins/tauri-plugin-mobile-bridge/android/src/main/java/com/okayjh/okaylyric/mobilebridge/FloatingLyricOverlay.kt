@@ -404,8 +404,8 @@ class FloatingLyricOverlay(private val context: Context) {
             addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {}
                 override fun onViewDetachedFromWindow(v: View) {
-                    if (isShown && rootFrame === v) {
-                        isShown = false
+                    if (this@FloatingLyricOverlay.isShown && rootFrame === v) {
+                        this@FloatingLyricOverlay.isShown = false
                         isCollapsed = false
                         hideToolbarImmediate()
                         onStateChanged?.invoke(false, "window_detached")
