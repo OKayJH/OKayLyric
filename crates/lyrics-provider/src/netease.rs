@@ -267,10 +267,65 @@ pub fn select_best_netease_song<'a>(
     rank_netease_songs(query, songs).into_iter().next()
 }
 
+fn parse_recording(lyric_resp: NeteaseLyricResponse, cand_dur: Option<f64>) -> Lyrics {
+    let yrc_text = lyric_resp
+        .yrc
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+    let lrc_text = lyric_resp
+        .lrc
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+    let tlyric_text = lyric_resp
+        .tlyric
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+
+    let mut lines = if let Some(ref yrc) = yrc_text {
+        let parsed = parse_yrc(yrc);
+        if !parsed.is_empty() {
+            parsed
+        } else {
+            lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+        }
+    } else {
+        lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+    };
+
+    if let Some(ref tl) = tlyric_text {
+        merge_translation(&mut lines, tl);
+    }
+
+    let mut lyrics = Lyrics {
+        synced: lines,
+        plain: lrc_text.map(|raw| {
+            parse_lrc(&raw)
+                .into_iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        instrumental: false,
+        has_word_timing: false,
+        has_translation: false,
+        duration_secs: cand_dur,
+        source: PROVIDER_ID.to_string(),
+    };
+    lyrics.recompute_flags();
+    lyrics
+}
+
 #[async_trait]
 impl LyricsProvider for NeteaseProvider {
     fn id(&self) -> &'static str {
         PROVIDER_ID
+    }
+
+    async fn fetch_by_song_id(&self, song_id: u64, duration: Option<f64>) -> Result<Option<Lyrics>, LyricsError> {
+        let data = self.fetch_lyric_by_id(song_id).await?;
+        if data.nolyric { return Ok(None); }
+        let lyrics = parse_recording(data, duration);
+        Ok(lyrics.is_synced().then_some(lyrics))
     }
 
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
@@ -320,51 +375,7 @@ impl LyricsProvider for NeteaseProvider {
                 continue;
             }
 
-            let yrc_text = lyric_resp
-                .yrc
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-            let lrc_text = lyric_resp
-                .lrc
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-            let tlyric_text = lyric_resp
-                .tlyric
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-
-            let mut lines = if let Some(ref yrc) = yrc_text {
-                let parsed = parse_yrc(yrc);
-                if !parsed.is_empty() {
-                    parsed
-                } else {
-                    lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
-                }
-            } else {
-                lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
-            };
-
-            if let Some(ref tl) = tlyric_text {
-                merge_translation(&mut lines, tl);
-            }
-
-            let mut lyrics = Lyrics {
-                synced: lines,
-                plain: lrc_text.map(|raw| {
-                    parse_lrc(&raw)
-                        .into_iter()
-                        .map(|l| l.text)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }),
-                instrumental: false,
-                has_word_timing: false,
-                has_translation: false,
-                duration_secs: cand_dur,
-                source: PROVIDER_ID.to_string(),
-            };
-            lyrics.recompute_flags();
-
+            let lyrics = parse_recording(lyric_resp, cand_dur);
             if lyrics.is_synced() {
                 return Ok(Some(lyrics));
             }

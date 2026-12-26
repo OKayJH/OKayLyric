@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use audio_capture::{AudioClip, AudioSource, MediaSessionInfo};
 use lyrics_provider::{LocalStore, Lyrics, LyricsError, MultiSourceLyricsService, NewHistoryEntry, TrackQuery};
-use recognizer::{normalize_basic, RecognitionResult, RecognizerChain, RecognizerError, Track};
+use recognizer::{Dispatcher, Route, normalize_basic, RecognitionResult, RecognizerChain, RecognizerError, Track};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -212,6 +212,7 @@ pub enum EngineCommand {
     MediaSession(Option<MediaSessionInfo>),
     /// 开关中文歌词源。
     SetChineseLyricsEnabled(bool),
+    SetNeteaseRecognition(bool),
     /// 开关外语歌词缺失译文自动补全；开启后若当前曲目缺失译文将立即后台补齐。
     SetAutoTranslateEnabled(bool),
     /// 开关「换歌前保持当前歌词与进度」。
@@ -231,6 +232,8 @@ enum RecPurpose {
 }
 
 struct RecOutcome {
+    generation: u64,
+    disputed: bool,
     purpose: RecPurpose,
     /// 麦克风音量骤降期间发起的停播探测。
     quiet_probe: bool,
@@ -241,6 +244,7 @@ struct RecOutcome {
 }
 
 struct PendingSwitch {
+    disputed: bool,
     track: Track,
     first_offset: f64,
     anchor_t: f64,
@@ -253,7 +257,10 @@ struct PendingSeek {
     anchor_t: f64,
 }
 
+type LyricsReply = (String, Option<u64>, Result<Option<Lyrics>, LyricsError>);
+
 struct ActiveTrack {
+    lyrics_song_id: Option<u64>,
     track: Track,
     clock: SyncClock,
     lyrics: Option<Arc<Lyrics>>,
@@ -290,7 +297,12 @@ pub struct SyncEngine {
     cfg: EngineConfig,
     mode: CaptureMode,
     source: Arc<dyn AudioSource>,
-    recognizers: Arc<RecognizerChain>,
+    recognizers: Arc<Dispatcher>,
+    netease_enabled: bool,
+    generation: u64,
+    last_clip_tail: Option<[f32; 16]>,
+    recognition_task: Option<tokio::task::AbortHandle>,
+    extra_requests: VecDeque<Instant>,
     lyrics: Arc<MultiSourceLyricsService>,
     store: Option<Arc<LocalStore>>,
 
@@ -334,8 +346,8 @@ pub struct SyncEngine {
 
     rec_tx: mpsc::UnboundedSender<RecOutcome>,
     rec_rx: mpsc::UnboundedReceiver<RecOutcome>,
-    lyrics_tx: mpsc::UnboundedSender<(String, Result<Option<Lyrics>, LyricsError>)>,
-    lyrics_rx: mpsc::UnboundedReceiver<(String, Result<Option<Lyrics>, LyricsError>)>,
+    lyrics_tx: mpsc::UnboundedSender<LyricsReply>,
+    lyrics_rx: mpsc::UnboundedReceiver<LyricsReply>,
 }
 
 impl SyncEngine {
@@ -360,7 +372,12 @@ impl SyncEngine {
             cfg,
             mode,
             source,
-            recognizers: Arc::new(recognizers),
+            recognizers: Arc::new(Dispatcher::new(recognizers)),
+            netease_enabled: false,
+            generation: 0,
+            last_clip_tail: None,
+            recognition_task: None,
+            extra_requests: VecDeque::new(),
             lyrics,
             store,
             t0: now,
@@ -489,7 +506,7 @@ impl SyncEngine {
             tokio::select! {
                 _ = ticker.tick() => self.tick(Instant::now()),
                 Some(outcome) = self.rec_rx.recv() => self.on_recognition(outcome, Instant::now()),
-                Some((id, res)) = self.lyrics_rx.recv() => self.on_lyrics(id, res),
+                Some((id, song_id, res)) = self.lyrics_rx.recv() => self.on_lyrics(id, song_id, res),
                 cmd = cmds.recv() => match cmd {
                     None | Some(EngineCommand::Shutdown) => return,
                     Some(c) => self.handle_command(c, Instant::now()),
@@ -525,7 +542,7 @@ impl SyncEngine {
                 let t = self.secs(now);
                 self.monitoring_paused = paused;
                 if paused {
-                    self.in_flight = false;
+                    self.cancel_recognition();
                     self.state = EngineState::Idle;
                     self.playback_paused = true;
                     if let Some(cur) = self.current.as_mut() {
@@ -587,6 +604,7 @@ impl SyncEngine {
                 source,
                 preserve_track,
             } => {
+                self.cancel_recognition();
                 self.mode = mode;
                 self.source = source;
                 self.vad.reset();
@@ -599,6 +617,17 @@ impl SyncEngine {
                 }
             }
             EngineCommand::MediaSession(info) => self.on_media_session(info, now),
+            EngineCommand::SetNeteaseRecognition(enabled) => {
+                if self.netease_enabled != enabled {
+                    self.netease_enabled = enabled;
+                    self.cancel_recognition();
+                    self.pending_switch = None;
+                    self.next_attempt = now;
+                    if self.current.is_some() {
+                        self.confirm_requested = true;
+                    }
+                }
+            }
             EngineCommand::SetChineseLyricsEnabled(enabled) => {
                 self.lyrics.set_chinese_source_enabled(enabled);
             }
@@ -612,6 +641,7 @@ impl SyncEngine {
                                 let svc = self.lyrics.clone();
                                 let tx = self.lyrics_tx.clone();
                                 let id = cur.lyrics_id.clone();
+                                let song_id = cur.lyrics_song_id;
                                 let query = TrackQuery {
                                     title: cur.track.title.clone(),
                                     artist: cur.track.artist.clone(),
@@ -622,9 +652,9 @@ impl SyncEngine {
                                 let existing_owned = (**existing).clone();
                                 tokio::spawn(async move {
                                     if let Some(updated) =
-                                        svc.ensure_translations(&query, &existing_owned).await
+                                        svc.translate_recording(&query, &existing_owned, song_id).await
                                     {
-                                        let _ = tx.send((id, Ok(Some(updated))));
+                                        let _ = tx.send((id, song_id, Ok(Some(updated))));
                                     }
                                 });
                             }
@@ -763,6 +793,7 @@ impl SyncEngine {
     }
 
     fn reset_to_listen(&mut self, now: Instant, fresh: bool) {
+        self.cancel_recognition();
         if self.current.take().is_some() {
             self.content_rev += 1;
         }
@@ -1297,6 +1328,30 @@ impl SyncEngine {
         true
     }
 
+    fn cancel_recognition(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_clip_tail = None;
+        if let Some(task) = self.recognition_task.take() { task.abort(); }
+        self.in_flight = false;
+        if self.state == EngineState::Resyncing { self.state = EngineState::Synced; }
+        if self.state == EngineState::Recognizing { self.state = EngineState::Listening; }
+    }
+
+    fn desired_route(&self, purpose: RecPurpose, quiet_probe: bool) -> Route {
+        if !self.netease_enabled { return Route::Primary; }
+        if let Some(p) = self.pending_switch.as_ref().filter(|p| p.disputed) {
+            return if p.track.provider == "netease" { Route::Netease } else { Route::Primary };
+        }
+        if purpose == RecPurpose::Initial { return Route::Both; }
+        let Some(cur) = &self.current else { return Route::Both; };
+        if cur.track.provider == "smtc" || self.smtc_holds_timeline() { return Route::Primary; }
+        if !quiet_probe && cur.pending_seek.is_none() && (self.switch_hint || cur.resync_misses >= 2
+            || self.pending_switch.is_some() || cur.ended_at_tail) {
+            return Route::Both;
+        }
+        if cur.track.provider == "netease" { Route::Netease } else { Route::Primary }
+    }
+
     fn spawn_recognition(
         &mut self,
         purpose: RecPurpose,
@@ -1305,18 +1360,54 @@ impl SyncEngine {
         quiet_probe: bool,
         urgent: bool,
     ) -> bool {
-        let Some(clip) = self.source.latest(secs).map(AudioClip::normalized) else {
+        let desired = self.desired_route(purpose, quiet_probe);
+        let Some(mut route) = self.recognizers.available(desired, self.netease_enabled, now) else {
+            self.next_attempt = now + Duration::from_secs(1);
             return false;
         };
+        let Some(mut clip) = self.source.latest(secs) else { return false; };
+        if self.pending_switch.as_ref().is_some_and(|p| p.disputed) {
+            // 使用采集末尾而非墙上时钟判断新片段，避免停采后再次验证同一段音频。
+            let mut samples = (clip.end.saturating_duration_since(self.fresh_from).as_secs_f64()
+                * audio_capture::SAMPLE_RATE as f64).round() as usize;
+            // 暂停采集后首次写入会更新整段的结束时间，按重叠的末尾样本排除仍在缓冲区的旧音频。
+            if let Some(tail) = self.last_clip_tail {
+                if let Some(i) = clip.samples.windows(tail.len()).rposition(|part| part == tail) {
+                    samples = samples.min(clip.samples.len() - i - tail.len());
+                }
+            }
+            let min_secs = if clip.is_microphone { self.cfg.mic_first_clip_secs } else { self.cfg.first_clip_secs };
+            if samples.min(clip.samples.len()) < (min_secs * audio_capture::SAMPLE_RATE as f64).round() as usize {
+                return false;
+            }
+            if samples < clip.samples.len() {
+                clip.samples.drain(..clip.samples.len() - samples);
+                clip.start = self.fresh_from;
+            }
+        }
         if !self.allow_recognition_budget(now, urgent) {
             return false;
         }
+        if route == Route::Both {
+            self.extra_requests.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(60));
+            if self.extra_requests.len() >= 4 {
+                route = Route::Primary;
+            } else {
+                self.extra_requests.push_back(now);
+            }
+        }
+        self.last_clip_tail = if self.netease_enabled && clip.samples.len() >= 16 {
+            clip.samples[clip.samples.len() - 16..].try_into().ok()
+        } else {
+            None
+        };
+        let clip = AudioClip::normalized(clip);
         let clip_dur = clip.duration_secs();
         let clip_rms = clip.rms();
         let raw_lvl = self.source.level();
         let raw_act = self.source.activity();
         log::info!(
-            "[REC] 发起识曲 purpose={:?} quiet_probe={} urgent={} clip={:.2}s norm_rms={:.3} raw_rms={:.4} act={:.3} mic={}",
+            "[REC] 发起识曲 route={route:?} purpose={:?} quiet_probe={} urgent={} clip={:.2}s norm_rms={:.3} raw_rms={:.4} act={:.3} mic={}",
             purpose,
             quiet_probe,
             urgent,
@@ -1331,10 +1422,17 @@ impl SyncEngine {
         let rec = self.recognizers.clone();
         let tx = self.rec_tx.clone();
         let for_track = self.current.as_ref().map(|c| c.track.identity());
-        tokio::spawn(async move {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let dual_enabled = self.netease_enabled;
+        let task = tokio::spawn(async move {
             let clip_end = clip.end;
             let clip_secs = clip.duration_secs();
-            let result = rec.recognize(&clip).await;
+            let (result, disputed) = if dual_enabled {
+                rec.recognize(route, &clip).await
+            } else {
+                (rec.recognize_primary(&clip).await, false)
+            };
             match &result {
                 Ok(Some(hit)) => {
                     log::info!(
@@ -1360,6 +1458,8 @@ impl SyncEngine {
                 }
             }
             let _ = tx.send(RecOutcome {
+                generation,
+                disputed,
                 purpose,
                 quiet_probe,
                 for_track,
@@ -1368,11 +1468,13 @@ impl SyncEngine {
                 result,
             });
         });
+        self.recognition_task = Some(task.abort_handle());
         true
     }
 
     fn adopt(&mut self, rec: RecognitionResult, anchor_t: f64, now: Instant, clip_secs: f64) {
-        let id = rec.track.identity();
+        self.cancel_recognition();
+        let id = format!("{}:{}", self.generation, rec.track.identity());
         let track = rec.track.clone();
         let mut clock = SyncClock::new(rec.offset_secs, anchor_t);
         if (rec.rate - 1.0).abs() > 0.008 {
@@ -1387,6 +1489,7 @@ impl SyncEngine {
             lyrics: None,
             lyrics_loading: true,
             lyrics_id: id.clone(),
+            lyrics_song_id: None,
             recording_id: rec.alternatives.first().map(|a| a.id.clone()),
             smtc_offset: 0.0,
             resync_misses: 0,
@@ -1429,6 +1532,7 @@ impl SyncEngine {
         // 异步多源拉取歌词
         let svc = self.lyrics.clone();
         let tx = self.lyrics_tx.clone();
+        let song_id = track.netease_id();
         let query = TrackQuery {
             title: track.title,
             artist: track.artist,
@@ -1436,12 +1540,14 @@ impl SyncEngine {
             duration_secs: track.duration_secs,
         };
         tokio::spawn(async move {
-            let res = svc.get(&query).await;
-            let _ = tx.send((id, res));
+            let (actual_id, res) = svc.lookup_recording(&query, song_id).await;
+            let _ = tx.send((id, actual_id, res));
         });
     }
 
     fn on_recognition(&mut self, outcome: RecOutcome, now: Instant) {
+        if outcome.generation != self.generation { return; }
+        self.recognition_task = None;
         self.in_flight = false;
         if self.monitoring_paused {
             return;
@@ -1503,6 +1609,38 @@ impl SyncEngine {
                             ))
                 });
 
+                // 首次出现的明显变速版本可能只匹配到相似伴奏。用全新音频核对曲目与时间轴后再展示。
+                let suspicious = (self.source.is_microphone() || self.mode == CaptureMode::Microphone)
+                    && (rec.rate - 1.0).abs() >= 0.03
+                    && rec.alternatives.len() <= 1;
+                let confirmed = self.pending_switch.as_ref().is_some_and(|p| {
+                    let elapsed = anchor_t - p.anchor_t;
+                    (!outcome.disputed || p.disputed) && p.track.same_song(&rec.track)
+                        && elapsed > 0.0 && elapsed <= 12.0
+                        && (rec.offset_secs - p.first_offset - elapsed * p.rate).abs() <= 2.0
+                });
+                let verifying_variant = self.pending_switch.as_ref().is_some_and(|p| {
+                    (p.rate - 1.0).abs() >= 0.03 && p.track.same_song(&rec.track)
+                });
+                let disputed = outcome.disputed || self.pending_switch.as_ref()
+                    .is_some_and(|p| p.disputed && p.track.same_song(&rec.track));
+                let verify_speed = !same_song && (suspicious || verifying_variant)
+                    && !self.smtc.as_ref().is_some_and(|h| smtc_matches_track(h, &rec.track));
+                if (disputed || verify_speed) && !confirmed {
+                    log::info!("[REC] 等待独立片段复核 disputed={disputed} rate={:.3}", rec.rate);
+                    self.pending_switch = Some(PendingSwitch {
+                        disputed,
+                        track: rec.track,
+                        first_offset: rec.offset_secs,
+                        anchor_t,
+                        rate: rec.rate,
+                    });
+                    self.fresh_from = outcome.clip_end;
+                    self.confirm_requested = true;
+                    self.state = if self.current.is_some() { EngineState::Synced } else { EngineState::Listening };
+                    return;
+                }
+
                 if same_song {
                     self.pending_switch = None;
                     self.switch_hint = false;
@@ -1536,7 +1674,7 @@ impl SyncEngine {
                             self.content_rev += 1;
                         }
 
-                        if (rec.rate - cur.clock.base_rate()).abs() > 0.01 {
+                        if rec.track.provider != "netease" && (rec.rate - cur.clock.base_rate()).abs() > 0.01 {
                             cur.clock.set_base_rate(rec.rate, anchor_t);
                         }
 
@@ -1636,7 +1774,9 @@ impl SyncEngine {
                                     cur.ended_at_tail = false;
                                     cur.frozen_since = None;
                                     cur.pending_seek = None;
+                                    let rate = cur.clock.base_rate();
                                     cur.clock = SyncClock::new(measured, anchor_t);
+                                    cur.clock.set_base_rate(rate, anchor_t);
                                     self.playback_paused = false;
                                     self.vad.rebase(self.source.level());
                                     self.silent_since = None;
@@ -1717,35 +1857,6 @@ impl SyncEngine {
                     return;
                 }
 
-                // 首次出现的明显变速版本可能只匹配到相似伴奏。用全新音频核对曲目与时间轴后再展示。
-                let suspicious = (self.source.is_microphone() || self.mode == CaptureMode::Microphone)
-                    && (rec.rate - 1.0).abs() >= 0.03
-                    && rec.alternatives.len() <= 1;
-                let confirmed = self.pending_switch.as_ref().is_some_and(|p| {
-                    let elapsed = anchor_t - p.anchor_t;
-                    p.track.same_song(&rec.track)
-                        && elapsed > 0.0 && elapsed <= 12.0
-                        && (rec.offset_secs - p.first_offset - elapsed * p.rate).abs() <= 2.0
-                });
-                let verifying_variant = self.pending_switch.as_ref().is_some_and(|p| {
-                    (p.rate - 1.0).abs() >= 0.03 && p.track.same_song(&rec.track)
-                });
-                if (suspicious || verifying_variant) && !confirmed
-                    && !self.smtc.as_ref().is_some_and(|h| smtc_matches_track(h, &rec.track))
-                {
-                    log::info!("[REC] 单候选变速版本等待独立切片复核 rate={:.3}", rec.rate);
-                    self.pending_switch = Some(PendingSwitch {
-                        track: rec.track,
-                        first_offset: rec.offset_secs,
-                        anchor_t,
-                        rate: rec.rate,
-                    });
-                    self.fresh_from = outcome.clip_end;
-                    self.confirm_requested = true;
-                    self.state = if self.current.is_some() { EngineState::Synced } else { EngineState::Listening };
-                    return;
-                }
-
                 // 换歌防抖确认（在 Resync 期间识别出不同曲目）
                 if outcome.purpose == RecPurpose::Resync {
                     let smtc_matches_new = self
@@ -1778,6 +1889,7 @@ impl SyncEngine {
                             rec.track.title
                         );
                         self.pending_switch = Some(PendingSwitch {
+                            disputed: false,
                             track: rec.track,
                             first_offset: rec.offset_secs,
                             anchor_t,
@@ -1805,7 +1917,8 @@ impl SyncEngine {
                     });
                 }
 
-                if matches!(outcome.result, Err(RecognizerError::RateLimited(_))) {
+                if matches!(outcome.result, Err(RecognizerError::RateLimited(_)))
+                    && (!self.netease_enabled || self.recognizers.available(Route::Both, true, now).is_none()) {
                     self.next_attempt =
                         now + Duration::from_secs_f64(self.cfg.rate_limit_backoff_secs);
                     self.state = if self.current.is_some() {
@@ -1907,7 +2020,7 @@ impl SyncEngine {
         }
     }
 
-    fn on_lyrics(&mut self, id: String, res: Result<Option<Lyrics>, LyricsError>) {
+    fn on_lyrics(&mut self, id: String, song_id: Option<u64>, res: Result<Option<Lyrics>, LyricsError>) {
         let Some(cur) = self.current.as_mut() else {
             return;
         };
@@ -1915,6 +2028,7 @@ impl SyncEngine {
             return;
         }
         cur.lyrics_loading = false;
+        cur.lyrics_song_id = song_id;
         let mut spawn_translation: Option<(TrackQuery, Lyrics)> = None;
         match res {
             Ok(opt) => {
@@ -1950,11 +2064,12 @@ impl SyncEngine {
         self.content_rev += 1;
 
         if let Some((query, lyrics)) = spawn_translation {
+            let song_id = cur.lyrics_song_id;
             let svc = self.lyrics.clone();
             let tx = self.lyrics_tx.clone();
             tokio::spawn(async move {
-                if let Some(updated) = svc.ensure_translations(&query, &lyrics).await {
-                    let _ = tx.send((id, Ok(Some(updated))));
+                if let Some(updated) = svc.translate_recording(&query, &lyrics, song_id).await {
+                    let _ = tx.send((id, song_id, Ok(Some(updated))));
                 }
             });
         }
@@ -3676,5 +3791,206 @@ mod tests {
 
         cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dual_route_limits_rechecks_and_rejects_stale_hits() {
+        let mut e = mic_engine();
+        let start = Instant::now();
+        e.handle_command(EngineCommand::SetNeteaseRecognition(true), start);
+        e.tick(start);
+        let at = start + Duration::from_secs(10);
+        e.tick(at);
+        let mut first = e.rec_rx.recv().await.unwrap();
+        first.clip_end = at;
+        first
+            .result
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .track
+            .provider = "netease".into();
+        assert_eq!(e.desired_route(RecPurpose::Initial, false), Route::Both);
+        e.on_recognition(first, at);
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Netease);
+        e.current.as_mut().unwrap().resync_misses = 1;
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Netease);
+        e.current.as_mut().unwrap().resync_misses = 2;
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Both);
+        assert_eq!(e.desired_route(RecPurpose::Resync, true), Route::Netease);
+        e.current.as_mut().unwrap().resync_misses = 0;
+        e.current.as_mut().unwrap().track.provider = "shazam".into();
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Primary);
+        e.switch_hint = true;
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Both);
+        e.current.as_mut().unwrap().pending_seek = Some(PendingSeek {
+            target_offset: 120.,
+            anchor_t: 10.,
+        });
+        assert_eq!(e.desired_route(RecPurpose::Resync, false), Route::Primary);
+        let old = e.generation;
+        e.handle_command(EngineCommand::SetNeteaseRecognition(false), at);
+        assert_eq!(e.desired_route(RecPurpose::Initial, false), Route::Primary);
+        e.in_flight = true;
+        e.on_recognition(
+            RecOutcome {
+                generation: old,
+                disputed: false,
+                quiet_probe: false,
+                for_track: None,
+                purpose: RecPurpose::Initial,
+                clip_end: at,
+                clip_secs: 3.,
+                result: Ok(None),
+            },
+            at,
+        );
+        assert!(e.in_flight);
+        assert_eq!(e.state, EngineState::Synced);
+    }
+
+    #[tokio::test]
+    async fn netease_observation_preserves_measured_rate_during_resume() {
+        let mut e = mic_engine();
+        let now = Instant::now();
+        e.tick(now);
+        let at = now + Duration::from_secs(10);
+        e.tick(at);
+        let mut first = e.rec_rx.recv().await.unwrap();
+        first.clip_end = at;
+        let mut same = first.result.clone();
+        e.on_recognition(first, at);
+        let cur = e.current.as_mut().unwrap();
+        cur.clock.set_base_rate(1.043, 10.);
+        cur.clock.pause(10.);
+        cur.frozen_hold = true;
+        cur.frozen_since = Some(at);
+        let track = cur.track.identity();
+        same.as_mut().unwrap().as_mut().unwrap().track.provider = "netease".into();
+        let later = at + Duration::from_secs(1);
+        e.on_recognition(
+            RecOutcome {
+                generation: e.generation,
+                disputed: false,
+                quiet_probe: false,
+                for_track: Some(track),
+                purpose: RecPurpose::Resync,
+                clip_end: later,
+                clip_secs: 3.,
+                result: same,
+            },
+            later,
+        );
+        assert_eq!(e.current.as_ref().unwrap().clock.base_rate(), 1.043);
+    }
+
+    // 使用相同的采样和网络时序重放单引擎与双引擎，确保同曲大跳转不多等一轮。
+    #[tokio::test]
+    async fn seek_matrix_is_unchanged_with_an_extra_provider() {
+        struct SilentSecond;
+        #[async_trait]
+        impl Recognizer for SilentSecond {
+            fn id(&self) -> &'static str {
+                "netease"
+            }
+            async fn recognize(
+                &self,
+                _: &AudioClip,
+            ) -> Result<Option<RecognitionResult>, RecognizerError> {
+                Ok(None)
+            }
+        }
+        async fn simulate(gap: u64, seek: u64, enabled: bool) -> u64 {
+            let mut e = mic_engine();
+            let mic = Arc::new(MockSource::new_mic());
+            e.source = mic.clone();
+            e.recognizers = Arc::new(Dispatcher::new(RecognizerChain {
+                recognizers: vec![
+                    Arc::new(SequenceOffsetRecognizer {
+                        responses: Mutex::new(VecDeque::from([(30.0, vec![])])),
+                    }),
+                    Arc::new(SilentSecond),
+                ],
+            }));
+            let start = Instant::now();
+            e.handle_command(EngineCommand::SetNeteaseRecognition(enabled), start);
+            let mut pending: Option<(u64, RecOutcome)> = None;
+            for ms in (0..=seek + 15000).step_by(50) {
+                let now = start + Duration::from_millis(ms);
+                mic.set_playing(ms < seek || ms >= seek + gap);
+                if pending.as_ref().is_some_and(|(at, _)| ms >= *at) {
+                    e.on_recognition(pending.take().unwrap().1, now);
+                    if e.snapshot(now).position_secs.is_some_and(|x| x > 100.) {
+                        return ms - seek;
+                    }
+                }
+                e.tick(now);
+                if e.in_flight && pending.is_none() {
+                    let mut result = e.rec_rx.recv().await.unwrap();
+                    result.clip_end = now;
+                    let t = (ms as f64 - seek as f64) / 1000.;
+                    result
+                        .result
+                        .as_mut()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .offset_secs = if t < 2.65 + gap as f64 / 1000. {
+                        30. + t
+                    } else {
+                        120. + t - gap as f64 / 1000.
+                    };
+                    pending = Some((ms + 350, result));
+                }
+            }
+            panic!("快进后未恢复 gap={gap} seek={seek}");
+        }
+        for gap in [0, 250] {
+            for seek in (9000..=14000).step_by(500) {
+                let a = simulate(gap, seek, false).await;
+                let b = simulate(gap, seek, true).await;
+                println!("SEEK {gap} {seek} {a} {b}");
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disputed_title_needs_new_samples_even_after_capture_stalls() {
+        let mut engine = mic_engine();
+        let start = Instant::now();
+        engine.handle_command(EngineCommand::SetNeteaseRecognition(true), start);
+        engine.tick(start);
+        let at = start + Duration::from_secs(10);
+        let ring = Arc::new(audio_capture::RingBuffer::new(10.));
+        ring.set_device_meta("mic".into(), "mic".into(), false, true);
+        let old: Vec<f32> = (0..64000).map(|i| (i as f32 * 0.125).sin()).collect();
+        ring.push(&old, at);
+        engine.source = ring.clone();
+        assert!(engine.spawn_recognition(RecPurpose::Initial, 4., at, false, true));
+        let mut outcome = engine.rec_rx.recv().await.unwrap();
+        outcome.clip_end = at;
+        outcome.disputed = true;
+        let mut same = outcome.result.clone();
+        let current = &same.as_ref().unwrap().as_ref().unwrap().track;
+        engine.smtc = Some(MediaSessionInfo {
+            title: current.title.clone(), artist: current.artist.clone(),
+            album: None, app_id: String::new(), duration_secs: None,
+            position_secs: None, playing: Some(true), sampled_at: at,
+        });
+        engine.on_recognition(outcome, at);
+        assert!(engine.current.is_none());
+        let now = at + Duration::from_secs(3);
+        assert!(!engine.spawn_recognition(RecPurpose::Initial, 3., now, false, true));
+        ring.push(&vec![0.2; 3200], at + Duration::from_millis(2700));
+        assert!(!engine.spawn_recognition(RecPurpose::Initial, 3., now, false, true));
+        ring.push(&vec![0.2; 44800], now);
+        assert!(engine.spawn_recognition(RecPurpose::Initial, 3., now, false, true));
+        let mut verified = engine.rec_rx.recv().await.unwrap();
+        same.as_mut().unwrap().as_mut().unwrap().offset_secs += 3.;
+        verified.result = same;
+        engine.on_recognition(verified, now);
+        assert!(engine.current.is_some());
     }
 }

@@ -139,7 +139,15 @@ impl LocalStore {
     }
 
     pub fn get_lyrics(&self, query: &TrackQuery) -> CacheLookup {
-        let key = Self::track_cache_key(query);
+        self.get_recording(query, None)
+    }
+
+    fn recording_key(query: &TrackQuery, id: Option<u64>) -> String {
+        id.map(|n| format!("netease:{n}")).unwrap_or_else(|| Self::track_cache_key(query))
+    }
+
+    pub(crate) fn get_recording(&self, query: &TrackQuery, id: Option<u64>) -> CacheLookup {
+        let key = Self::recording_key(query, id);
         let Ok(conn) = self.conn.lock() else {
             return CacheLookup::Unknown;
         };
@@ -171,7 +179,11 @@ impl LocalStore {
     }
 
     pub fn put_lyrics(&self, query: &TrackQuery, lyrics: Option<&Lyrics>) {
-        let key = Self::track_cache_key(query);
+        self.put_recording(query, None, lyrics)
+    }
+
+    pub(crate) fn put_recording(&self, query: &TrackQuery, id: Option<u64>, lyrics: Option<&Lyrics>) {
+        let key = Self::recording_key(query, id);
         let json_opt = lyrics.and_then(|l| serde_json::to_string(l).ok());
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(

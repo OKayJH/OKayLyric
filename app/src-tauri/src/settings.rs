@@ -73,6 +73,7 @@ pub struct AppSettings {
     pub show_translation: bool,
     pub auto_translate_missing: bool,
     pub chinese_lyrics_enabled: bool,
+    pub netease_recognition_enabled: bool,
     pub hold_lyrics_until_next_track: bool,
     pub always_on_top: bool,
     pub click_through: bool,
@@ -106,6 +107,7 @@ impl Default for AppSettings {
             show_translation: true,
             auto_translate_missing: true,
             chinese_lyrics_enabled: true,
+            netease_recognition_enabled: false,
             hold_lyrics_until_next_track: true,
             always_on_top: true,
             click_through: false,
@@ -245,6 +247,21 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognition_is_opt_in_and_survives_restart() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["neteaseRecognitionEnabled"],
+            false
+        );
+        let enabled: AppSettings =
+            serde_json::from_str(r#"{"neteaseRecognitionEnabled":true,"chineseLyricsEnabled":false}"#)
+                .unwrap();
+        let saved = serde_json::to_value(enabled).unwrap();
+        assert_eq!(saved["neteaseRecognitionEnabled"], true);
+        assert_eq!(saved["chineseLyricsEnabled"], false);
+    }
 
     #[test]
     fn defaults_to_frost_light_and_preserves_zero_opacity_and_legacy_json() {

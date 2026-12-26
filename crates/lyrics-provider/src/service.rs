@@ -155,6 +155,15 @@ impl MultiSourceLyricsService {
         query: &TrackQuery,
         lyrics: &Lyrics,
     ) -> Option<Lyrics> {
+        self.translate_recording(query, lyrics, None).await
+    }
+
+    pub async fn translate_recording(
+        &self,
+        query: &TrackQuery,
+        lyrics: &Lyrics,
+        song_id: Option<u64>,
+    ) -> Option<Lyrics> {
         if !self.is_auto_translate_enabled() {
             return None;
         }
@@ -198,9 +207,37 @@ impl MultiSourceLyricsService {
         normalize_lyrics_to_simplified(&mut updated);
         updated.recompute_flags();
         if let Some(store) = &self.store {
-            store.put_lyrics(query, Some(&updated));
+            store.put_recording(query, song_id, Some(&updated));
         }
         Some(updated)
+    }
+
+    /// 声纹提供的录音编号优先于同名版本的搜索缓存，失败后仍允许其他来源提供同步歌词。
+    pub async fn lookup_recording(
+        &self, query: &TrackQuery, song_id: Option<u64>,
+    ) -> (Option<u64>, Result<Option<Lyrics>, LyricsError>) {
+        let Some(id) = song_id.filter(|id| *id > 0 && self.is_chinese_source_enabled()) else {
+            return (None, self.get(query).await);
+        };
+        if let Some(store) = &self.store {
+            if let CacheLookup::Hit(lyrics) = store.get_recording(query, Some(id)) {
+                if lyrics.is_synced() { return (Some(id), Ok(Some(lyrics))); }
+            }
+        }
+        let lookup = self.netease.fetch_by_song_id(id, query.duration_secs);
+        if let Ok(Ok(Some(mut lyrics))) = tokio::time::timeout(Duration::from_millis(900), lookup).await {
+            if lyrics.is_synced() && self.is_chinese_source_enabled() {
+                propagate_repeated_line_translations(&mut lyrics.synced);
+                normalize_lyrics_to_simplified(&mut lyrics);
+                lyrics.recompute_flags();
+                log::info!("[LYR] 网易云按录音编号取词，同步行={}", lyrics.synced.len());
+                if let Some(store) = &self.store {
+                    store.put_recording(query, Some(id), Some(&lyrics));
+                }
+                return (Some(id), Ok(Some(lyrics)));
+            }
+        }
+        (None, self.get(query).await)
     }
 
     /// 优先查 SQLite 缓存；未命中时并发请求 LRCLIB、网易云与酷狗，
@@ -505,5 +542,111 @@ mod tests {
             .translation
             .as_deref()
             .is_some_and(|t| t.contains("完整翻译")));
+    }
+
+    #[tokio::test]
+    async fn exact_id_beats_cached_miss_but_respects_source_setting() {
+        let q = TrackQuery {
+            title: "时过境迁".into(),
+            artist: "苏艺馨Chency".into(),
+            album: None,
+            duration_secs: None,
+        };
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        store.put_lyrics(&q, None);
+        let stub = Arc::new(StubProvider {
+            id: "none",
+            result: Ok(None),
+        });
+        let svc =
+            MultiSourceLyricsService::with_providers(stub.clone(), stub, Some(store.clone()), true);
+        for id in [2078101758, 3447077863] {
+            let lyrics = Lyrics {
+                synced: parse_lrc(&format!("[00:01.00]{id}")),
+                source: "netease".into(),
+                ..Default::default()
+            };
+            store.put_recording(&q, Some(id), Some(&lyrics));
+        }
+        for id in [3447077863, 2078101758] {
+            let l = svc.lookup_recording(&q, Some(id)).await.1.unwrap().unwrap();
+            assert_eq!(l.synced[0].text, id.to_string());
+        }
+        svc.set_chinese_source_enabled(false);
+        assert!(svc
+            .lookup_recording(&q, Some(2078101758))
+            .await
+            .1
+            .unwrap()
+            .is_none());
+        assert!(svc.get(&q).await.unwrap().is_none());
+    }
+    #[tokio::test]
+    #[ignore = "显式联网检查网易云歌曲编号对应的同步歌词"]
+    async fn exact_lyrics_live() {
+        let svc = MultiSourceLyricsService::new(None, true);
+        for (id, duration) in [
+            (3412835914, 237.599),
+            (2078101758, 269.117),
+            (3447077863, 236.818),
+            (431610389, 249.236),
+        ] {
+            let q = TrackQuery {
+                title: String::new(),
+                artist: String::new(),
+                album: None,
+                duration_secs: Some(duration),
+            };
+            let l = svc.lookup_recording(&q, Some(id)).await.1.unwrap().unwrap();
+            println!(
+                "LYRIC {id} {} {} {}",
+                l.source,
+                l.synced.len(),
+                l.has_word_timing
+            );
+            assert_eq!(l.source, "netease");
+            assert!(l.is_synced());
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_fallback_keeps_its_own_cache_key() {
+        let q = TrackQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_secs: None,
+        };
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let source = Arc::new(StubProvider {
+            id: "lrclib",
+            result: Ok(Some(Lyrics {
+                synced: parse_lrc("[00:01.00]Take one step"),
+                source: "lrclib".into(),
+                ..Default::default()
+            })),
+        });
+        let ne = Arc::new(StubProvider {
+            id: "netease",
+            result: Ok(None),
+        });
+        let svc = MultiSourceLyricsService::with_providers_and_translator(
+            source,
+            ne,
+            Arc::new(StubTranslator),
+            Some(store.clone()),
+            true,
+            true,
+        );
+        let (actual, lyrics) = svc.lookup_recording(&q, Some(123)).await;
+        assert!(actual.is_none());
+        svc.translate_recording(&q, &lyrics.unwrap().unwrap(), actual)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get_recording(&q, Some(123)),
+            CacheLookup::Unknown
+        ));
+        assert!(matches!(store.get_lyrics(&q),CacheLookup::Hit(l) if l.has_translation));
     }
 }

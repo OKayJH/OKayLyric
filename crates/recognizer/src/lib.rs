@@ -1,5 +1,10 @@
 //! 声纹识别内核模块。
 
+mod afp;
+mod dispatch;
+pub use dispatch::{Dispatcher, Route};
+mod netease;
+pub use netease::NeteaseRecognizer;
 pub mod algorithm;
 mod hanning;
 pub mod shazam;

@@ -1,0 +1,353 @@
+//! 单路复核与首识竞速。每次只交付一个结果，未选中的异步请求随调用结束而取消。
+use crate::{normalize_basic, RecognitionResult, Recognizer, RecognizerChain, RecognizerError};
+use audio_capture::AudioClip;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+type Reply = Result<Option<RecognitionResult>, RecognizerError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Primary,
+    Netease,
+    Both,
+}
+
+#[derive(Default)]
+struct Health {
+    failures: u32,
+    retry: Option<Instant>,
+}
+impl Health {
+    fn ready(&self, now: Instant) -> bool {
+        self.retry.is_none_or(|t| now >= t)
+    }
+    fn observe(&mut self, res: &Reply, retry_after: Option<Duration>) {
+        if res.is_ok() {
+            *self = Self::default();
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let limited = matches!(res, Err(RecognizerError::RateLimited(_)));
+        if !limited && self.failures < 2 {
+            return;
+        }
+        let delay = if limited { 30 } else { 5 };
+        let backoff =
+            Duration::from_secs((delay << self.failures.saturating_sub(1).min(6)).min(300));
+        let delay = backoff.max(retry_after.unwrap_or_default());
+        self.retry = Instant::now().checked_add(delay);
+        log::warn!("[REC] 当前识曲来源冷却 {}s", delay.as_secs());
+    }
+}
+
+pub struct Dispatcher {
+    primary: RecognizerChain,
+    secondary: Option<Arc<dyn Recognizer>>,
+    health: Mutex<[Health; 2]>,
+}
+
+impl Dispatcher {
+    pub fn new(chain: RecognizerChain) -> Self {
+        let (secondary, primary): (Vec<_>, Vec<_>) = chain
+            .recognizers
+            .into_iter()
+            .partition(|r| r.id() == "netease");
+        Self {
+            primary: RecognizerChain {
+                recognizers: primary,
+            },
+            secondary: secondary.into_iter().next(),
+            health: Mutex::default(),
+        }
+    }
+    pub async fn recognize_primary(&self, clip: &AudioClip) -> Reply {
+        self.primary.recognize(clip).await
+    }
+    pub fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.secondary.is_none()
+    }
+    pub fn available(&self, desired: Route, enabled: bool, now: Instant) -> Option<Route> {
+        if !enabled || self.secondary.is_none() {
+            return (!self.primary.is_empty()
+                && (!enabled || self.health.lock().unwrap()[0].ready(now)))
+            .then_some(Route::Primary);
+        }
+        let health = self.health.lock().unwrap();
+        match (
+            !self.primary.is_empty() && health[0].ready(now),
+            health[1].ready(now),
+        ) {
+            (true, true) => Some(desired),
+            (true, false) => Some(Route::Primary),
+            (false, true) => Some(Route::Netease),
+            _ => None,
+        }
+    }
+    async fn request(&self, secondary: bool, clip: &AudioClip) -> Reply {
+        let started = Instant::now();
+        let (reply, wait) = if secondary {
+            let Some(ne) = &self.secondary else {
+                return Err(RecognizerError::Network("未启用网易云识曲".into()));
+            };
+            let hit = ne.recognize(clip).await.map(|res| {
+                res.filter(|h| {
+                    // 合成人声的标注常与原版共享整段伴奏，不作为可靠的录音候选。
+                    let title = h.track.title.trim_start().to_ascii_lowercase();
+                    !["【ai", "[ai", "(ai ", "（ai "]
+                        .iter()
+                        .any(|s| title.starts_with(s))
+                })
+            });
+            (hit, ne.retry_after())
+        } else {
+            (self.primary.recognize(clip).await, None)
+        };
+        self.health.lock().unwrap()[secondary as usize].observe(&reply, wait);
+        let state = match &reply {
+            Ok(Some(_)) => "命中",
+            Ok(None) => "未命中",
+            Err(_) => "异常",
+        };
+        log::info!(
+            "[REC] {} {state} {}ms",
+            if secondary { "netease" } else { "primary" },
+            started.elapsed().as_millis()
+        );
+        reply
+    }
+    /// 布尔值表示存在曲目冲突，交给同步引擎用独立片段复核。
+    pub async fn recognize(&self, route: Route, clip: &AudioClip) -> (Reply, bool) {
+        if route != Route::Both {
+            return (self.request(route == Route::Netease, clip).await, false);
+        }
+        let primary = self.request(false, clip);
+        let other = self.request(true, clip);
+        tokio::pin!(primary, other);
+        tokio::select! {
+            biased;
+            a = &mut primary => {
+                if matches!(&a, Ok(Some(h)) if !suspect(h)) {
+                    return (a, false);
+                }
+                match tokio::time::timeout(Duration::from_millis(600), other).await {
+                    Ok(b) => choose(a, b),
+                    Err(_) => {
+                        let timeout = Err(RecognizerError::Network("网易云识曲等待超时".into()));
+                        self.health.lock().unwrap()[1].observe(&timeout, None);
+                        if matches!(a, Ok(None)) { (timeout, false) } else { (a, false) }
+                    }
+                }
+            },
+            b = &mut other => {
+                let Ok(Some(candidate)) = &b else {
+                    return choose(primary.await, b);
+                };
+                let verify = cover_candidate(candidate);
+                match tokio::time::timeout(Duration::from_millis(600), primary).await {
+                    Ok(a) => choose(a, b),
+                    Err(_) => (b, verify),
+                }
+            }
+        }
+    }
+}
+
+fn cover_candidate(h: &RecognitionResult) -> bool {
+    let name = h.track.title.to_ascii_lowercase();
+    ["(cover", "（cover", "翻唱"]
+        .iter()
+        .any(|s| name.contains(s))
+}
+
+fn suspect(h: &RecognitionResult) -> bool {
+    (h.rate - 1.).abs() >= 0.03 && h.alternatives.len() <= 1
+}
+
+fn choose(a: Reply, b: Reply) -> (Reply, bool) {
+    match (&a, &b) {
+        (Ok(Some(x)), Ok(Some(y))) => {
+            let conflict = normalize_basic(&x.track.title) != normalize_basic(&y.track.title)
+                || normalize_basic(&x.track.artist) != normalize_basic(&y.track.artist)
+                || (x.offset_secs - y.offset_secs).abs() > 4.;
+            if conflict && suspect(x) {
+                (b, true)
+            } else {
+                (a, false)
+            }
+        }
+        (Ok(Some(_)), _) => (a, false),
+        (_, Ok(Some(y))) => {
+            let needs_confirmation = cover_candidate(y);
+            (b, needs_confirmation)
+        }
+        (Err(_), _) => (a, false),
+        _ => (b, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AlternativeOffset, Track};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct TestSource(&'static str, u64, Reply, Arc<AtomicUsize>);
+    #[async_trait]
+    impl Recognizer for TestSource {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        async fn recognize(&self, _: &AudioClip) -> Reply {
+            self.3.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(self.1)).await;
+            self.2.clone()
+        }
+    }
+    fn clip() -> AudioClip {
+        AudioClip {
+            start: Instant::now(),
+            end: Instant::now(),
+            samples: vec![],
+            is_microphone: true,
+            device_id: String::new(),
+        }
+    }
+    fn hit(provider: &str, title: &str, rate: f64) -> Reply {
+        Ok(Some(RecognitionResult {
+            track: Track {
+                title: title.to_string(),
+                artist: "测试".into(),
+                album: None,
+                cover_url: None,
+                isrc: None,
+                duration_secs: None,
+                provider: provider.to_string(),
+                provider_track_id: None,
+            },
+            offset_secs: 169.,
+            rate,
+            alternatives: vec![AlternativeOffset {
+                id: "recording".into(),
+                offset_secs: 169.,
+            }],
+            rtt_ms: 52,
+        }))
+    }
+    fn both(a: u64, x: Reply, b: u64, y: Reply) -> (Dispatcher, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Dispatcher::new(RecognizerChain {
+                recognizers: vec![
+                    Arc::new(TestSource("shazam", a, x, Arc::default())),
+                    Arc::new(TestSource("netease", b, y, calls.clone())),
+                ],
+            }),
+            calls,
+        )
+    }
+    #[tokio::test(start_paused = true)]
+    async fn prefer_primary_only_inside_grace_and_do_not_wait_on_miss() {
+        for (a, b, ok, provider, delay) in [
+            (30, 250, true, "shazam", 30),
+            (440, 40, true, "shazam", 440),
+            (610, 40, true, "shazam", 610),
+            (800, 40, true, "netease", 640),
+            (40, 100, false, "netease", 100),
+            (200, 40, false, "netease", 200),
+        ] {
+            let x = if ok {
+                hit("shazam", "I Do", 1.01)
+            } else {
+                Ok(None)
+            };
+            let (d, _) = both(a, x, b, hit("netease", "I Do", 1.));
+            let t = tokio::time::Instant::now();
+            let h = d.recognize(Route::Both, &clip()).await.0.unwrap().unwrap();
+            assert_eq!(h.track.provider, provider);
+            if provider == "shazam" {
+                assert_eq!(h.rate, 1.01);
+                assert_eq!(h.alternatives.len(), 1);
+            }
+            assert!(t.elapsed().as_millis().abs_diff(delay) <= 3);
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn suspect_speed_does_not_override_original() {
+        for (a, b) in [(265, 350), (265, 122)] {
+            let (d, _) = both(
+                a,
+                hit("shazam", "时间是个庸医(车载版)", 1.043),
+                b,
+                hit("netease", "时过境迁", 1.),
+            );
+            let (r, disputed) = d.recognize(Route::Both, &clip()).await;
+            assert!(disputed);
+            assert_eq!(r.unwrap().unwrap().track.title, "时过境迁");
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn abnormal_rate_in_a_same_title_cover_needs_another_sample() {
+        let mut second = hit("netease", "同名歌曲", 1.);
+        second.as_mut().unwrap().as_mut().unwrap().track.artist = "另一位歌手".into();
+        let (d, _) = both(250, hit("shazam", "同名歌曲", 1.043), 320, second);
+        let (r, conflict) = d.recognize(Route::Both, &clip()).await;
+        assert!(conflict);
+        assert_eq!(r.unwrap().unwrap().track.provider, "netease");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_limits_and_no_extra_calls() {
+        let (d, count) = both(
+            40,
+            Ok(None),
+            10,
+            Err(RecognizerError::RateLimited("netease".into())),
+        );
+        d.recognize(Route::Primary, &clip()).await.0.unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(d.recognize(Route::Both, &clip()).await.0.is_err());
+        assert_eq!(
+            d.available(Route::Both, true, Instant::now()),
+            Some(Route::Primary)
+        );
+        assert_eq!(
+            d.available(Route::Both, true, Instant::now() + Duration::from_secs(31)),
+            Some(Route::Both)
+        );
+        assert_eq!(
+            d.available(Route::Netease, false, Instant::now()),
+            Some(Route::Primary)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn localized_titles_and_unreliable_cover_do_not_preempt_a_normal_hit() {
+        for (delay, translated) in [
+            (400, "可惜没如果"),
+            (1200, "【AI配音】可惜没如果"),
+            (750, "可惜没如果 (Cover)"),
+        ] {
+            let (d, _) = both(
+                delay,
+                hit("shazam", "If Only", 1.),
+                180,
+                hit("netease", translated, 1.),
+            );
+            let (r, conflict) = d.recognize(Route::Both, &clip()).await;
+            assert!(!conflict);
+            assert_eq!(r.unwrap().unwrap().track.provider, "shazam");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cover_needs_confirmation_when_the_primary_is_late() {
+        let (d, _) = both(5000, Ok(None), 100, hit("netease", "新歌 (Cover)", 1.));
+        let begin = tokio::time::Instant::now();
+        let (r, conflict) = d.recognize(Route::Both, &clip()).await;
+        assert!(begin.elapsed().as_millis().abs_diff(700) <= 3);
+        assert!(conflict && r.unwrap().is_some());
+    }
+}

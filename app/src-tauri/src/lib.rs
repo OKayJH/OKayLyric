@@ -22,7 +22,7 @@ use lyrics_provider::{HistoryItem, LocalStore, MultiSourceLyricsService};
 use peer_client::{
     parse_peer_target, PeerClient, RemoteFrame, RemoteSyncStatus, SharedStatePayload,
 };
-use recognizer::{RecognizerChain, ShazamRecognizer};
+use recognizer::{NeteaseRecognizer, RecognizerChain, ShazamRecognizer};
 use relay::{RelayHost, RelayStatus};
 use serde::Serialize;
 use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode};
@@ -1624,6 +1624,20 @@ async fn set_lyrics_options(
 }
 
 #[tauri::command]
+async fn set_netease_recognition(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.cmd.send(EngineCommand::SetNeteaseRecognition(enabled))
+        .await.map_err(|e| e.to_string())?;
+    state.settings.lock().unwrap().netease_recognition_enabled = enabled;
+    state.save_settings();
+    push_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_hold_lyrics_until_next_track(
     enabled: bool,
     app: AppHandle,
@@ -2322,7 +2336,7 @@ pub fn run() {
         ));
 
         let recognizers = RecognizerChain {
-            recognizers: vec![Arc::new(ShazamRecognizer::new())],
+            recognizers: vec![Arc::new(ShazamRecognizer::new()), Arc::new(NeteaseRecognizer::default())],
         };
 
         #[cfg(mobile)]
@@ -2336,7 +2350,7 @@ pub fn run() {
             hold_lyrics_until_next_track: settings.hold_lyrics_until_next_track,
             ..EngineConfig::default()
         };
-        let engine = SyncEngine::new(
+        let mut engine = SyncEngine::new(
             engine_cfg,
             settings.audio_mode,
             initial_source,
@@ -2345,6 +2359,10 @@ pub fn run() {
             Some(store.clone()),
         );
 
+        engine.handle_command(
+            EngineCommand::SetNeteaseRecognition(settings.netease_recognition_enabled),
+            Instant::now(),
+        );
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
         tauri::async_runtime::spawn(engine.run(cmd_rx, snap_tx));
@@ -2907,6 +2925,7 @@ pub fn run() {
             set_appearance,
             set_lyrics_options,
             set_hold_lyrics_until_next_track,
+            set_netease_recognition,
             set_always_on_top,
             set_click_through,
             set_launch_at_startup,

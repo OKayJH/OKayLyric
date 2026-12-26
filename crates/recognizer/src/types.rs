@@ -26,7 +26,15 @@ impl Track {
         format!("{}\n{}", normalize_basic(&self.artist), normalize_basic(&self.title))
     }
 
+    pub fn netease_id(&self) -> Option<u64> {
+        if self.provider != "netease" { return None; }
+        self.provider_track_id.as_deref()?.parse().ok().filter(|id| *id != 0)
+    }
+
     pub fn same_song(&self, other: &Track) -> bool {
+        if let (Some(a), Some(b)) = (self.netease_id(), other.netease_id()) {
+            return a == b;
+        }
         if let (Some(a), Some(b)) = (&self.isrc, &other.isrc) {
             if !a.is_empty() && a.eq_ignore_ascii_case(b) {
                 return true;
@@ -73,6 +81,7 @@ pub enum RecognizerError {
 #[async_trait]
 pub trait Recognizer: Send + Sync {
     fn id(&self) -> &'static str;
+    fn retry_after(&self) -> Option<std::time::Duration> { None }
     async fn recognize(&self, clip: &AudioClip) -> Result<Option<RecognitionResult>, RecognizerError>;
 }
 
@@ -99,7 +108,7 @@ impl RecognizerChain {
         for recognizer in &self.recognizers {
             match recognizer.recognize(clip).await {
                 Ok(Some(hit)) => return Ok(Some(hit)),
-                Ok(None) => return Ok(None),
+                Ok(None) => continue,
                 Err(err) => {
                     log::warn!("识曲提供方 {} 失败: {err}", recognizer.id());
                     last_err = Some(err);

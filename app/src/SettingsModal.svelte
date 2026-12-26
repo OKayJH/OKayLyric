@@ -145,7 +145,7 @@
   const update = $derived(
     ui?.update ?? {
       stage: "idle",
-      currentVersion: ui?.appVersion ?? "0.4.3",
+      currentVersion: ui?.appVersion ?? "0.4.4",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -165,7 +165,7 @@
     if (update.stage === "applying") return { label: "更新中", cls: "accent" };
     if (update.stage === "available") return { label: `v${update.release?.version ?? ""}`, cls: "accent" };
     if (update.stage === "latest") return { label: "已是最新", cls: "ok" };
-    return { label: `v${ui?.appVersion ?? "0.4.3"}`, cls: "" };
+    return { label: `v${ui?.appVersion ?? "0.4.4"}`, cls: "" };
   });
   const updateTitle = $derived.by(() => {
     if (update.stage === "checking") return "正在检查新版本…";
@@ -176,7 +176,7 @@
     }
     if (update.stage === "available") return `发现新版本 v${update.release?.version ?? ""}`;
     if (update.stage === "latest") return "当前已是最新版本";
-    return `当前版本 v${ui?.appVersion ?? "0.4.3"}`;
+    return `当前版本 v${ui?.appVersion ?? "0.4.4"}`;
   });
   const updateSubtitle = $derived.by(() => {
     if (update.stage === "checking") return "正在连接更新服务并校验版本信息";
@@ -195,7 +195,7 @@
       if (isIos) return `${sizeText}前往获取最新安装包进行覆盖安装`;
       return `${sizeText}自动覆盖旧版本，本地设置与听歌历史不受影响`;
     }
-    if (update.stage === "latest") return `v${ui?.appVersion ?? "0.4.3"} 已是当前最新正式版本`;
+    if (update.stage === "latest") return `v${ui?.appVersion ?? "0.4.4"} 已是当前最新正式版本`;
     if (isIos) return "支持在线检查新版本并获取最新安装包";
     return "支持在线原地覆盖更新并自动清理旧版本文件";
   });
@@ -1052,8 +1052,23 @@
       </section>
 
       <section class="group">
-        <div class="group-title">播放与切换</div>
+        <div class="group-title">识曲与切换</div>
         <div class="group-card">
+          <label class="switch-row">
+            <div class="row-copy">
+              <span class="row-title">网易云识曲</span>
+              <span class="row-desc">开启后会向网易云音乐发送音频指纹，帮助识别更多歌曲</span>
+            </div>
+            <span class="ios-switch">
+              <input
+                type="checkbox"
+                checked={ui.settings.neteaseRecognitionEnabled ?? false}
+                onchange={(e) =>
+                  invoke("set_netease_recognition", { enabled: e.currentTarget.checked })}
+              />
+              <span class="switch-track"></span>
+            </span>
+          </label>
           <label class="switch-row">
             <div class="row-copy">
               <span class="row-title">换歌前保持当前歌词</span>
@@ -1600,7 +1615,7 @@
     <div class="body-footer">
       <button class="ver-btn" onclick={jumpToUpdateSection} title="查看软件更新">
         {#if hasUpdateAvailable}<i class="ver-dot"></i>{/if}
-        <span>OKayLyric {ui?.appVersion ?? "0.4.3"} · GPL-3.0</span>
+        <span>OKayLyric {ui?.appVersion ?? "0.4.4"} · GPL-3.0</span>
       </button>
     </div>
   </div>

@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
@@ -595,6 +597,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 val byteBuf = ByteArray(shortBuf.size * 2)
                 try {
                     activeRecorder.startRecording()
+                    if (isMicrophone) reportMicProcessing(activeRecorder)
                     while (capturing.get()) {
                         val readCount = activeRecorder.read(shortBuf, 0, shortBuf.size)
                         if (readCount > 0) {
@@ -677,6 +680,24 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             }
         }
         return null
+    }
+
+    // 只读取当前会话的效果列表，创建新的效果实例可能改变采音。
+    private fun reportMicProcessing(recorder: AudioRecord) {
+        val status = runCatching {
+            val manager = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val raw = if (Build.VERSION.SDK_INT >= 24) {
+                manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+            } else null
+            val effects = if (Build.VERSION.SDK_INT >= 29) {
+                recorder.activeRecordingConfiguration?.effects?.map { it.type }
+            } else null
+            val summary = effects?.let {
+                "aec=${AudioEffect.EFFECT_TYPE_AEC in it} ns=${AudioEffect.EFFECT_TYPE_NS in it} agc=${AudioEffect.EFFECT_TYPE_AGC in it}"
+            } ?: "effects=unknown"
+            "source=${recorder.audioSource} rate=${recorder.sampleRate} rawSupported=${raw ?: "unknown"} $summary"
+        }.getOrDefault("effects=unknown")
+        emitDiagnostic("audio", "android_mic $status")
     }
 
     private fun stopAudioLoop() {

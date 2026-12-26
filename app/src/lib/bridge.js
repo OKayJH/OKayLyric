@@ -302,6 +302,7 @@ const previewHarness = {
       showTranslation: true,
       autoTranslateMissing: true,
       chineseLyricsEnabled: true,
+      neteaseRecognitionEnabled: false,
       holdLyricsUntilNextTrack: true,
       alwaysOnTop: true,
       clickThrough: false,
@@ -327,10 +328,10 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.4.3",
+    appVersion: "0.4.4",
     update: {
       stage: "idle",
-      currentVersion: "0.4.3",
+      currentVersion: "0.4.4",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -606,6 +607,10 @@ const previewHarness = {
       if (typeof args.autoTranslateMissing === "boolean") {
         this.state.settings.autoTranslateMissing = args.autoTranslateMissing;
       }
+      this.emit();
+    }
+    if (cmd === "set_netease_recognition") {
+      this.state.settings.neteaseRecognitionEnabled = args.enabled;
       this.emit();
     }
     if (cmd === "set_hold_lyrics_until_next_track") {

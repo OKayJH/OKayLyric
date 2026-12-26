@@ -52,5 +52,13 @@ pub enum LyricsError {
 #[async_trait]
 pub trait LyricsProvider: Send + Sync {
     fn id(&self) -> &'static str;
+    async fn fetch_by_song_id(
+        &self,
+        song_id: u64,
+        duration: Option<f64>,
+    ) -> Result<Option<Lyrics>, LyricsError> {
+        let _ = (song_id, duration);
+        Ok(None)
+    }
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError>;
 }

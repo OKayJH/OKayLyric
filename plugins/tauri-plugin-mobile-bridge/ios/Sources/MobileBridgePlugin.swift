@@ -456,7 +456,7 @@ class MobileBridgePlugin: Plugin {
     }
 
     do {
-      // 使用 .measurement 关闭系统语音向降噪/自动增益/频响染色，保留最纯净的音乐谐波频谱供声纹识别；
+      // 测量模式尽量减少系统处理，录音启动后另行记录实际生效的配置。
       // 搭配 .playAndRecord + .mixWithOthers + .defaultToSpeaker + .allowBluetoothA2DP 避免压低外放音量与画中画冲突
       try session.setCategory(
         .playAndRecord,
@@ -494,7 +494,7 @@ class MobileBridgePlugin: Plugin {
     let outputsDesc = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
     emitDiagnostic(
       category: "audio",
-      message: "ios_engine_start mode=measurement hwRate=\(lastHardwareRate) ch=\(inputFormat.channelCount) gain=\(session.inputGain) in=[\(inputsDesc)] out=[\(outputsDesc)]"
+      message: "ios_engine_start mode=\(session.mode.rawValue) voiceProcessing=\(inputNode.isVoiceProcessingEnabled) hwRate=\(lastHardwareRate) ch=\(inputFormat.channelCount) gain=\(session.inputGain) in=[\(inputsDesc)] out=[\(outputsDesc)]"
     )
 
     let channelRef = eventChannel
