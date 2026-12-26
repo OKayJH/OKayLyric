@@ -459,10 +459,11 @@
     }
   }
 
-  async function toggleLiveActivity(enabled) {
+  async function toggleLiveActivity(enabled, restart = false) {
     mobileNotice = "";
     liveActivityBusy = true;
     try {
+      if (restart) await invoke("set_live_activity", { enabled: false });
       await invoke("set_live_activity", { enabled });
     } catch (err) {
       mobileNotice = String(err);
@@ -1431,7 +1432,7 @@
                   {/if}
                 </span>
                 <span class="row-desc">
-                  在灵动岛顶部胶囊与锁屏卡片实时滚动当前歌词与译文，不遮挡其他应用画面
+                  在灵动岛两侧滚动歌词，展开或锁屏时显示译文
                 </span>
               </div>
               <span class="ios-switch">
@@ -1444,6 +1445,13 @@
                 <span class="switch-track"></span>
               </span>
             </label>
+            {#if ui.settings.liveActivityEnabled}
+              <div class="group-row">
+                <button class="text-btn" disabled={liveActivityBusy} onclick={() => toggleLiveActivity(true, true)}>
+                  重新显示灵动岛歌词
+                </button>
+              </div>
+            {/if}
           {/if}
 
           {#if isAndroid}

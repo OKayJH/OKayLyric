@@ -55,36 +55,27 @@ private struct ScrollingLyricRail: View {
   let viewportWidth: CGFloat
   let color: Color
 
+  var windowStart: CGFloat = 0
+  var windowWidth: CGFloat? = nil
+
   private var estimatedWidth: CGFloat {
-    var units: CGFloat = 0
-    for scalar in text.unicodeScalars {
-      let v = scalar.value
-      if v >= 0x2E80 {
-        units += 1.04
-      } else if v == 0x20 || v == 0x27 || v == 0x2E || v == 0x2C || v == 0x21 || v == 0x69 || v == 0x6C || v == 0x49 {
-        units += 0.34
-      } else if v == 0x57 || v == 0x4D || v == 0x6D || v == 0x77 {
-        units += 0.76
-      } else if v >= 0x41 && v <= 0x5A {
-        units += 0.66
-      } else {
-        units += 0.56
-      }
-    }
-    return max(fontSize, units * fontSize)
+    let weight: UIFont.Weight = fontSize == 12.5 ? .semibold : .bold
+    let metrics = UIFont.systemFont(ofSize: fontSize, weight: weight)
+    return ceil((text as NSString).size(withAttributes: [.font: metrics]).width)
   }
 
   private var offsetX: CGFloat {
     let clamped = max(0.0, min(1.0, progress))
-    let overflow = max(0, estimatedWidth - viewportWidth + 10)
+    let width = estimatedWidth
+    let overflow = max(0, width - viewportWidth + 3)
     if overflow > 0 {
       let leadIn = min(14.0, viewportWidth * 0.08)
-      let travel = leadIn + overflow + 8.0
+      let travel = leadIn + overflow
       let norm = min(1.0, clamped / 0.92)
       return leadIn - CGFloat(norm) * travel
     } else {
       // 短句同样保留轻柔右进左移律动，使整首歌滚动方向一致自然
-      let spare = min(20.0, max(0, viewportWidth - estimatedWidth))
+      let spare = max(0, viewportWidth - width)
       let norm = min(1.0, clamped / 0.85)
       return spare - CGFloat(norm) * spare
     }
@@ -99,7 +90,7 @@ private struct ScrollingLyricRail: View {
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
         .offset(x: offsetX)
-        .animation(.linear(duration: 0.45), value: offsetX)
+        .animation(.linear(duration: 0.40), value: offsetX)
         .frame(width: viewportWidth, alignment: .leading)
         .id(lineId)
         .transition(
@@ -110,12 +101,27 @@ private struct ScrollingLyricRail: View {
         )
     }
     .frame(width: viewportWidth, alignment: .leading)
+    .offset(x: -windowStart)
+    .frame(width: windowWidth ?? viewportWidth, alignment: .leading)
     .clipped()
     .animation(.easeOut(duration: 0.30), value: lineId)
   }
 }
 
 struct OKayLyricLiveActivityWidget: Widget {
+  // 两侧绘制同一行文字的相邻区段，相机区域不占用正文宽度。
+  private func compactLyrics(_ state: LyricLiveActivityAttributes.ContentState, leading: Bool) -> some View {
+    let left: CGFloat = 32
+    let right: CGFloat = 52
+    return ScrollingLyricRail(
+      text: state.currentLine, lineId: state.lineId, progress: state.lineProgress,
+      font: .system(size: 12.5, weight: .semibold), fontSize: 12.5,
+      viewportWidth: left + right, color: .white,
+      windowStart: leading ? 0 : left, windowWidth: leading ? left : right
+    )
+    .frame(height: 18)
+  }
+
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: LyricLiveActivityAttributes.self) { context in
       // 锁屏与通知栏全宽实时滚动歌词卡片
@@ -235,24 +241,12 @@ struct OKayLyricLiveActivityWidget: Widget {
           .padding(.bottom, 4)
         }
       } compactLeading: {
-        CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 20)
-          .padding(.leading, 1)
-      } compactTrailing: {
-        // 紧凑态避让中央前置相机硬件开孔，按可用宽度自适应扩展并按句进度右进左出滚动
-        GeometryReader { geo in
-          ScrollingLyricRail(
-            text: context.state.currentLine,
-            lineId: context.state.lineId,
-            progress: context.state.lineProgress,
-            font: .system(size: 12.5, weight: .semibold),
-            fontSize: 12.5,
-            viewportWidth: max(72, geo.size.width),
-            color: .white
-          )
+        HStack(spacing: 2) {
+          CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
+          compactLyrics(context.state, leading: true)
         }
-        .frame(minWidth: 96, maxWidth: 138, maxHeight: 18)
-        .frame(height: 18)
-        .padding(.trailing, 1)
+      } compactTrailing: {
+        compactLyrics(context.state, leading: false)
       } minimal: {
         CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
       }

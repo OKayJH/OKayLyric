@@ -11,6 +11,42 @@ final class LiveActivityController {
   private var currentActivity: Activity<LyricLiveActivityAttributes>?
   private var lastContent: LyricLiveActivityAttributes.ContentState?
   private var enabled: Bool = false
+  private var observation: Task<Void, Never>?
+  private let savedActivityKey = "lyricsLiveActivityID"
+  var onExternalEnd: (() -> Void)?
+
+  private func observe(_ activity: Activity<LyricLiveActivityAttributes>) {
+    observation?.cancel()
+    observation = Task { @MainActor [weak self] in
+      for await state in activity.activityStateUpdates {
+        guard !Task.isCancelled, let self = self,
+          self.currentActivity?.id == activity.id else { return }
+        if state == .dismissed || state == .ended {
+          self.finishExternally(activity, state: state)
+          return
+        }
+      }
+    }
+  }
+
+  private func finishExternally(_ activity: Activity<LyricLiveActivityAttributes>, state: ActivityState) {
+    guard enabled, currentActivity?.id == activity.id else { return }
+    observation?.cancel()
+    observation = nil
+    currentActivity = nil
+    enabled = false
+    UserDefaults.standard.removeObject(forKey: savedActivityKey)
+    onDiagnostic?("liveActivity", "ended_externally state=\(state)")
+    onExternalEnd?()
+  }
+
+  func reconcileState() {
+    guard let activity = currentActivity else { return }
+    let state = activity.activityState
+    if state == .dismissed || state == .ended {
+      finishExternally(activity, state: state)
+    }
+  }
 
   private var lastCoverUrl: String = ""
   private var coverCache: [String: Data] = [:]
@@ -50,6 +86,21 @@ final class LiveActivityController {
       return (true, nil)
     }
 
+    // 应用退出后用户也可以移除活动。重新启动时只恢复系统仍在显示的那一个。
+    if currentActivity == nil, let savedID = UserDefaults.standard.string(forKey: savedActivityKey) {
+      guard let restored = Activity<LyricLiveActivityAttributes>.activities.first(where: { $0.id == savedID }),
+        restored.activityState == .active || restored.activityState == .stale else {
+        UserDefaults.standard.removeObject(forKey: savedActivityKey)
+        enabled = false
+        onDiagnostic?("liveActivity", "removed_while_inactive")
+        return (false, nil)
+      }
+      currentActivity = restored
+      enabled = true
+      observe(restored)
+      return (true, nil)
+    }
+
     // 清理上次未正常结束的残留活动，避免灵动岛同时挂多个卡片
     endAllActivities()
 
@@ -65,7 +116,7 @@ final class LiveActivityController {
       coverData: nil
     )
     let attrs = LyricLiveActivityAttributes(sessionId: UUID().uuidString)
-    let content = ActivityContent(state: initialState, staleDate: nil)
+    let content = ActivityContent(state: fitWithinActivityPayloadBudget(initialState), staleDate: nil)
     do {
       let activity = try Activity.request(
         attributes: attrs,
@@ -74,6 +125,8 @@ final class LiveActivityController {
       )
       currentActivity = activity
       enabled = true
+      observe(activity)
+      UserDefaults.standard.set(activity.id, forKey: savedActivityKey)
       onDiagnostic?("liveActivity", "started id=\(activity.id)")
       if !lastCoverUrl.isEmpty && coverCache[lastCoverUrl] == nil {
         fetchCoverThumbnail(for: lastCoverUrl)
@@ -136,28 +189,17 @@ final class LiveActivityController {
 
     let now = Date().timeIntervalSince1970
     if !coreChanged {
-      // 同句跑马灯仅在播放中按 420ms 节流推进，避免过度高频刷新消耗电量
-      guard playing, now - lastProgressPushAt >= 0.42 else { return }
-      if let prevProgress = prev?.lineProgress, abs(progress - prevProgress) < 0.045 {
-        return
-      }
-      lastProgressPushAt = now
-    } else {
-      lastProgressPushAt = now
+      // 句内只按时间控制更新间隔，长句不再等待累计多个百分点。
+      guard playing, now - lastProgressPushAt >= 0.30 else { return }
     }
-
+    lastProgressPushAt = now
     lastContent = state
     pushStateToActivity(state)
   }
 
   private func pushStateToActivity(_ state: LyricLiveActivityAttributes.ContentState) {
+    reconcileState()
     guard enabled, let activity = currentActivity else { return }
-    if activity.activityState != .active {
-      currentActivity = nil
-      enabled = false
-      onDiagnostic?("liveActivity", "ended_externally state=\(activity.activityState)")
-      return
-    }
     let safeState = fitWithinActivityPayloadBudget(state)
     let content = ActivityContent(state: safeState, staleDate: nil)
     Task {
@@ -268,6 +310,9 @@ final class LiveActivityController {
   }
 
   private func endAllActivities() {
+    UserDefaults.standard.removeObject(forKey: savedActivityKey)
+    observation?.cancel()
+    observation = nil
     currentActivity = nil
     for act in Activity<LyricLiveActivityAttributes>.activities {
       Task {

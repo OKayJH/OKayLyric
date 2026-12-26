@@ -1305,8 +1305,7 @@ fn compute_overlay_payload(
                         .unwrap_or(start + 5.0)
                 };
                 let dur = (end - start).clamp(1.2, 20.0);
-                let raw = (((at_pos - start) / dur).clamp(0.0, 1.0) * 100.0).round() as u8;
-                (raw / 5) * 5
+                (((at_pos - start) / dur).clamp(0.0, 1.0) * 100.0).round() as u8
             } else {
                 0
             };
@@ -2552,6 +2551,12 @@ pub fn run() {
                                 "overlay",
                                 &format!("action={action} delta={delta_ms}"),
                             );
+                            if action == "liveActivityEnded" {
+                                st_aux.settings.lock().unwrap().live_activity_enabled = false;
+                                st_aux.save_settings();
+                                push_state(&app_aux, &st_aux);
+                                return;
+                            }
                             let app_c = app_aux.clone();
                             let st_c = st_aux.clone();
                             tauri::async_runtime::spawn(async move {
@@ -2698,7 +2703,10 @@ pub fn run() {
                                 st_mob.save_settings();
                             }
                         }
-                        if want_live && perms.live_activity == "granted" {
+                        if want_live && perms.live_activity != "granted" {
+                            st_mob.settings.lock().unwrap().live_activity_enabled = false;
+                            st_mob.save_settings();
+                        } else if want_live {
                             match app_mob.mobile_bridge().set_live_activity_enabled(true).await {
                                 Ok(true) => {}
                                 _ => {

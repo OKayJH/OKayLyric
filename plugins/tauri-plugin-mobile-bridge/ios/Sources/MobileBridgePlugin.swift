@@ -91,6 +91,12 @@ private struct OverlayStateEvent: Encodable {
   let reason: String
 }
 
+private struct LiveActivityEndedEvent: Encodable {
+  let type = "overlayAction"
+  let action = "liveActivityEnded"
+  let deltaMs = 0
+}
+
 private struct DiagnosticEvent: Encodable {
   let type: String = "diagnostic"
   let category: String
@@ -267,6 +273,11 @@ class MobileBridgePlugin: Plugin {
       if #available(iOS 15.0, *), let pip = self.pipControllerBox as? PipLyricsController {
         pip.onAppDidBecomeActive(rootView: self.manager.viewController?.view)
       }
+      #if canImport(ActivityKit)
+      if #available(iOS 16.2, *) {
+        (self.liveActivityBox as? LiveActivityController)?.reconcileState()
+      }
+      #endif
       self.emitDiagnostic(category: "lifecycle", message: "ios_did_become_active capturing=\(self.shouldBeCapturing) engineRunning=\(self.audioEngine?.isRunning ?? false)")
       self.emitLayoutDiagnostic("did_become_active")
       // 回到前台时若引擎被系统静默挂起，则平滑拉起（不影响已识别曲目）
@@ -388,6 +399,10 @@ class MobileBridgePlugin: Plugin {
     let created = LiveActivityController()
     created.onDiagnostic = { [weak self] category, msg in
       self?.emitDiagnostic(category: category, message: msg)
+    }
+    created.onExternalEnd = { [weak self] in
+      guard let channel = self?.eventChannel else { return }
+      try? channel.send(LiveActivityEndedEvent())
     }
     liveActivityBox = created
     return created
