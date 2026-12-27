@@ -2753,7 +2753,7 @@ mod tests {
         cfg.hold_lyrics_until_next_track = true;
         cfg.resync_interval_secs = 1.5;
 
-        let engine = SyncEngine::new(
+        let mut engine = SyncEngine::new(
             cfg,
             CaptureMode::Auto,
             source.clone(),
@@ -2763,50 +2763,58 @@ mod tests {
             lyrics_svc,
             Some(store),
         );
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
-        let handle = tokio::spawn(engine.run(cmd_rx, snap_tx));
+        // 用采音时间推进，避免执行器忙时跳过整个 80 毫秒的间隙。
+        async fn advance(engine: &mut SyncEngine, now: &mut Instant, ms: u64) -> usize {
+            let until = *now + Duration::from_millis(ms);
+            let mut requests = 0;
+            while *now < until {
+                engine.tick(*now);
+                if engine.in_flight {
+                    let mut reply = engine.rec_rx.recv().await.unwrap();
+                    reply.clip_end = *now;
+                    engine.on_recognition(reply, *now);
+                    requests += 1;
+                }
+                *now = (*now + engine.cfg.tick_interval).min(until);
+            }
+            requests
+        }
+        let mut now = Instant::now();
 
         // 1. 锁定歌曲 A
         source.set_signal(0.18, 0.16);
-        tokio::time::sleep(Duration::from_millis(260)).await;
-        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "晴天");
+        advance(&mut engine, &mut now, 260).await;
+        assert_eq!(engine.snapshot(now).track.as_ref().unwrap().title, "晴天");
 
         // 2. 经历短暂切歌骤降间隙（80ms >= mic_gap_trigger_secs），随即播放歌曲 B -> 单次命中即刻切歌
         source.set_signal(0.010, 0.08);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        advance(&mut engine, &mut now, 80).await;
         *rec.current_song.lock().unwrap() = Some(("夜曲".into(), "周杰伦".into(), 10.0, 226.0));
         source.set_signal(0.18, 0.16);
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        assert_eq!(snap_rx.borrow().track.as_ref().unwrap().title, "夜曲");
+        assert_eq!(advance(&mut engine, &mut now, 220).await, 1);
+        assert_eq!(engine.snapshot(now).track.as_ref().unwrap().title, "夜曲");
 
         // 3. 媒体会话撤销后触发快速确认；若持续高底噪未命中 2 次也会自动冻结，避免无限空播
-        cmd_tx
-            .send(EngineCommand::MediaSession(Some(MediaSessionInfo {
-                title: "夜曲".into(),
-                artist: "周杰伦".into(),
-                album: None,
-                app_id: "com.netease.cloudmusic".into(),
-                duration_secs: Some(226.0),
-                position_secs: Some(12.0),
-                playing: Some(true),
-                sampled_at: Instant::now(),
-            })))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        engine.handle_command(EngineCommand::MediaSession(Some(MediaSessionInfo {
+            title: "夜曲".into(),
+            artist: "周杰伦".into(),
+            album: None,
+            app_id: "com.netease.cloudmusic".into(),
+            duration_secs: Some(226.0),
+            position_secs: Some(12.0),
+            playing: Some(true),
+            sampled_at: now,
+        })), now);
+        advance(&mut engine, &mut now, 40).await;
         *rec.current_song.lock().unwrap() = None;
-        cmd_tx.send(EngineCommand::MediaSession(None)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(360)).await;
+        engine.handle_command(EngineCommand::MediaSession(None), now);
+        advance(&mut engine, &mut now, 360).await;
         {
-            let s = snap_rx.borrow();
+            let s = engine.snapshot(now);
             assert_eq!(s.track.as_ref().unwrap().title, "夜曲");
             assert!(s.playback_paused);
             assert_eq!(s.rate, 0.0);
         }
-
-        cmd_tx.send(EngineCommand::Shutdown).await.unwrap();
-        handle.await.unwrap();
     }
 
     struct ClipLenRecognizer;
