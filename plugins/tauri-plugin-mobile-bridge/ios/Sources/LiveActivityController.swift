@@ -12,6 +12,11 @@ final class LiveActivityController {
   private var lastContent: LyricLiveActivityAttributes.ContentState?
   private var enabled: Bool = false
   private var observation: Task<Void, Never>?
+  private var pendingContent: LyricLiveActivityAttributes.ContentState?
+  private var updateWorker: Task<Void, Never>?
+  private var lastSubmitAt: TimeInterval = 0
+  private var lastDiagnosticAt: TimeInterval = 0
+  private let validity: TimeInterval = 20
   private let savedActivityKey = "lyricsLiveActivityID"
   var onExternalEnd: (() -> Void)?
 
@@ -33,6 +38,7 @@ final class LiveActivityController {
     guard enabled, currentActivity?.id == activity.id else { return }
     observation?.cancel()
     observation = nil
+    resetUpdates()
     currentActivity = nil
     enabled = false
     UserDefaults.standard.removeObject(forKey: savedActivityKey)
@@ -77,20 +83,23 @@ final class LiveActivityController {
     let info = ActivityAuthorizationInfo()
     guard info.areActivitiesEnabled else {
       enabled = false
+      endAllActivities()
       onDiagnostic?("liveActivity", "disabled_in_ios_settings")
       return (false, "请在 iPhone 系统设置中为 OKayLyric 开启「实时活动」权限")
     }
 
-    if let existing = currentActivity, existing.activityState == .active {
+    if let existing = currentActivity, existing.activityState == .active || existing.activityState == .stale {
       enabled = true
+      refreshIfNeeded()
       return (true, nil)
     }
 
     // 应用退出后用户也可以移除活动。重新启动时只恢复系统仍在显示的那一个。
     if currentActivity == nil, let savedID = UserDefaults.standard.string(forKey: savedActivityKey) {
       guard let restored = Activity<LyricLiveActivityAttributes>.activities.first(where: { $0.id == savedID }),
-        restored.activityState == .active || restored.activityState == .stale else {
-        UserDefaults.standard.removeObject(forKey: savedActivityKey)
+        restored.activityState == .active,
+        let deadline = restored.content.staleDate, deadline > Date() else {
+        endAllActivities()
         enabled = false
         onDiagnostic?("liveActivity", "removed_while_inactive")
         return (false, nil)
@@ -98,13 +107,15 @@ final class LiveActivityController {
       currentActivity = restored
       enabled = true
       observe(restored)
+      lastSubmitAt = 0
+      onDiagnostic?("liveActivity", "restored")
       return (true, nil)
     }
 
     // 清理上次未正常结束的残留活动，避免灵动岛同时挂多个卡片
     endAllActivities()
 
-    let initialState = lastContent ?? LyricLiveActivityAttributes.ContentState(
+    let initialState = LyricLiveActivityAttributes.ContentState(
       trackTitle: "OKayLyric",
       trackArtist: "",
       currentLine: "正在监听音乐…",
@@ -116,7 +127,7 @@ final class LiveActivityController {
       coverData: nil
     )
     let attrs = LyricLiveActivityAttributes(sessionId: UUID().uuidString)
-    let content = ActivityContent(state: fitWithinActivityPayloadBudget(initialState), staleDate: nil)
+    let content = ActivityContent(state: initialState, staleDate: Date().addingTimeInterval(validity))
     do {
       let activity = try Activity.request(
         attributes: attrs,
@@ -124,13 +135,11 @@ final class LiveActivityController {
         pushType: nil
       )
       currentActivity = activity
+      lastSubmitAt = ProcessInfo.processInfo.systemUptime
       enabled = true
       observe(activity)
       UserDefaults.standard.set(activity.id, forKey: savedActivityKey)
       onDiagnostic?("liveActivity", "started id=\(activity.id)")
-      if !lastCoverUrl.isEmpty && coverCache[lastCoverUrl] == nil {
-        fetchCoverThumbnail(for: lastCoverUrl)
-      }
       return (true, nil)
     } catch {
       enabled = false
@@ -150,6 +159,7 @@ final class LiveActivityController {
     lineProgressPct: Int,
     playing: Bool
   ) {
+    guard enabled else { return }
     let trimmedUrl = coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
     lastCoverUrl = trimmedUrl
     let coverData = trimmedUrl.isEmpty ? nil : coverCache[trimmedUrl]
@@ -172,9 +182,9 @@ final class LiveActivityController {
       lineProgress: progress,
       coverData: coverData
     )
-    if state == lastContent {
-      return
-    }
+    let now = ProcessInfo.processInfo.systemUptime
+    let refresh = now - lastSubmitAt >= 7
+    if state == lastContent && !refresh { return }
 
     let prev = lastContent
     let coreChanged = prev == nil
@@ -187,23 +197,71 @@ final class LiveActivityController {
       || prev?.lineId != state.lineId
       || prev?.coverData != state.coverData
 
-    let now = Date().timeIntervalSince1970
-    if !coreChanged {
-      // 句内只按时间控制更新间隔，长句不再等待累计多个百分点。
-      guard playing, now - lastProgressPushAt >= 0.30 else { return }
+    // 换句、切歌、暂停和恢复立即发送；短句不靠重复提交相同内容维持活动。
+    if !coreChanged && !refresh {
+      guard playing, now - lastProgressPushAt >= 0.35 else { return }
     }
     lastProgressPushAt = now
     lastContent = state
     pushStateToActivity(state)
   }
 
+  func refreshIfNeeded() {
+    reconcileState()
+    guard enabled else { return }
+    if !ActivityAuthorizationInfo().areActivitiesEnabled {
+      terminate()
+      onExternalEnd?()
+      return
+    }
+    // 下一次由同步引擎提交最新歌词，不重播后台积压的旧句。
+    lastSubmitAt = 0
+    lastProgressPushAt = 0
+  }
+
+  func terminate() {
+    enabled = false
+    endAllActivities()
+  }
+
+  private func resetUpdates() {
+    updateWorker?.cancel()
+    updateWorker = nil
+    pendingContent = nil
+    lastContent = nil
+    lastCoverUrl = ""
+    lastSubmitAt = 0
+    lastProgressPushAt = 0
+  }
+
   private func pushStateToActivity(_ state: LyricLiveActivityAttributes.ContentState) {
     reconcileState()
     guard enabled, let activity = currentActivity else { return }
-    let safeState = fitWithinActivityPayloadBudget(state)
-    let content = ActivityContent(state: safeState, staleDate: nil)
-    Task {
-      await activity.update(content)
+    pendingContent = state
+    guard updateWorker == nil else { return }
+    // 后台更新串行提交，系统忙时只保留最新位置，防止老句晚到覆盖新句。
+    updateWorker = Task { @MainActor [weak self] in
+      guard let self = self else { return }
+      defer {
+        if self.currentActivity?.id == activity.id { self.updateWorker = nil }
+      }
+      while !Task.isCancelled, self.enabled, self.currentActivity?.id == activity.id,
+        let next = self.pendingContent {
+        self.pendingContent = nil
+        let safe = self.fitWithinActivityPayloadBudget(next)
+        let started = ProcessInfo.processInfo.systemUptime
+        self.lastSubmitAt = started
+        await activity.update(ActivityContent(
+          state: safe, staleDate: Date().addingTimeInterval(self.validity)
+        ))
+        guard !Task.isCancelled, self.currentActivity?.id == activity.id else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        if started - self.lastDiagnosticAt >= 12 || elapsed > 1 {
+          self.lastDiagnosticAt = started
+          self.onDiagnostic?("liveActivity",
+            "submitted line=\(safe.lineId) playing=\(safe.playing) cover=\(safe.coverData != nil) ms=\(Int(elapsed * 1000))")
+        }
+      }
     }
   }
 
@@ -221,6 +279,11 @@ final class LiveActivityController {
       return trimmed
     }
     trimmed.coverData = nil
+    if let encoded = try? encoder.encode(trimmed), encoded.count <= 3800 { return trimmed }
+    trimmed.translation = ""
+    trimmed.trackTitle = String(trimmed.trackTitle.unicodeScalars.prefix(50))
+    trimmed.trackArtist = String(trimmed.trackArtist.unicodeScalars.prefix(40))
+    trimmed.currentLine = String(trimmed.currentLine.unicodeScalars.prefix(400))
     return trimmed
   }
 
@@ -231,7 +294,12 @@ final class LiveActivityController {
     if let failedAt = failedCoverAt[urlString], now - failedAt < 180.0 {
       return
     }
-    guard let url = URL(string: urlString),
+    guard var parts = URLComponents(string: urlString) else { return }
+    if let host = parts.host?.lowercased(), host.hasSuffix(".music.126.net") {
+      parts.scheme = "https"
+      if parts.query == nil { parts.query = "param=88y88" }
+    }
+    guard let url = parts.url,
       let scheme = url.scheme?.lowercased(),
       scheme == "https" || scheme == "http"
     else { return }
@@ -252,6 +320,7 @@ final class LiveActivityController {
             self.failedCoverAt.removeAll()
           }
           self.failedCoverAt[urlString] = Date().timeIntervalSince1970
+          self.onDiagnostic?("liveActivity", "cover_unavailable")
           return
         }
         self.failedCoverAt.removeValue(forKey: urlString)
@@ -310,6 +379,7 @@ final class LiveActivityController {
   }
 
   private func endAllActivities() {
+    resetUpdates()
     UserDefaults.standard.removeObject(forKey: savedActivityKey)
     observation?.cancel()
     observation = nil

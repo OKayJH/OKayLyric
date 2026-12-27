@@ -207,3 +207,90 @@ mod tests {
         }
     }
 }
+
+/// 仅观察已经计算的活跃度，短促的打击乐和单帧噪声不应引起联网检查。
+#[derive(Default)]
+pub(crate) struct TimbreChange {
+    baseline: f32,
+    level: f32,
+    frames: u16,
+    streak: i8,
+    history: [(f32, f32); 8],
+    next: usize,
+    rise: u8,
+}
+
+impl TimbreChange {
+    pub(crate) fn simultaneous_rise(&self) -> bool {
+        self.rise == 2
+    }
+
+    pub(crate) fn observe(&mut self, activity: f32, rms: f32) -> bool {
+        if self.frames == 0 {
+            self.baseline = activity;
+            self.level = rms;
+        }
+        // 麦克风统计覆盖约 250 毫秒，跨窗口比较，避免渐变平均值掩盖突然快进。
+        let changed = self.frames > 24 && self.history.iter().any(|&(old, act)| {
+            old > 0. && rms > old * 2.2 && activity - act > 0.10
+        });
+        self.history[self.next] = (rms, activity);
+        self.next = (self.next + 1) % self.history.len();
+        if changed {
+            self.rise = self.rise.saturating_add(1);
+        } else {
+            self.rise = 0;
+        }
+        let delta = activity - self.baseline;
+        self.frames = self.frames.saturating_add(1);
+        let surge = rms > 3.2 * self.level && self.level > 0.;
+        let spectral_cut = delta.abs() >= 0.26;
+        if self.frames > 24 && (spectral_cut || surge) {
+            let direction = if surge || delta > 0. { 1 } else { -1 };
+            self.streak = if self.streak.signum() == direction {
+                self.streak + direction
+            } else {
+                direction
+            };
+            if self.streak.abs() >= 5 {
+                self.baseline = activity;
+                self.level = rms;
+                self.streak = 0;
+                return true;
+            }
+        } else {
+            self.streak = 0;
+            self.baseline += 0.12 * delta;
+            self.level += 0.12 * (rms - self.level);
+        }
+        self.rise == 2
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_increase_needs_two_frames() {
+        let mut detector = TimbreChange::default();
+        for _ in 0..32 {
+            assert!(!detector.observe(0.1, 0.01));
+        }
+        assert!(!detector.observe(0.24, 0.025));
+        assert!(!detector.observe(0.1, 0.01));
+        assert!(!detector.observe(0.24, 0.025));
+        assert!(detector.observe(0.24, 0.025));
+        assert!(detector.simultaneous_rise());
+        assert!(!detector.observe(0.24, 0.025));
+    }
+
+    #[test]
+    fn a_short_transient_never_triggers_a_check() {
+        let mut detector = TimbreChange::default();
+        for x in [0.2; 40].into_iter().chain([0.7; 4]).chain([0.2; 20]) {
+            assert!(!detector.observe(x, 0.1));
+        }
+        assert_eq!((0..40).filter(|_| detector.observe(0.62, 0.1)).count(), 1);
+    }
+}

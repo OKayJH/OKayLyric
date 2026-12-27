@@ -247,8 +247,22 @@ class MobileBridgePlugin: Plugin {
           name: UIApplication.didEnterBackgroundNotification,
           object: nil
         )
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleTermination),
+          name: UIApplication.willTerminateNotification,
+          object: nil
+        )
       }
     }
+  }
+
+  @objc private func handleTermination() {
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      (liveActivityBox as? LiveActivityController)?.terminate()
+    }
+    #endif
   }
 
   @objc private func handleLayoutRefresh() {
@@ -275,7 +289,7 @@ class MobileBridgePlugin: Plugin {
       }
       #if canImport(ActivityKit)
       if #available(iOS 16.2, *) {
-        (self.liveActivityBox as? LiveActivityController)?.reconcileState()
+        (self.liveActivityBox as? LiveActivityController)?.refreshIfNeeded()
       }
       #endif
       self.emitDiagnostic(category: "lifecycle", message: "ios_did_become_active capturing=\(self.shouldBeCapturing) engineRunning=\(self.audioEngine?.isRunning ?? false)")

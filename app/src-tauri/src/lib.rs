@@ -104,6 +104,8 @@ struct AppState {
     remote_status: Arc<Mutex<RemoteSyncStatus>>,
     remote_latest: Arc<Mutex<Option<RemoteFrame>>>,
     mobile_permissions: Mutex<MobilePermissions>,
+    #[cfg(mobile)]
+    live_started: tokio::sync::Notify,
     diag_client: Mutex<String>,
     diag_native: Mutex<String>,
     updater: Arc<UpdateManager>,
@@ -1898,6 +1900,15 @@ async fn get_mobile_permissions(
     state: State<'_, Arc<AppState>>,
 ) -> Result<MobilePermissions, String> {
     let perms = app.mobile_bridge().get_permissions().await?;
+    #[cfg(target_os = "ios")]
+    if perms.live_activity != "granted" {
+        let was_enabled = state.settings.lock().unwrap().live_activity_enabled;
+        if was_enabled {
+            state.settings.lock().unwrap().live_activity_enabled = false;
+            state.save_settings();
+            let _ = app.mobile_bridge().set_live_activity_enabled(false).await;
+        }
+    }
     *state.mobile_permissions.lock().unwrap() = perms.clone();
     push_state(&app, &state);
     Ok(perms)
@@ -1963,6 +1974,10 @@ async fn set_live_activity(
         .set_live_activity_enabled(enabled)
         .await?;
     state.settings.lock().unwrap().live_activity_enabled = actual;
+    #[cfg(mobile)]
+    if actual {
+        state.live_started.notify_one();
+    }
     state.save_settings();
     push_state(&app, &state);
     Ok(actual)
@@ -2429,6 +2444,8 @@ pub fn run() {
             remote_status,
             remote_latest,
             mobile_permissions: Mutex::new(MobilePermissions::default()),
+            #[cfg(mobile)]
+            live_started: tokio::sync::Notify::new(),
             diag_client: Mutex::new(String::new()),
             diag_native: Mutex::new(String::new()),
             updater,
@@ -2721,12 +2738,16 @@ pub fn run() {
                                 st_mob.save_settings();
                             }
                         }
+                        if !want_live || perms.live_activity != "granted" {
+                            // 上次被系统终止时，旧活动可能仍显示在锁屏上。
+                            let _ = app_mob.mobile_bridge().set_live_activity_enabled(false).await;
+                        }
                         if want_live && perms.live_activity != "granted" {
                             st_mob.settings.lock().unwrap().live_activity_enabled = false;
                             st_mob.save_settings();
                         } else if want_live {
                             match app_mob.mobile_bridge().set_live_activity_enabled(true).await {
-                                Ok(true) => {}
+                                Ok(true) => st_mob.live_started.notify_one(),
                                 _ => {
                                     st_mob.settings.lock().unwrap().live_activity_enabled = false;
                                     st_mob.save_settings();
@@ -2752,6 +2773,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut local_anchor_at = Instant::now();
                 let mut last_sent = OverlayLyricPayload::default();
+                let mut last_live_refresh: Option<Instant> = None;
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
                     tokio::select! {
@@ -2762,6 +2784,8 @@ pub fn run() {
                             let _ = rx_ov.borrow_and_update();
                             local_anchor_at = Instant::now();
                         }
+                        // 快速关开时内容可能相同，新活动仍需立即收到当前句。
+                        _ = st_ov.live_started.notified() => last_live_refresh = None,
                         _ = ticker.tick() => {}
                     }
                     let (overlay_on, live_on, show_trans, layout, opacity, theme, click_through) = {
@@ -2776,11 +2800,14 @@ pub fn run() {
                             s.click_through,
                         )
                     };
+                    if !live_on {
+                        last_live_refresh = None;
+                    }
                     if !overlay_on && !live_on {
                         continue;
                     }
                     let (snap, _) = st_ov.effective_snapshot_and_palette();
-                    let pos = if st_ov.is_remote_active() {
+                    let pos = if st_ov.is_remote_active() || snap.playback_paused || snap.monitoring_paused {
                         snap.position_secs.unwrap_or(0.0)
                     } else {
                         snap.position_secs.unwrap_or(0.0)
@@ -2796,13 +2823,18 @@ pub fn run() {
                         click_through,
                         live_on,
                     );
-                    if payload != last_sent {
+                    // 长间奏和暂停时内容可能完全相同，仍需让系统知道本次活动有效。
+                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= 8);
+                    if payload != last_sent || refresh {
                         if app_ov
                             .mobile_bridge()
                             .update_overlay_lyric(&payload)
                             .await
                             .is_ok()
                         {
+                            if live_on {
+                                last_live_refresh = Some(Instant::now());
+                            }
                             last_sent = payload;
                         }
                     }

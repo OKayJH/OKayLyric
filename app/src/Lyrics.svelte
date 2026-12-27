@@ -129,6 +129,20 @@
   let returnTimer;
   let lastTarget;
 
+  // 页面隐藏时系统可能中断触摸，返回后立即按当前句定位，保留正常浏览的四秒等待。
+  $effect(() => {
+    if (!mobile) return;
+    function restore() {
+      clearTimeout(returnTimer);
+      touching = false;
+      browsing = false;
+      lastTarget = undefined;
+      measure();
+    }
+    window.addEventListener("okaylyric-follow", restore);
+    return () => window.removeEventListener("okaylyric-follow", restore);
+  });
+
   function resumeFollowing() {
     clearTimeout(returnTimer);
     returnTimer = setTimeout(() => { browsing = false; }, 4000);

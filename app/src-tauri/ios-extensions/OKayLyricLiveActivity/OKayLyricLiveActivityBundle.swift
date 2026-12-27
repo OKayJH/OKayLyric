@@ -55,9 +55,6 @@ private struct ScrollingLyricRail: View {
   let viewportWidth: CGFloat
   let color: Color
 
-  var windowStart: CGFloat = 0
-  var windowWidth: CGFloat? = nil
-
   private var estimatedWidth: CGFloat {
     let weight: UIFont.Weight = fontSize == 12.5 ? .semibold : .bold
     let metrics = UIFont.systemFont(ofSize: fontSize, weight: weight)
@@ -69,15 +66,11 @@ private struct ScrollingLyricRail: View {
     let width = estimatedWidth
     let overflow = max(0, width - viewportWidth + 3)
     if overflow > 0 {
-      let leadIn = min(14.0, viewportWidth * 0.08)
-      let travel = leadIn + overflow
-      let norm = min(1.0, clamped / 0.92)
-      return leadIn - CGFloat(norm) * travel
+      let norm = min(1.0, max(0.0, (clamped - 0.04) / 0.86))
+      return -CGFloat(norm) * overflow
     } else {
-      // 短句同样保留轻柔右进左移律动，使整首歌滚动方向一致自然
-      let spare = max(0, viewportWidth - width)
-      let norm = min(1.0, clamped / 0.85)
-      return spare - CGFloat(norm) * spare
+      // 短句完整可见时停在原位，避免在两个相隔较远的区域之间来回移动。
+      return 0
     }
   }
 
@@ -90,7 +83,7 @@ private struct ScrollingLyricRail: View {
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
         .offset(x: offsetX)
-        .animation(.linear(duration: 0.40), value: offsetX)
+        .animation(.linear(duration: 0.42), value: progress)
         .frame(width: viewportWidth, alignment: .leading)
         .id(lineId)
         .transition(
@@ -101,98 +94,108 @@ private struct ScrollingLyricRail: View {
         )
     }
     .frame(width: viewportWidth, alignment: .leading)
-    .offset(x: -windowStart)
-    .frame(width: windowWidth ?? viewportWidth, alignment: .leading)
     .clipped()
     .animation(.easeOut(duration: 0.30), value: lineId)
   }
 }
 
 struct OKayLyricLiveActivityWidget: Widget {
-  // 两侧绘制同一行文字的相邻区段，相机区域不占用正文宽度。
-  private func compactLyrics(_ state: LyricLiveActivityAttributes.ContentState, leading: Bool) -> some View {
-    let left: CGFloat = 32
-    let right: CGFloat = 52
-    return ScrollingLyricRail(
-      text: state.currentLine, lineId: state.lineId, progress: state.lineProgress,
-      font: .system(size: 12.5, weight: .semibold), fontSize: 12.5,
-      viewportWidth: left + right, color: .white,
-      windowStart: leading ? 0 : left, windowWidth: leading ? left : right
-    )
-    .frame(height: 18)
+  // 相机两侧是独立的可见区域。完整的一行仅在右边的可用宽度内移动。
+  private func compactLyrics(_ state: LyricLiveActivityAttributes.ContentState) -> some View {
+    GeometryReader { geo in
+      ScrollingLyricRail(
+        text: state.currentLine, lineId: state.lineId, progress: state.lineProgress,
+        font: .system(size: 12.5, weight: .semibold), fontSize: 12.5,
+        viewportWidth: max(1, geo.size.width), color: .white
+      )
+      .frame(height: 18)
+    }
+    .frame(minWidth: 48, idealWidth: 78, maxWidth: 80, minHeight: 18, maxHeight: 18)
+  }
+
+  private var expiredLabel: some View {
+    Label("歌词已停止更新", systemImage: "pause.circle")
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
   }
 
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: LyricLiveActivityAttributes.self) { context in
-      // 锁屏与通知栏全宽实时滚动歌词卡片
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(spacing: 8) {
-          CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 26)
-          Text(
-            context.state.trackArtist.isEmpty
-              ? context.state.trackTitle
-              : "\(context.state.trackTitle) - \(context.state.trackArtist)"
-          )
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.white.opacity(0.78))
-          .lineLimit(1)
-          Spacer(minLength: 0)
-          Image(systemName: context.state.playing ? "waveform" : "pause.fill")
-            .font(.caption2.weight(.bold))
-            .foregroundStyle(Color(red: 0.94, green: 0.44, blue: 0.54))
-        }
+      if context.isStale {
+        expiredLabel.padding()
+      } else {
+        // 锁屏与通知栏全宽实时滚动歌词卡片
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(spacing: 8) {
+            CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 26)
+            Text(
+              context.state.trackArtist.isEmpty
+                ? context.state.trackTitle
+                : "\(context.state.trackTitle) - \(context.state.trackArtist)"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.78))
+            .lineLimit(1)
+            Spacer(minLength: 0)
+            Image(systemName: context.state.playing ? "waveform" : "pause.fill")
+              .font(.caption2.weight(.bold))
+              .foregroundStyle(Color(red: 0.94, green: 0.44, blue: 0.54))
+          }
 
-        GeometryReader { geo in
-          ScrollingLyricRail(
-            text: context.state.currentLine,
-            lineId: context.state.lineId,
-            progress: context.state.lineProgress,
-            font: .system(size: 17, weight: .bold),
-            fontSize: 17,
-            viewportWidth: max(140, geo.size.width),
-            color: .white
-          )
-        }
-        .frame(height: 23)
-
-        if !context.state.translation.isEmpty {
           GeometryReader { geo in
             ScrollingLyricRail(
-              text: context.state.translation,
+              text: context.state.currentLine,
               lineId: context.state.lineId,
               progress: context.state.lineProgress,
-              font: .system(size: 13.5, weight: .medium),
-              fontSize: 13.5,
+              font: .system(size: 17, weight: .bold),
+              fontSize: 17,
               viewportWidth: max(140, geo.size.width),
-              color: .white.opacity(0.74)
+              color: .white
             )
           }
-          .frame(height: 19)
-        } else if !context.state.nextLine.isEmpty {
-          Text(context.state.nextLine)
-            .font(.caption)
-            .foregroundStyle(.white.opacity(0.55))
-            .lineLimit(1)
+          .frame(height: 23)
+
+          if !context.state.translation.isEmpty {
+            GeometryReader { geo in
+              ScrollingLyricRail(
+                text: context.state.translation,
+                lineId: context.state.lineId,
+                progress: context.state.lineProgress,
+                font: .system(size: 13.5, weight: .medium),
+                fontSize: 13.5,
+                viewportWidth: max(140, geo.size.width),
+                color: .white.opacity(0.74)
+              )
+            }
+            .frame(height: 19)
+          } else if !context.state.nextLine.isEmpty {
+            Text(context.state.nextLine)
+              .font(.caption)
+              .foregroundStyle(.white.opacity(0.55))
+              .lineLimit(1)
+          }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .activityBackgroundTint(Color(red: 0.11, green: 0.06, blue: 0.14).opacity(0.84))
+        .activitySystemActionForegroundColor(.white)
       }
-      .padding(.horizontal, 16)
-      .padding(.vertical, 12)
-      .activityBackgroundTint(Color(red: 0.11, green: 0.06, blue: 0.14).opacity(0.84))
-      .activitySystemActionForegroundColor(.white)
     } dynamicIsland: { context in
       DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
-          HStack(spacing: 6) {
-            CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 26)
-            Text(context.state.trackTitle)
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.white)
-              .lineLimit(1)
+          if !context.isStale {
+            HStack(spacing: 6) {
+              CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 26)
+              Text(context.state.trackTitle)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            }
+            .padding(.leading, 4)
           }
-          .padding(.leading, 4)
         }
         DynamicIslandExpandedRegion(.trailing) {
-          if !context.state.trackArtist.isEmpty {
+          if !context.isStale && !context.state.trackArtist.isEmpty {
             Text(context.state.trackArtist)
               .font(.caption2.weight(.medium))
               .foregroundStyle(.white.opacity(0.68))
@@ -201,54 +204,67 @@ struct OKayLyricLiveActivityWidget: Widget {
           }
         }
         DynamicIslandExpandedRegion(.bottom) {
-          // 展开态横跨整个灵动岛左右全宽，右进左出持续滚动
-          VStack(spacing: 4) {
-            GeometryReader { geo in
-              ScrollingLyricRail(
-                text: context.state.currentLine,
-                lineId: context.state.lineId,
-                progress: context.state.lineProgress,
-                font: .system(size: 16, weight: .bold),
-                fontSize: 16,
-                viewportWidth: max(140, geo.size.width),
-                color: .white
-              )
-            }
-            .frame(height: 22)
-
-            if !context.state.translation.isEmpty {
+          if context.isStale {
+            expiredLabel
+          } else {
+            // 展开态横跨整个灵动岛左右全宽，右进左出持续滚动
+            VStack(spacing: 4) {
               GeometryReader { geo in
                 ScrollingLyricRail(
-                  text: context.state.translation,
+                  text: context.state.currentLine,
                   lineId: context.state.lineId,
                   progress: context.state.lineProgress,
-                  font: .system(size: 12.5, weight: .medium),
-                  fontSize: 12.5,
+                  font: .system(size: 16, weight: .bold),
+                  fontSize: 16,
                   viewportWidth: max(140, geo.size.width),
-                  color: .white.opacity(0.76)
+                  color: .white
                 )
               }
-              .frame(height: 17)
-            } else if !context.state.nextLine.isEmpty {
-              Text(context.state.nextLine)
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.55))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+              .frame(height: 22)
+
+              if !context.state.translation.isEmpty {
+                GeometryReader { geo in
+                  ScrollingLyricRail(
+                    text: context.state.translation,
+                    lineId: context.state.lineId,
+                    progress: context.state.lineProgress,
+                    font: .system(size: 12.5, weight: .medium),
+                    fontSize: 12.5,
+                    viewportWidth: max(140, geo.size.width),
+                    color: .white.opacity(0.76)
+                  )
+                }
+                .frame(height: 17)
+              } else if !context.state.nextLine.isEmpty {
+                Text(context.state.nextLine)
+                  .font(.caption2)
+                  .foregroundStyle(.white.opacity(0.55))
+                  .lineLimit(1)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
             }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 4)
           }
-          .padding(.horizontal, 6)
-          .padding(.bottom, 4)
         }
       } compactLeading: {
-        HStack(spacing: 2) {
+        if context.isStale {
+          Image(systemName: "pause.fill").foregroundStyle(.secondary)
+        } else {
           CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
-          compactLyrics(context.state, leading: true)
         }
       } compactTrailing: {
-        compactLyrics(context.state, leading: false)
+        if context.isStale {
+          Text("已停止更新").font(.caption2).foregroundStyle(.secondary)
+        } else {
+          compactLyrics(context.state)
+        }
       } minimal: {
-        CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
+        if context.isStale {
+          Image(systemName: "pause.fill").foregroundStyle(.secondary)
+        } else {
+          CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
+        }
       }
       .keylineTint(Color(red: 0.90, green: 0.39, blue: 0.49))
     }

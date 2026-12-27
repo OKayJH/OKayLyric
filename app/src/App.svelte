@@ -29,11 +29,41 @@
   let bgEl = $state(null);
   let controlsEl = $state(null);
   let lastDiagAtByTag = {};
+  let stateRevision = 0;
+  let restoreFrame = 0;
+  let restoreRequest = 0;
+
+  function restoreLyrics(reason) {
+    if (document.visibilityState === "hidden" || activeModal || restoreFrame) return;
+    const start = performance.now();
+    restoreFrame = requestAnimationFrame(() => {
+      restoreFrame = 0;
+      if (activeModal || document.visibilityState === "hidden") return;
+      const request = ++restoreRequest;
+      const prior = stateRevision;
+      const mobile = ui?.platformKind === "ios" || ui?.platformKind === "android";
+      if (mobile) window.dispatchEvent(new Event("okaylyric-follow"));
+      // 实时推送可能比主动查询先到。迟到的查询不得覆盖已经更新的播放状态。
+      invoke("get_ui_state").then((fresh) => {
+        if (request !== restoreRequest || activeModal || document.visibilityState === "hidden") return;
+        if (stateRevision === prior) applyUiState(fresh);
+        if (mobile) {
+          invoke("report_client_diag", {
+            category: "lyrics",
+            message: JSON.stringify({ reason, refreshMs: Math.round(performance.now() - start),
+              paused: !!ui?.playbackPaused, position: Math.round(pos * 100) / 100 }),
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    });
+  }
 
   function applyUiState(next) {
     if (!next) return;
+    stateRevision++;
     ui = next;
     if (next.positionSecs != null) {
+      if (next.platformKind === "ios" || next.platformKind === "android") pos = Math.max(0, next.positionSecs);
       clockBase = {
         pos: next.positionSecs,
         t: performance.now(),
@@ -114,11 +144,13 @@
     const t2 = setTimeout(() => reportClientLayoutDiag("mount_800ms"), 800);
 
     const refreshOnVisible = () => {
-      if (document.visibilityState === "hidden") return;
-      // 从后台或悬浮窗切回前台时立即同步最新引擎状态并重新校准本地歌词时钟，避免进度停滞
-      invoke("get_ui_state")
-        .then((fresh) => applyUiState(fresh))
-        .catch(() => {});
+      if (document.visibilityState === "hidden") {
+        cancelAnimationFrame(restoreFrame);
+        restoreFrame = 0;
+        restoreRequest++;
+        return;
+      }
+      restoreLyrics("visible");
       const p = ui?.platformKind;
       if (p === "android" || p === "ios") {
         invoke("get_mobile_permissions").catch(() => {});
@@ -128,6 +160,7 @@
     const onResize = () => reportClientLayoutDiag("resize");
     document.addEventListener("visibilitychange", refreshOnVisible);
     window.addEventListener("focus", refreshOnVisible);
+    window.addEventListener("pageshow", refreshOnVisible);
     window.addEventListener("resize", onResize);
 
     return () => {
@@ -136,6 +169,9 @@
       cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", refreshOnVisible);
       window.removeEventListener("focus", refreshOnVisible);
+      window.removeEventListener("pageshow", refreshOnVisible);
+      restoreRequest++;
+      cancelAnimationFrame(restoreFrame);
       window.removeEventListener("resize", onResize);
       unState?.();
       unSettings?.();
@@ -285,12 +321,15 @@
         settingsFocusUpdateSeq += 1;
       }
     }
+    restoreRequest++;
     activeModal = kind;
     invoke("set_modal_expanded", { expanded: true });
   }
 
   function closeModal() {
+    const previous = activeModal;
     activeModal = null;
+    if (isMobile) restoreLyrics(previous);
     invoke("set_modal_expanded", { expanded: false });
   }
 

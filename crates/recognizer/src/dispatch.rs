@@ -120,6 +120,16 @@ impl Dispatcher {
     }
     /// 布尔值表示存在曲目冲突，交给同步引擎用独立片段复核。
     pub async fn recognize(&self, route: Route, clip: &AudioClip) -> (Reply, bool) {
+        self.recognize_tracking(route, clip, None).await
+    }
+
+    /// 复核中保留正在播放的录音编号及预期位置，避免跨语言元数据变化触发重复查词。
+    pub async fn recognize_tracking(
+        &self,
+        route: Route,
+        clip: &AudioClip,
+        pinned: Option<(u64, f64)>,
+    ) -> (Reply, bool) {
         if route != Route::Both {
             return (self.request(route == Route::Netease, clip).await, false);
         }
@@ -133,7 +143,7 @@ impl Dispatcher {
                     return (a, false);
                 }
                 match tokio::time::timeout(Duration::from_millis(600), other).await {
-                    Ok(b) => choose(a, b),
+                    Ok(b) => choose(a, b, pinned),
                     Err(_) => {
                         let timeout = Err(RecognizerError::Network("网易云识曲等待超时".into()));
                         self.health.lock().unwrap()[1].observe(&timeout, None);
@@ -143,11 +153,11 @@ impl Dispatcher {
             },
             b = &mut other => {
                 let Ok(Some(candidate)) = &b else {
-                    return choose(primary.await, b);
+                    return choose(primary.await, b, pinned);
                 };
                 let verify = cover_candidate(candidate);
                 match tokio::time::timeout(Duration::from_millis(600), primary).await {
-                    Ok(a) => choose(a, b),
+                    Ok(a) => choose(a, b, pinned),
                     Err(_) => (b, verify),
                 }
             }
@@ -166,13 +176,22 @@ fn suspect(h: &RecognitionResult) -> bool {
     (h.rate - 1.).abs() >= 0.03 && h.alternatives.len() <= 1
 }
 
-fn choose(a: Reply, b: Reply) -> (Reply, bool) {
+fn choose(a: Reply, b: Reply, pinned: Option<(u64, f64)>) -> (Reply, bool) {
     match (&a, &b) {
         (Ok(Some(x)), Ok(Some(y))) => {
             let conflict = normalize_basic(&x.track.title) != normalize_basic(&y.track.title)
                 || normalize_basic(&x.track.artist) != normalize_basic(&y.track.artist)
                 || (x.offset_secs - y.offset_secs).abs() > 4.;
-            if conflict && suspect(x) {
+            // 两个来源均已返回时才比较，正常的首识和单路复核没有额外等待。
+            if conflict && !suspect(x)
+                && (x.offset_secs - y.offset_secs).abs() <= 0.4
+                && pinned.is_some_and(|(id, pos)| {
+                    y.track.netease_id() == Some(id) && (pos - y.offset_secs).abs() <= 0.4
+                })
+            {
+                log::info!("[REC] 双路位置一致，保留当前录音和歌词");
+                (b, false)
+            } else if conflict && suspect(x) {
                 (b, true)
             } else {
                 (a, false)
