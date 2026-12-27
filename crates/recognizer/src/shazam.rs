@@ -35,7 +35,7 @@ impl ShazamRecognizer {
             .expect("构建识曲 HTTP 客户端");
         Self {
             http,
-            endpoint: "https://amp.shazam.com/discovery/v5/en/US/android/-/tag".to_string(),
+            endpoint: "https://amp.shazam.com/discovery/v5/zh/CN/android/-/tag".to_string(),
         }
     }
 

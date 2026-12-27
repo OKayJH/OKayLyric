@@ -49,4 +49,30 @@ public struct LyricLiveActivityAttributes: ActivityAttributes {
     self.sessionId = sessionId
   }
 }
+
+#if canImport(AppIntents)
+import AppIntents
+
+@available(iOS 17.0, *)
+public struct CloseLyricsIntent: LiveActivityIntent {
+  public static var title: LocalizedStringResource { "关闭实时歌词" }
+  public static var isDiscoverable: Bool { false }
+
+  @Parameter(title: "实时活动")
+  public var activityID: String
+
+  public init() {}
+
+  public init(id: String) {
+    activityID = id
+  }
+
+  public func perform() async throws -> some IntentResult {
+    for activity in Activity<LyricLiveActivityAttributes>.activities where activity.id == activityID {
+      await activity.end(nil, dismissalPolicy: .immediate)
+    }
+    return .result()
+  }
+}
+#endif
 #endif

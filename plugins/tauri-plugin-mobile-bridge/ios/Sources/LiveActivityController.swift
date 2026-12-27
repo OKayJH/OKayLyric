@@ -16,7 +16,10 @@ final class LiveActivityController {
   private var updateWorker: Task<Void, Never>?
   private var lastSubmitAt: TimeInterval = 0
   private var lastDiagnosticAt: TimeInterval = 0
-  private let validity: TimeInterval = 20
+  private let validity: TimeInterval = 14
+  private var lastSubmittedLine: Int?
+  private var lineQueuedAt: TimeInterval = 0
+  private var needsScroll = false
   private let savedActivityKey = "lyricsLiveActivityID"
   var onExternalEnd: (() -> Void)?
 
@@ -183,7 +186,7 @@ final class LiveActivityController {
       coverData: coverData
     )
     let now = ProcessInfo.processInfo.systemUptime
-    let refresh = now - lastSubmitAt >= 7
+    let refresh = now - lastSubmitAt >= 5
     if state == lastContent && !refresh { return }
 
     let prev = lastContent
@@ -198,8 +201,13 @@ final class LiveActivityController {
       || prev?.coverData != state.coverData
 
     // 换句、切歌、暂停和恢复立即发送；短句不靠重复提交相同内容维持活动。
-    if !coreChanged && !refresh {
-      guard playing, now - lastProgressPushAt >= 0.35 else { return }
+    if coreChanged {
+      let font = UIFont.systemFont(ofSize: 12.5, weight: .semibold)
+      let width = (normalizedLine as NSString).size(withAttributes: [.font: font]).width
+      needsScroll = width > 45 || (translation as NSString).size(withAttributes: [.font: font]).width > 240
+      if prev?.lineId != state.lineId { lineQueuedAt = now }
+    } else if !refresh {
+      guard playing, needsScroll, now - lastProgressPushAt >= 0.6 else { return }
     }
     lastProgressPushAt = now
     lastContent = state
@@ -229,6 +237,8 @@ final class LiveActivityController {
     updateWorker = nil
     pendingContent = nil
     lastContent = nil
+    lastSubmittedLine = nil
+    lineQueuedAt = 0
     lastCoverUrl = ""
     lastSubmitAt = 0
     lastProgressPushAt = 0
@@ -250,16 +260,19 @@ final class LiveActivityController {
         self.pendingContent = nil
         let safe = self.fitWithinActivityPayloadBudget(next)
         let started = ProcessInfo.processInfo.systemUptime
+        let changed = self.lastSubmittedLine != safe.lineId
+        let wait = self.lineQueuedAt > 0 ? started - self.lineQueuedAt : 0
         self.lastSubmitAt = started
         await activity.update(ActivityContent(
           state: safe, staleDate: Date().addingTimeInterval(self.validity)
         ))
         guard !Task.isCancelled, self.currentActivity?.id == activity.id else { return }
         let elapsed = ProcessInfo.processInfo.systemUptime - started
-        if started - self.lastDiagnosticAt >= 12 || elapsed > 1 {
+        self.lastSubmittedLine = safe.lineId
+        if changed || started - self.lastDiagnosticAt >= 12 || elapsed > 1 {
           self.lastDiagnosticAt = started
           self.onDiagnostic?("liveActivity",
-            "submitted line=\(safe.lineId) playing=\(safe.playing) cover=\(safe.coverData != nil) ms=\(Int(elapsed * 1000))")
+            "submitted line=\(safe.lineId) pct=\(Int(safe.lineProgress * 100)) waitMs=\(changed ? Int(wait * 1000) : 0) playing=\(safe.playing) cover=\(safe.coverData != nil) ms=\(Int(elapsed * 1000))")
         }
       }
     }

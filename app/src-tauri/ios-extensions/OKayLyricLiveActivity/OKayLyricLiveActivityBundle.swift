@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WidgetKit
+import AppIntents
 import OKayLyricLiveAttributes
 
 #if canImport(ActivityKit)
@@ -83,7 +84,7 @@ private struct ScrollingLyricRail: View {
         .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
         .offset(x: offsetX)
-        .animation(.linear(duration: 0.42), value: progress)
+        .animation(.linear(duration: 0.62), value: progress)
         .frame(width: viewportWidth, alignment: .leading)
         .id(lineId)
         .transition(
@@ -95,7 +96,7 @@ private struct ScrollingLyricRail: View {
     }
     .frame(width: viewportWidth, alignment: .leading)
     .clipped()
-    .animation(.easeOut(duration: 0.30), value: lineId)
+    .animation(.easeOut(duration: 0.16), value: lineId)
   }
 }
 
@@ -113,16 +114,28 @@ struct OKayLyricLiveActivityWidget: Widget {
     .frame(minWidth: 48, idealWidth: 78, maxWidth: 80, minHeight: 18, maxHeight: 18)
   }
 
-  private var expiredLabel: some View {
-    Label("歌词已停止更新", systemImage: "pause.circle")
-      .font(.subheadline)
-      .foregroundStyle(.secondary)
+  @ViewBuilder
+  private func closeButton(_ id: String) -> some View {
+    if #available(iOSApplicationExtension 17.0, *) {
+      Button(intent: CloseLyricsIntent(id: id)) {
+        Image(systemName: "xmark.circle.fill")
+          .font(.title3)
+          .foregroundStyle(.white.opacity(0.85))
+          .frame(width: 36, height: 36)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("关闭实时歌词")
+    }
   }
 
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: LyricLiveActivityAttributes.self) { context in
       if context.isStale {
-        expiredLabel.padding()
+        HStack {
+          Spacer()
+          closeButton(context.activityID)
+        }.padding(.horizontal, 12)
       } else {
         // 锁屏与通知栏全宽实时滚动歌词卡片
         VStack(alignment: .leading, spacing: 6) {
@@ -140,6 +153,7 @@ struct OKayLyricLiveActivityWidget: Widget {
             Image(systemName: context.state.playing ? "waveform" : "pause.fill")
               .font(.caption2.weight(.bold))
               .foregroundStyle(Color(red: 0.94, green: 0.44, blue: 0.54))
+            closeButton(context.activityID)
           }
 
           GeometryReader { geo in
@@ -195,18 +209,19 @@ struct OKayLyricLiveActivityWidget: Widget {
           }
         }
         DynamicIslandExpandedRegion(.trailing) {
-          if !context.isStale && !context.state.trackArtist.isEmpty {
-            Text(context.state.trackArtist)
-              .font(.caption2.weight(.medium))
-              .foregroundStyle(.white.opacity(0.68))
-              .lineLimit(1)
-              .padding(.trailing, 4)
+          HStack(spacing: 4) {
+            if !context.isStale && !context.state.trackArtist.isEmpty {
+              Text(context.state.trackArtist)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white.opacity(0.68))
+                .lineLimit(1)
+            }
+            closeButton(context.activityID)
           }
+          .padding(.trailing, 4)
         }
         DynamicIslandExpandedRegion(.bottom) {
-          if context.isStale {
-            expiredLabel
-          } else {
+          if !context.isStale {
             // 展开态横跨整个灵动岛左右全宽，右进左出持续滚动
             VStack(spacing: 4) {
               GeometryReader { geo in
@@ -249,19 +264,19 @@ struct OKayLyricLiveActivityWidget: Widget {
         }
       } compactLeading: {
         if context.isStale {
-          Image(systemName: "pause.fill").foregroundStyle(.secondary)
+          Color.clear.frame(width: 1, height: 1)
         } else {
           CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
         }
       } compactTrailing: {
         if context.isStale {
-          Text("已停止更新").font(.caption2).foregroundStyle(.secondary)
+          Color.clear.frame(width: 1, height: 1)
         } else {
           compactLyrics(context.state)
         }
       } minimal: {
         if context.isStale {
-          Image(systemName: "pause.fill").foregroundStyle(.secondary)
+          Color.clear.frame(width: 1, height: 1)
         } else {
           CoverArtBadge(data: context.state.coverData, playing: context.state.playing, size: 18)
         }

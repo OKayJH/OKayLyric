@@ -218,6 +218,7 @@ pub(crate) struct TimbreChange {
     history: [(f32, f32); 8],
     next: usize,
     rise: u8,
+    pub(crate) strong_cut: bool,
 }
 
 impl TimbreChange {
@@ -244,6 +245,7 @@ impl TimbreChange {
         let delta = activity - self.baseline;
         self.frames = self.frames.saturating_add(1);
         let surge = rms > 3.2 * self.level && self.level > 0.;
+        self.strong_cut = surge || delta.abs() >= 0.40;
         let spectral_cut = delta.abs() >= 0.26;
         if self.frames > 24 && (spectral_cut || surge) {
             let direction = if surge || delta > 0. { 1 } else { -1 };

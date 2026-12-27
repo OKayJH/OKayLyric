@@ -19,6 +19,11 @@ private struct OverlayToggleArgs: Decodable {
   let clickThrough: Bool?
 }
 
+private struct DiagnosticsArgs: Decodable {
+  let text: String
+  let share: Bool
+}
+
 private struct LiveActivityToggleArgs: Decodable {
   let enabled: Bool
 }
@@ -190,6 +195,7 @@ class MobileBridgePlugin: Plugin {
   private var lastMediaActive: Bool = false
   private var currentMode: String = "auto"
   private var shouldBeCapturing: Bool = false
+  private var hasEnteredForeground = false
   private var audioObserversRegistered: Bool = false
   private var appleMusicObserversRegistered: Bool = false
   private var pendingRestartWork: DispatchWorkItem?
@@ -208,6 +214,7 @@ class MobileBridgePlugin: Plugin {
     super.load(webview: webview)
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      if UIApplication.shared.applicationState == .active { self.hasEnteredForeground = true }
       self.attachedWebView = webview
       self.configureWebViewEdgeToEdge(webview)
       // 延迟二次校准，防止 UIKit / wry 在首帧布局后回写 frame 或 contentInset
@@ -281,6 +288,8 @@ class MobileBridgePlugin: Plugin {
   @objc private func handleAppBecomeActive() {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      self.hasEnteredForeground = true
+      if self.shouldBeCapturing { self.startAppleMusicMonitoringOnMain() }
       if let webview = self.attachedWebView {
         self.configureWebViewEdgeToEdge(webview)
       }
@@ -440,6 +449,12 @@ class MobileBridgePlugin: Plugin {
     DispatchQueue.main.async {
       self.currentMode = mode
       self.shouldBeCapturing = true
+      // 锁屏关闭按钮可在后台启动进程，第一次进入前台才开始采音。
+      if UIApplication.shared.applicationState == .active { self.hasEnteredForeground = true }
+      guard self.hasEnteredForeground else {
+        invoke.resolve(["started": false] as JsonObject)
+        return
+      }
       self.ensureAudioObservers()
       self.startAppleMusicMonitoringOnMain()
       // 若引擎已在健康采集，避免重复 stop/start 造成瞬断丢帧
@@ -454,6 +469,7 @@ class MobileBridgePlugin: Plugin {
   }
 
   private func startAudioEngineOnMain() -> Bool {
+    guard hasEnteredForeground && shouldBeCapturing else { return false }
     pendingRestartWork?.cancel()
     pendingRestartWork = nil
     stopAudioEngineOnMain()
@@ -564,6 +580,51 @@ class MobileBridgePlugin: Plugin {
       } else {
         invoke.reject("画中画悬浮歌词需要 iOS 15 及以上系统")
       }
+    }
+  }
+
+  @objc public func sendDiagnostics(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(DiagnosticsArgs.self)
+    DispatchQueue.main.async {
+      if !args.share {
+        let board = UIPasteboard.general
+        let before = board.changeCount
+        board.setItems([["public.utf8-plain-text": args.text]], options: [.localOnly: true])
+        if board.changeCount == before {
+          invoke.reject("复制未完成，请使用导出日志")
+        } else {
+          invoke.resolve(["sent": true] as JsonObject)
+        }
+        return
+      }
+      guard let presenter = self.manager.viewController, presenter.view.window != nil,
+        presenter.presentedViewController == nil else {
+        invoke.reject("请关闭其他窗口后再导出日志")
+        return
+      }
+      let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("OKayLyric-\(UUID().uuidString).json")
+      do {
+        try Data(args.text.utf8).write(to: file, options: [.atomic, .completeFileProtection])
+      } catch {
+        invoke.reject("保存日志失败，请检查可用空间")
+        return
+      }
+      let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+      if let popover = sheet.popoverPresentationController {
+        popover.sourceView = presenter.view
+        popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+        popover.permittedArrowDirections = []
+      }
+      sheet.completionWithItemsHandler = { _, completed, _, error in
+        try? FileManager.default.removeItem(at: file)
+        if error != nil {
+          invoke.reject("导出日志失败，请重试")
+        } else {
+          invoke.resolve(["sent": completed] as JsonObject)
+        }
+      }
+      presenter.present(sheet, animated: true)
     }
   }
 
@@ -958,6 +1019,7 @@ class MobileBridgePlugin: Plugin {
   }
 
   private func startAppleMusicMonitoringOnMain() {
+    guard hasEnteredForeground else { return }
     guard MPMediaLibrary.authorizationStatus() == .authorized else { return }
     if !appleMusicObserversRegistered {
       appleMusicObserversRegistered = true

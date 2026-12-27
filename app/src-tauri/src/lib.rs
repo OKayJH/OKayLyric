@@ -2015,6 +2015,25 @@ async fn export_diagnostic_report(
 }
 
 #[tauri::command]
+async fn send_diagnostics(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    share: bool,
+) -> Result<usize, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let report = export_diagnostic_report(app.clone(), state).await?;
+        let sent = app.mobile_bridge().send_diagnostics(&report, share).await?;
+        Ok(if sent { report.len() } else { 0 })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app, state, share);
+        Err("当前设备请使用复制日志".into())
+    }
+}
+
+#[tauri::command]
 fn list_history(limit: usize, state: State<'_, Arc<AppState>>) -> Vec<HistoryItem> {
     state.store.list_history(limit.clamp(1, 200))
 }
@@ -2813,7 +2832,7 @@ pub fn run() {
                         snap.position_secs.unwrap_or(0.0)
                             + snap.rate * local_anchor_at.elapsed().as_secs_f64()
                     };
-                    let payload = compute_overlay_payload(
+                    let mut payload = compute_overlay_payload(
                         &snap,
                         pos.max(0.0),
                         show_trans,
@@ -2824,7 +2843,17 @@ pub fn run() {
                         live_on,
                     );
                     // 长间奏和暂停时内容可能完全相同，仍需让系统知道本次活动有效。
-                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= 8);
+                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= 6);
+                    // 跨句、暂停、换歌立即提交，仅合并同一句的进度变化。
+                    if live_on && last_sent.line_id == payload.line_id && last_sent.playing == payload.playing
+                        && last_live_refresh.is_some_and(|t| t.elapsed().as_millis() < 620)
+                    {
+                        payload.line_progress_pct = last_sent.line_progress_pct;
+                    }
+                    if live_on && (last_sent.line_id != payload.line_id || last_live_refresh.is_none()) {
+                        let lag = snap.lyrics.as_ref().and_then(|l| l.line_at(pos).map(|i| pos - l.synced[i].time));
+                        log::info!("[LIVE] line={} pos={pos:.2} lineAgeMs={:?}", payload.line_id, lag.map(|d| (d * 1000.) as i64));
+                    }
                     if payload != last_sent || refresh {
                         if app_ov
                             .mobile_bridge()
@@ -2978,6 +3007,7 @@ pub fn run() {
             set_live_activity,
             report_client_diag,
             export_diagnostic_report,
+            send_diagnostics,
             list_history,
             delete_history_item,
             clear_history,

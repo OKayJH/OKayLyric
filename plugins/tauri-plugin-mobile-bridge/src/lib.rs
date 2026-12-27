@@ -477,6 +477,15 @@ impl<R: Runtime> MobileBridge<R> {
         Ok(false)
     }
 
+    #[cfg(target_os = "ios")]
+    pub async fn send_diagnostics(&self, text: &str, share: bool) -> Result<bool, String> {
+        let result: serde_json::Value = self.handle
+            .run_mobile_plugin_async("sendDiagnostics", serde_json::json!({ "text": text, "share": share }))
+            .await
+            .map_err(|err| err.to_string())?;
+        result.get("sent").and_then(|v| v.as_bool()).ok_or_else(|| "日志操作未完成".into())
+    }
+
     /// 采集移动端原生窗口尺寸、安全区与音频会话实时诊断信息。
     #[cfg(mobile)]
     pub async fn collect_native_diagnostics(&self) -> Result<String, String> {

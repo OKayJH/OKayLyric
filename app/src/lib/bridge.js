@@ -328,10 +328,10 @@ const previewHarness = {
       { id: "mic-1", name: "桌面麦克风 (USB Audio)", kind: "microphone", isDefault: true, isBluetooth: false },
     ],
     toast: null,
-    appVersion: "0.4.5",
+    appVersion: "0.4.6",
     update: {
       stage: "idle",
-      currentVersion: "0.4.5",
+      currentVersion: "0.4.6",
       release: null,
       receivedBytes: 0,
       totalBytes: 0,
@@ -777,6 +777,20 @@ const previewHarness = {
     }
     if (cmd === "report_client_diag") {
       return null;
+    }
+    if (cmd === "send_diagnostics") {
+      const text = await this.invoke("export_diagnostic_report");
+      const data = new Blob([text], { type: "application/json" });
+      if (args.share) {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(data);
+        link.download = "OKayLyric.json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      } else if (!(await copyToClipboard(text))) {
+        throw "复制未完成，请使用导出日志";
+      }
+      return data.size;
     }
     if (cmd === "export_diagnostic_report") {
       return JSON.stringify(
