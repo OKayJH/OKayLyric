@@ -35,7 +35,7 @@ impl ShazamRecognizer {
             .expect("构建识曲 HTTP 客户端");
         Self {
             http,
-            endpoint: "https://amp.shazam.com/discovery/v5/zh/CN/android/-/tag".to_string(),
+            endpoint: "https://amp.shazam.com/discovery/v5/en/US/android/-/tag".to_string(),
         }
     }
 
@@ -147,6 +147,41 @@ fn is_plausible_match(offset: f64, timeskew: f64, freqskew: f64, sent_secs: f64)
     true
 }
 
+/// 播放器保留原文时，复用经录音编号核实的译名来跟随原播放位置。
+pub fn matches_localized_recording(track: &Track, artist: &str, title: &str) -> bool {
+    if track.provider != PROVIDER_ID { return false; }
+    let (a, t) = localized_recording(track.provider_track_id.as_deref(), artist.trim(), title.trim());
+    t != title.trim() && (a, t) == (track.artist.as_str(), track.title.as_str())
+}
+
+// 同一录音在不同语言下的元数据。编号、原艺名和原曲名都吻合才使用中文名，
+// 保留现场版、翻唱和其他录音各自的信息，不增加识曲请求。
+fn localized_recording<'a>(key: Option<&str>, artist: &'a str, title: &'a str) -> (&'a str, &'a str) {
+    match (key.unwrap_or_default(), artist, title) {
+        ("434294253", "G.E.M.", "Tik Tok") => ("邓紫棋", "倒数"),
+        ("46876930", "G.E.M.", "Where Did U Go") => ("邓紫棋", "Where Did U Go"),
+        ("40055044", "Jay Chou", "Adorable Lady") => ("周杰伦", "可爱女人"),
+        ("42134964", "Jay Chou", "All the Way North") => ("周杰伦", "一路向北 (Bonus Track)"),
+        ("45314171", "Jay Chou", "Blue and White Porcelain") => ("周杰伦", "青花瓷"),
+        ("40055053", "Jay Chou", "Counter-clockwise Clock") => ("周杰伦", "反方向的钟"),
+        ("45791999", "Jay Chou", "Listen to Mom") => ("周杰伦", "听妈妈的话"),
+        ("320354479", "Jay Chou", "Love Confession") => ("周杰伦", "告白气球"),
+        ("42134967", "Jay Chou", "Maple Leaf") => ("周杰伦", "枫"),
+        ("97541081", "Jay Chou", "Nocturne") => ("周杰伦", "夜曲"),
+        ("40055035", "Jay Chou", "Peninsula Ironbox") => ("周杰伦", "半岛铁盒"),
+        ("40550773", "Jay Chou", "Qi-Li-Xiang") => ("周杰伦", "七里香"),
+        ("47127355", "Jay Chou", "Rice Field") => ("周杰伦", "稻香"),
+        ("45215836", "Jay Chou", "Secret") => ("周杰伦", "不能说的秘密"),
+        ("40055063", "Jay Chou", "Silence") => ("周杰伦", "安静"),
+        ("40055056", "Jay Chou", "Simple Love") => ("周杰伦", "简单爱"),
+        ("40543720", "Jay Chou", "Step Aside") => ("周杰伦", "搁浅"),
+        ("40055024", "Jay Chou", "Sunny Day") => ("周杰伦", "晴天"),
+        ("45314176", "Jay Chou", "The Longest Movie") => ("周杰伦", "最长的电影"),
+        ("40390296", "Jay Chou", "Tornado") => ("周杰伦", "龙卷风"),
+        _ => (artist, title),
+    }
+}
+
 /// 将 Shazam 原始响应解析为统一识别结果：
 /// Shazam 返回的 `offset` 对应切片开头，换算至切片末尾 `offset + sent_secs * rate`。
 pub fn parse_shazam_response(
@@ -168,7 +203,7 @@ pub fn parse_shazam_response(
     })?;
     let offset = first.get("offset")?.as_f64()?;
     let t = v.get("track")?;
-    let title = t.get("title")?.as_str()?.trim().to_string();
+    let title = t.get("title")?.as_str()?.trim();
     if title.is_empty() {
         return None;
     }
@@ -176,8 +211,9 @@ pub fn parse_shazam_response(
         .get("subtitle")
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .trim()
-        .to_string();
+        .trim();
+    let key = t.get("key").and_then(Value::as_str);
+    let (artist, title) = localized_recording(key, artist, title);
 
     let read_meta = |name: &str| -> Option<String> {
         t.get("sections")?.as_array()?.iter().find_map(|section| {
@@ -216,8 +252,8 @@ pub fn parse_shazam_response(
 
     Some(RecognitionResult {
         track: Track {
-            title,
-            artist,
+            title: title.to_owned(),
+            artist: artist.to_owned(),
             album: read_meta("Album"),
             duration_secs: None,
             isrc: t.get("isrc").and_then(Value::as_str).map(str::to_string),
@@ -227,7 +263,7 @@ pub fn parse_shazam_response(
                 .and_then(Value::as_str)
                 .map(str::to_string),
             provider: PROVIDER_ID.to_string(),
-            provider_track_id: t.get("key").and_then(Value::as_str).map(str::to_string),
+            provider_track_id: key.map(str::to_string),
         },
         offset_secs: offset + sent_secs * rate,
         rate,
@@ -240,6 +276,31 @@ pub fn parse_shazam_response(
 mod tests {
     use super::*;
     use crate::signature_format::DecodedSignature;
+
+    #[test]
+    fn localizes_only_verified_shazam_recordings() {
+        let mut item = json!({
+            "matches": [{"id": "first", "offset": 21.3}, {"id":"second", "offset": 52.1}],
+            "track": {"key": "434294253", "title": "Tik Tok", "subtitle": "G.E.M."}
+        });
+        let parse = |v: &Value| parse_shazam_response(v, 2.7, 220).unwrap();
+        let hit = parse(&item);
+        assert_eq!(hit.track.title, "倒数");
+        assert_eq!(hit.track.artist, "邓紫棋");
+        assert_eq!(hit.track.provider_track_id.as_deref(), Some("434294253"));
+        assert_eq!(hit.alternatives.len(), 2);
+        assert!((hit.offset_secs - 24.).abs() < 1e-6);
+        item["track"]["title"] = json!("Tik Tok (Live)");
+        assert_eq!(parse(&item).track.title, "Tik Tok (Live)");
+        item["track"]["title"] = json!("Tik Tok");
+        item["track"]["subtitle"] = json!("Other");
+        assert_eq!(parse(&item).track.title, "Tik Tok");
+        item["track"]["subtitle"] = json!("G.E.M.");
+        item["track"]["key"] = json!("unknown");
+        assert_eq!(parse(&item).track.title, "Tik Tok");
+        item["track"] = json!({"key":"40055035", "title":"Peninsula Ironbox", "subtitle":"Jay Chou"});
+        assert_eq!(parse(&item).track.title, "半岛铁盒");
+    }
 
     #[test]
     fn parses_normal_and_slowed_shazam_matches() {

@@ -403,7 +403,9 @@ pub fn smtc_matches_track(info: &MediaSessionInfo, track: &Track) -> bool {
     let combined = normalize_basic(&format!("{} {}", info.artist, info.title));
     let target = normalize_basic(&track.title);
     let info_title = normalize_basic(&info.title);
-    !target.is_empty() && (combined.contains(&target) || (!info_title.is_empty() && target.contains(&info_title)))
+    !target.is_empty() && (combined.contains(&target)
+        || (!info_title.is_empty() && target.contains(&info_title))
+        || recognizer::shazam::matches_localized_recording(track, &info.artist, &info.title))
 }
 
 pub struct SyncEngine {
@@ -3510,6 +3512,22 @@ mod tests {
         e.on_recognition(short, at);
         assert_eq!(e.next_attempt, at + Duration::from_millis(1200));
         assert!(e.snapshot(at).position_secs.unwrap() < 31.);
+    }
+
+    #[tokio::test]
+    async fn localized_track_keeps_the_matching_player_timeline() {
+        let (mut e, at) = rolling_mic(30.).await;
+        let track = &mut e.current.as_mut().unwrap().track;
+        track.provider = "shazam".into();
+        track.provider_track_id = Some("40055024".into());
+        let mut info = MediaSessionInfo {
+            title: "Sunny Day".into(), artist: "Jay Chou".into(), album: None,
+            app_id: String::new(), duration_secs: None, position_secs: Some(30.),
+            playing: Some(true), sampled_at: at,
+        };
+        assert!(smtc_matches_track(&info, track));
+        info.artist = "Other".into();
+        assert!(!smtc_matches_track(&info, track));
     }
 
     #[tokio::test]
