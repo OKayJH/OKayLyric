@@ -293,8 +293,17 @@ struct ActiveTrack {
     timbre: crate::vad::TimbreChange,
     last_timbre_check: Option<(Instant, bool)>,
     transition_at: Option<Instant>,
+    /// 首次核查延长取样时，原定下一次检查仍按短片段的时间安排。
+    next_regular: Option<Instant>,
     /// 本曲是否已触发过后台外语译文补全，防止部分译文场景反复派发请求。
     translation_requested: bool,
+}
+
+fn needs_edition_check(track: &Track) -> bool {
+    track.netease_id().is_some()
+        && (track.title.contains(['(', '（', '[', '【', '-']) || track.title.contains("现场"))
+        && lyrics_provider::extract_version_tags(&track.title).iter()
+            .any(|tag| matches!(*tag, "live" | "现场" | "remix"))
 }
 
 fn matching_recording(a: &Track, b: &Track) -> bool {
@@ -979,7 +988,7 @@ impl SyncEngine {
         // 相对骤降仅用于已锁定曲目后的停播与换歌间隙检测；首识阶段仅看绝对活跃度，避免乐句强弱起伏打断缓冲积累
         let quiet = !reading.is_active || (is_mic && in_track && reading.dip);
         let netease_timing = self.netease_enabled && self.current.as_ref()
-            .is_some_and(|c| c.track.netease_id().is_some());
+            .is_some_and(|c| c.track.provider == "netease");
         // 连续的音色变化可提前已有的周期检查，既不额外并发，也不据此直接换歌。
         let follows_player = is_mic && in_track && self.smtc.is_some() && self.smtc_holds_timeline();
         if let Some(cur) = self.current.as_mut().filter(|_| is_mic && in_track) {
@@ -1265,6 +1274,7 @@ impl SyncEngine {
                         cur.pending_seek = cur.pending_seek.filter(|ps| (t - ps.anchor_t).abs() <= 12.);
                         cur.pending_seek
                     });
+                    let mut keep_regular = None;
                     let (should_check, clip_len, min_fresh, avail_fresh, urgent) = if let Some(ps) =
                         pending.filter(|_| self.confirm_requested)
                     {
@@ -1367,7 +1377,11 @@ impl SyncEngine {
                         // 仅有相对音量下降时保留首轮长片段，绝对静音后仍快速切歌。
                         let volume_only = needs_verify && is_mic && self.pending_switch.is_none()
                             && self.current.as_ref().is_some_and(|c| c.transition_at != Some(self.fresh_from));
-                        let min_needed = if volume_only { resync_clip_secs } else {
+                        let min_needed = if volume_only {
+                            let interval = self.cfg.resync_interval_secs.min(5.5);
+                            keep_regular = Some(self.fresh_from + Duration::from_secs_f64(first_clip_secs + interval));
+                            resync_clip_secs
+                        } else {
                             first_clip_secs.min(quick_confirm_clip_secs)
                         };
                         let target_len = fresh.min(self.cfg.max_clip_secs).max(min_needed);
@@ -1424,7 +1438,9 @@ impl SyncEngine {
                             self.cfg.resync_interval_secs
                         };
                         (
-                            since_last >= interval,
+                            since_last >= interval || (is_mic && !follows_player
+                                && since_last >= self.cfg.min_check_spacing_secs
+                                && self.current.as_ref().and_then(|c| c.next_regular).is_some_and(|at| now >= at)),
                             resync_clip_secs,
                             resync_clip_secs,
                             fresh,
@@ -1436,6 +1452,9 @@ impl SyncEngine {
                         && avail_fresh >= min_fresh
                         && self.spawn_recognition(RecPurpose::Resync, clip_len, now, false, urgent)
                     {
+                        if let Some(cur) = self.current.as_mut() {
+                            cur.next_regular = keep_regular;
+                        }
                         self.confirm_requested = false;
                         self.state = EngineState::Resyncing;
                     }
@@ -1498,6 +1517,7 @@ impl SyncEngine {
     fn desired_route(&self, purpose: RecPurpose, quiet_probe: bool) -> Route {
         if !self.netease_enabled { return Route::Primary; }
         if let Some(p) = self.pending_switch.as_ref().filter(|p| p.disputed) {
+            if needs_edition_check(&p.track) { return Route::Both; }
             return if p.track.provider == "netease" { Route::Netease } else { Route::Primary };
         }
         if purpose == RecPurpose::Initial { return Route::Both; }
@@ -1670,6 +1690,7 @@ impl SyncEngine {
             timbre: Default::default(),
             last_timbre_check: None,
             transition_at: None,
+            next_regular: None,
             translation_requested: false,
         });
         self.content_rev += 1;
@@ -1795,10 +1816,18 @@ impl SyncEngine {
                 });
                 let disputed = outcome.disputed || self.pending_switch.as_ref()
                     .is_some_and(|p| p.disputed && matching_recording(&p.track, &rec.track));
-                let verify_speed = !same_song && (suspicious || verifying_variant)
+                // 现场及混音录音可能与原版共享一段伴奏。单次命中先等全新音频，
+                // 复核时仍让主来源参与，以保留原版的曲目信息。
+                let verify_edition = !same_song
+                    && (self.source.is_microphone() || self.mode == CaptureMode::Microphone)
+                    && needs_edition_check(&rec.track);
+                let verify_recording = !same_song && (suspicious || verifying_variant || verify_edition)
                     && !self.smtc.as_ref().is_some_and(|h| smtc_matches_track(h, &rec.track));
-                if (disputed || verify_speed) && !confirmed {
+                if (disputed || verify_recording) && !confirmed {
                     log::info!("[REC] 等待独立片段复核 disputed={disputed} rate={:.3}", rec.rate);
+                    if let Some(cur) = self.current.as_mut() {
+                        cur.pending_seek = None;
+                    }
                     self.pending_switch = Some(PendingSwitch {
                         disputed,
                         track: rec.track,
@@ -3528,6 +3557,71 @@ mod tests {
         assert!(smtc_matches_track(&info, track));
         info.artist = "Other".into();
         assert!(!smtc_matches_track(&info, track));
+    }
+
+    #[tokio::test]
+    async fn extended_first_check_preserves_the_next_regular_check() {
+        let (mut e, at) = rolling_mic(30.).await;
+        e.current.as_mut().unwrap().needs_initial_verify = true;
+        e.fresh_from = at;
+        e.switch_hint = true;
+        e.confirm_requested = true;
+        e.tick(at + Duration::from_secs(3));
+        assert!(!e.in_flight);
+        let sent = at + Duration::from_millis(4500);
+        e.tick(sent);
+        assert!(e.in_flight);
+        let mut initial = e.rec_rx.recv().await.unwrap();
+        initial.clip_end = sent;
+        initial.result.as_mut().unwrap().as_mut().unwrap().offset_secs = 34.5;
+        e.on_recognition(initial, sent);
+        e.tick(at + Duration::from_secs(8));
+        assert!(!e.in_flight);
+        e.tick(at + Duration::from_millis(8150));
+        assert!(e.in_flight);
+        assert!(e.current.unwrap().next_regular.is_none());
+    }
+
+    #[tokio::test]
+    async fn mic_unconfirmed_live_edition_keeps_both_sources_available() {
+        for (original, disputed) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut e = mic_engine();
+            e.netease_enabled = true;
+            let start = Instant::now();
+            e.tick(start);
+            let at = start + Duration::from_secs(10);
+            e.tick(at);
+            let mut first = e.rec_rx.recv().await.unwrap();
+            first.clip_end = at;
+            first.disputed = disputed;
+            let hit = first.result.as_mut().unwrap().as_mut().unwrap();
+            hit.track.title = "倒数 (Live)".into();
+            hit.track.artist = "G.E.M.邓紫棋".into();
+            hit.track.provider = "netease".into();
+            hit.track.provider_track_id = Some("1313107594".into());
+            hit.offset_secs = 14.39;
+            let mut next = hit.clone();
+            e.on_recognition(first, at);
+            assert!(e.current.is_none());
+            assert_eq!(e.desired_route(RecPurpose::Initial, false), Route::Both);
+            let later = at + Duration::from_secs(3);
+            e.source = fresh_mic_segment(later);
+            e.tick(later);
+            assert!(e.in_flight);
+            let mut second = e.rec_rx.recv().await.unwrap();
+            next.offset_secs += 3.;
+            if original {
+                next.track.title = "倒数".into();
+                next.track.artist = "邓紫棋".into();
+                next.track.provider = "shazam".into();
+                next.track.provider_track_id = Some("434294253".into());
+                next.offset_secs = 7.655;
+            }
+            let title = next.track.title.clone();
+            second.result = Ok(Some(next));
+            e.on_recognition(second, later);
+            assert_eq!(e.current.unwrap().track.title, title);
+        }
     }
 
     #[tokio::test]
