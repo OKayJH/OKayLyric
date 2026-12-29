@@ -219,6 +219,7 @@ pub(crate) struct TimbreChange {
     next: usize,
     rise: u8,
     pub(crate) strong_cut: bool,
+    pub(crate) contrast: bool,
 }
 
 impl TimbreChange {
@@ -235,6 +236,10 @@ impl TimbreChange {
         let changed = self.frames > 24 && self.history.iter().any(|&(old, act)| {
             old > 0. && rms > old * 2.2 && activity - act > 0.10
         });
+        let (old, act) = self.history[self.next];
+        self.contrast = self.frames > 24 && old > 0.
+            && ((activity - act).abs() > 0.075
+                || (rms.max(old) > rms.min(old) * 1.6 && (activity - act).abs() > 0.03));
         self.history[self.next] = (rms, activity);
         self.next = (self.next + 1) % self.history.len();
         if changed {

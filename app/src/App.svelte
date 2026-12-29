@@ -515,6 +515,7 @@
         {theme}
         transparent={pureTransparent}
         mobile={isMobile}
+        level={isMobile && !ui.playbackPaused ? ui.level : 0}
         songKey={JSON.stringify([ui.track.artist, ui.track.title, ui.track.providerTrackId])}
       />
     {:else if hasTrack && ui?.lyricsLoading}

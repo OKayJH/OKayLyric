@@ -178,6 +178,18 @@ impl LocalStore {
         }
     }
 
+    // 逐行歌词继续立即显示，超过一天才在后台尝试更新一次。
+    pub(crate) fn claim_timing_refresh(&self, query: &TrackQuery, id: Option<u64>) -> bool {
+        let key = Self::recording_key(query, id);
+        let now = unix_now();
+        self.conn.lock().ok().is_some_and(|conn| {
+            conn.execute(
+                "UPDATE lyrics_cache SET saved_at = ?1 WHERE track_key = ?2 AND saved_at < ?3 AND lyrics_json IS NOT NULL",
+                params![now, key, now - 86400],
+            ).is_ok_and(|count| count == 1)
+        })
+    }
+
     pub fn put_lyrics(&self, query: &TrackQuery, lyrics: Option<&Lyrics>) {
         self.put_recording(query, None, lyrics)
     }
@@ -346,6 +358,20 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
+
+    #[test]
+    fn cached_timing_refresh_is_throttled_per_recording() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let q = TrackQuery { title: "清晨".into(), artist: "演唱者".into(), album: None, duration_secs: None };
+        let lyrics = Lyrics { synced: parse_lrc("[00:02.00]海风"), ..Default::default() };
+        store.put_recording(&q, Some(88), Some(&lyrics));
+        assert!(!store.claim_timing_refresh(&q, Some(88)));
+        store.conn.lock().unwrap().execute("UPDATE lyrics_cache SET saved_at = 1", []).unwrap();
+        assert!(!store.claim_timing_refresh(&q, Some(99)));
+        assert!(store.claim_timing_refresh(&q, Some(88)));
+        assert!(!store.claim_timing_refresh(&q, Some(88)));
+        assert!(matches!(store.get_recording(&q, Some(88)), CacheLookup::Hit(_)));
+    }
 
     #[test]
     fn retries_when_only_plain_lyrics_were_cached() {

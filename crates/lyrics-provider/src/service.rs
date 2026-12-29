@@ -212,6 +212,37 @@ impl MultiSourceLyricsService {
         Some(updated)
     }
 
+    /// 已经上屏的逐行歌词可在后台补齐时间，录音编号及原文保持不变。
+    pub async fn refresh_word_times(
+        &self, query: &TrackQuery, lyrics: &Lyrics, song_id: Option<u64>,
+    ) -> Option<Lyrics> {
+        let store = self.store.as_ref()?;
+        if !self.is_chinese_source_enabled() || lyrics.has_word_timing || !lyrics.is_synced()
+            || !store.claim_timing_refresh(query, song_id)
+        {
+            return None;
+        }
+        let fetch = async {
+            if let Some(id) = song_id {
+                self.netease.fetch_by_song_id(id, query.duration_secs).await
+            } else {
+                self.netease.fetch(query).await
+            }
+        };
+        let mut donor = tokio::time::timeout(self.per_source_timeout, fetch).await.ok()?.ok()??;
+        if !self.is_chinese_source_enabled() { return None; }
+        normalize_lyrics_to_simplified(&mut donor);
+        let CacheLookup::Hit(mut current) = store.get_recording(query, song_id) else { return None };
+        if current.synced.len() != lyrics.synced.len()
+            || current.synced.iter().zip(&lyrics.synced).any(|(a,b)| a.time != b.time || a.text != b.text)
+            || fill_word_times(&mut current, &donor) == 0
+        {
+            return None;
+        }
+        store.put_recording(query, song_id, Some(&current));
+        Some(current)
+    }
+
     /// 声纹提供的录音编号优先于同名版本的搜索缓存，失败后仍允许其他来源提供同步歌词。
     pub async fn lookup_recording(
         &self, query: &TrackQuery, song_id: Option<u64>,
@@ -230,6 +261,11 @@ impl MultiSourceLyricsService {
                 propagate_repeated_line_translations(&mut lyrics.synced);
                 normalize_lyrics_to_simplified(&mut lyrics);
                 lyrics.recompute_flags();
+                if !lyrics.has_word_timing {
+                    if let Some(CacheLookup::Hit(cached)) = self.store.as_ref().map(|s| s.get_lyrics(query)) {
+                        fill_word_times(&mut lyrics, &cached);
+                    }
+                }
                 log::info!("[LYR] 网易云按录音编号取词，同步行={}", lyrics.synced.len());
                 if let Some(store) = &self.store {
                     store.put_recording(query, Some(id), Some(&lyrics));
@@ -333,7 +369,7 @@ impl MultiSourceLyricsService {
             .map(|l| (&l.source, l.synced.len(), l.has_word_timing)).collect::<Vec<_>>());
         let donors: Vec<Lyrics> = candidates
             .iter()
-            .filter(|c| c.has_translation && c.is_synced())
+            .filter(|c| (c.has_translation || c.has_word_timing) && c.is_synced())
             .cloned()
             .collect();
 
@@ -347,7 +383,10 @@ impl MultiSourceLyricsService {
             if lyrics.is_synced() {
                 for donor in &donors {
                     if donor.source != lyrics.source {
-                        merge_translations_from_donor(&mut lyrics.synced, &donor.synced);
+                        if donor.has_translation {
+                            merge_translations_from_donor(&mut lyrics.synced, &donor.synced);
+                        }
+                        fill_word_times(&mut lyrics, donor);
                     }
                 }
                 propagate_repeated_line_translations(&mut lyrics.synced);
@@ -372,6 +411,53 @@ impl MultiSourceLyricsService {
     }
 }
 
+// 只借用文字、句首和前后顺序相符的时间，不用其他版本替换原词。
+pub(crate) fn fill_word_times(target: &mut Lyrics, donor: &Lyrics) -> usize {
+    if !donor.has_word_timing || target.synced.len() < 3
+        || target.duration_secs.zip(donor.duration_secs).is_some_and(|(a,b)| (a-b).abs() > 1.)
+    {
+        return 0;
+    }
+    let mut matches = Vec::new();
+    let mut index = 0;
+    for (i, line) in target.synced.iter().enumerate() {
+        if line.text.trim().is_empty() { continue; }
+        while index < donor.synced.len() && donor.synced[index].time < line.time - 0.24 {
+            index += 1;
+        }
+        let Some(other) = donor.synced.get(index) else { break };
+        if (other.time - line.time).abs() <= 0.24 && other.text.trim() == line.text.trim() {
+            matches.push((i, index));
+            index += 1;
+        }
+    }
+    if matches.len() < 3 || matches.len() * 2 < target.synced.len() { return 0; }
+    let mut count = 0;
+    for (i, j) in matches {
+        let src = &donor.synced[j];
+        let next = target.synced.get(i + 1).map_or(f64::INFINITY, |l| l.time);
+        let line = &mut target.synced[i];
+        let delta = line.time - src.time;
+        let end = line.end_time.unwrap_or(next).min(next);
+        if !line.words.is_empty() || src.words.len() < 2
+            || src.words.iter().any(|w| !w.start.is_finite() || !w.end.is_finite()
+                || w.end <= w.start || w.start < src.time || w.end + delta > end + 0.05)
+            || src.words.windows(2).any(|pair| pair[1].start < pair[0].start)
+            || src.words.iter().map(|w| w.text.as_str()).collect::<String>().trim() != line.text.trim()
+        {
+            continue;
+        }
+        line.words.clone_from(&src.words);
+        for word in &mut line.words {
+            word.start += delta;
+            word.end += delta;
+        }
+        count += 1;
+    }
+    if count > 0 { target.recompute_flags(); }
+    count
+}
+
 fn contains_cjk(text: &str) -> bool {
     text.chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3040}'..='\u{30FF}').contains(&c))
@@ -385,7 +471,8 @@ fn score_lyrics(query: &TrackQuery, lyrics: &Lyrics) -> f64 {
         score += 20.0;
     }
     if lyrics.has_word_timing {
-        score += 25.0;
+        let timed = lyrics.synced.iter().filter(|l| l.words.len() >= 2).count();
+        score += 25.0 * timed as f64 / lyrics.synced.len().max(1) as f64;
     }
     if lyrics.has_translation {
         score += 18.0;
@@ -418,6 +505,27 @@ mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
     use async_trait::async_trait;
+
+    #[test]
+    fn fills_only_matching_recording_and_preserves_existing_words() {
+        let mut original = Lyrics {
+            synced: parse_lrc("[00:01.10]清晨\n[00:04.00]海边\n[00:07.00]回家\n[00:10.00]远方"),
+            ..Default::default()
+        };
+        let mut donor = Lyrics {
+            synced: crate::parse_yrc("[1000,2000](1000,800,0)清(1800,1200,0)晨\n[4000,2000](4000,800,0)海(4800,1200,0)边\n[7000,2000](7000,800,0)回(7800,1200,0)家\n[10000,2000](10000,800,0)大(10800,1200,0)海"),
+            ..Default::default()
+        };
+        donor.recompute_flags();
+        let mut live = original.clone();
+        live.synced[0].time = 0.;
+        assert_eq!(fill_word_times(&mut live, &donor), 0);
+        assert_eq!(fill_word_times(&mut original, &donor), 3);
+        assert_eq!(original.synced[0].words[0].start, 1.1);
+        assert!(original.synced[3].words.is_empty());
+        assert!(original.has_word_timing);
+        assert_eq!(fill_word_times(&mut original, &donor), 0);
+    }
 
     struct StubProvider {
         id: &'static str,

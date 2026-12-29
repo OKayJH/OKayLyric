@@ -119,9 +119,12 @@ impl NeteaseProvider {
             ));
         }
 
-        let parsed: NeteaseSearchResponse = resp
-            .json()
-            .await
+        let body: serde_json::Value = resp.json().await
+            .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
+        if matches!(body.get("code").and_then(|n| n.as_u64()), Some(405 | 429)) {
+            return Err(LyricsError::RateLimited(PROVIDER_ID.into()));
+        }
+        let parsed: NeteaseSearchResponse = serde_json::from_value(body)
             .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
         Ok(parsed.result.map(|r| r.songs).unwrap_or_default())
     }
@@ -329,12 +332,18 @@ impl LyricsProvider for NeteaseProvider {
     }
 
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
-        let mut songs = self.search_songs(query).await?;
+        let started = std::time::Instant::now();
         let mut lookup = query.clone();
-        if rank_netease_songs(query, &songs).is_empty() && songs.iter().any(|song| {
-            title_matches(&query.title, &song.name)
-                && song.artists.iter().any(|a| is_cross_script_artist_pair(&query.artist, &a.name))
-        }) {
+        if !crate::zh::contains_japanese_kana(&lookup.title) {
+            lookup.title = crate::to_simplified_chinese(&lookup.title);
+        }
+        let mut songs = self.search_songs(&lookup).await?;
+        if rank_netease_songs(&lookup, &songs).is_empty() && (
+            (songs.is_empty() && query.artist.is_ascii()) || songs.iter().any(|song| {
+                title_matches(&lookup.title, &song.name)
+                    && song.artists.iter().any(|a| is_cross_script_artist_pair(&query.artist, &a.name))
+            })
+        ) {
             let primary = query.artist.split([',', '&', '/', ';', '、']).next().unwrap_or("").trim();
             if let Some(name) = self.lookup_artist(primary).await? {
                 lookup.artist = name;
@@ -348,10 +357,28 @@ impl LyricsProvider for NeteaseProvider {
         log::info!("[LYR] 网易云 搜索={} 匹配={}", songs.len(), ranked.len());
         let mut failure = None;
         let mut fallback_instrumental: Option<Lyrics> = None;
+        let mut synced: Option<Lyrics> = None;
+        let mut first_tags = Vec::new();
 
         // 依次尝试前 3 个高匹配候选，避免首条无歌词或版权空壳直接放弃
         for best in ranked.into_iter().take(3) {
             let cand_dur = (best.duration > 0).then_some(best.duration as f64 / 1000.0);
+            if let Some(first) = synced.as_mut() {
+                // 仅再查一个时长相近且版本标记相同的录音，保留首选版本的原文和翻译。
+                if started.elapsed() > Duration::from_secs(4) { break; }
+                if !cand_dur.zip(first.duration_secs).is_some_and(|(a,b)| (a-b).abs() <= 1.)
+                    || first_tags != crate::extract_version_tags(&lookup.title)
+                    || first_tags != crate::extract_version_tags(&best.name)
+                {
+                    continue;
+                }
+                if let Ok(Ok(Some(extra))) = tokio::time::timeout(
+                    Duration::from_millis(300), self.fetch_by_song_id(best.id, cand_dur),
+                ).await {
+                    crate::service::fill_word_times(first, &extra);
+                }
+                break;
+            }
             let lyric_resp = match self.fetch_lyric_by_id(best.id).await {
                 Ok(response) => response,
                 Err(e) => {
@@ -377,10 +404,13 @@ impl LyricsProvider for NeteaseProvider {
 
             let lyrics = parse_recording(lyric_resp, cand_dur);
             if lyrics.is_synced() {
-                return Ok(Some(lyrics));
+                if lyrics.has_word_timing { return Ok(Some(lyrics)); }
+                first_tags = crate::extract_version_tags(&best.name);
+                synced = Some(lyrics);
             }
         }
 
+        if synced.is_some() { return Ok(synced); }
         if let Some(e) = failure {
             return Err(e);
         }

@@ -2843,7 +2843,9 @@ pub fn run() {
                         live_on,
                     );
                     // 长间奏和暂停时内容可能完全相同，仍需让系统知道本次活动有效。
-                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= 6);
+                    // 暂停时只保留活动续期，距离系统过期仍留五秒余量。
+                    let refresh_interval = if payload.playing { 6 } else { 9 };
+                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= refresh_interval);
                     // 跨句、暂停、换歌立即提交，仅合并同一句的进度变化。
                     if live_on && last_sent.line_id == payload.line_id && last_sent.playing == payload.playing
                         && last_live_refresh.is_some_and(|t| t.elapsed().as_millis() < 620)

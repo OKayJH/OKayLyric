@@ -130,6 +130,18 @@ impl Dispatcher {
         clip: &AudioClip,
         pinned: Option<(u64, f64)>,
     ) -> (Reply, bool) {
+        self.recognize_with_candidate(route, clip, pinned, &mut None).await
+    }
+
+    /// 仅传出同一音频上已返回且位置吻合的第二个结果，取词前另行核对版本和歌手。
+    pub async fn recognize_with_candidate(
+        &self,
+        route: Route,
+        clip: &AudioClip,
+        pinned: Option<(u64, f64)>,
+        candidate: &mut Option<crate::Track>,
+    ) -> (Reply, bool) {
+        *candidate = None;
         if route != Route::Both {
             return (self.request(route == Route::Netease, clip).await, false);
         }
@@ -152,12 +164,22 @@ impl Dispatcher {
                 }
             },
             b = &mut other => {
-                let Ok(Some(candidate)) = &b else {
+                let Ok(Some(second)) = &b else {
                     return choose(primary.await, b, pinned);
                 };
-                let verify = cover_candidate(candidate);
+                let verify = cover_candidate(second);
                 match tokio::time::timeout(Duration::from_millis(600), primary).await {
-                    Ok(a) => choose(a, b, pinned),
+                    Ok(a) => {
+                        if let Ok(Some(first)) = &a {
+                            if !verify && !suspect(first) && (first.rate - 1.).abs() < 0.015
+                                && (first.offset_secs - second.offset_secs).abs() <= 0.12
+                                && first.alternatives.iter().all(|alt| (alt.offset_secs - first.offset_secs).abs() < 0.4)
+                            {
+                                *candidate = Some(second.track.clone());
+                            }
+                        }
+                        choose(a, b, pinned)
+                    },
                     Err(_) => (b, verify),
                 }
             }

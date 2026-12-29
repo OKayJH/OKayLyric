@@ -1,4 +1,5 @@
 <script>
+  import { estimateWords, phraseFollower } from "./lib/lyricTiming.js";
   // Cadence 风格同步歌词组件：支持多行/双行/单行布局、40% 锚点平滑滚动、
   // 邻近句柔和淡出微模糊、逐字卡拉 OK 扫色与双语翻译同步展示。
   let {
@@ -10,6 +11,7 @@
     theme = "frost-light",
     transparent = false,
     mobile = false,
+    level = 0,
     songKey = "",
   } = $props();
 
@@ -34,25 +36,16 @@
     return lo - 1;
   });
 
-  // 逐字时间优先。普通逐行歌词按字形分配句内时长，换行后依然从上一行接着唱。
-  const segmenter = typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+  const follow = phraseFollower();
+  const active = $derived(lines[index]);
+  const estimate = $derived(mobile && active && !active.words?.length);
   const activeWords = $derived.by(() => {
-    const line = lines[index];
-    if (!line?.text.trim()) return [];
-    if (line.words?.length) return line.words;
-    if (!mobile) return [];
-    const chars = segmenter
-      ? Array.from(segmenter.segment(line.text), (item) => item.segment) : Array.from(line.text);
-    const next = lines[index + 1]?.time ?? Infinity;
-    const end = Math.min(line.endTime ?? next, next);
-    const span = end - line.time;
-    const duration = !Number.isFinite(span) || span <= 0 ? 5 : span > 10 ? 6 : span;
-    const step = duration / chars.length;
-    return chars.map((text, i) => ({
-      text, start: line.time + step * i, end: line.time + step * (i + 1),
-    }));
+    if (!active?.text.trim()) return [];
+    if (!estimate) return active.words ?? [];
+    return estimateWords(active, lines[index + 1]?.time);
   });
+  const fillPosition = $derived(estimate && activeWords.length
+    ? follow(songKey + ":" + active.time, activeWords, pos, level) : pos);
 
   const isBlank = (i) => !lines[i] || lines[i].text.trim() === "";
 
@@ -95,10 +88,9 @@
   const anchorKey = $derived(gap && !gap.inline ? `g${gap.at}` : `l${Math.max(index, 0)}`);
 
   function wordFillPct(word) {
-    if (pos >= word.end) return 100;
-    if (pos <= word.start) return 0;
-    const span = Math.max(0.03, word.end - word.start);
-    return Math.min(100, Math.max(0, ((pos - word.start) / span) * 100));
+    if (fillPosition >= word.end) return 100;
+    if (fillPosition <= word.start) return 0;
+    return 100 * (fillPosition - word.start) / (word.end - word.start);
   }
 
   function measure() {
