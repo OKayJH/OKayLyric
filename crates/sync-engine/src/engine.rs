@@ -1842,7 +1842,8 @@ impl SyncEngine {
             None
         };
         if clip.is_microphone {
-            let active = clip.samples.chunks_exact(1600).filter(|s| audio_capture::rms(s) >= self.cfg.mic_silence_rms).count();
+            let active = clip.samples.as_chunks::<1600>().0.iter()
+                .filter(|s| audio_capture::rms(&s[..]) >= self.cfg.mic_silence_rms).count();
             log::info!("[REC] 有效片段约{:.1}s 请求={secs:.2}s 采集延迟={}ms 近期轮数={}",
                 active as f32 * 0.1, now.saturating_duration_since(clip.end).as_millis(), self.recent_rec_at.len());
         }
