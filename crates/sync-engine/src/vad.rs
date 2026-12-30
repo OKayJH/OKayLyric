@@ -9,11 +9,47 @@ pub struct VadDetector {
     slow_ready: bool,
     in_dip: bool,
     consecutive_active: u32,
+    quiet_music: QuietMusic,
 }
 
 impl Default for VadDetector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 低电平时观察约两秒内的起伏。只把多次同时出现的频谱和响度变化当作弱音乐。
+#[derive(Default, Clone, Debug)]
+struct QuietMusic {
+    samples: [(f32, f32); 20],
+    tick: usize,
+    filled: usize,
+    active: bool,
+}
+
+impl QuietMusic {
+    fn observe(&mut self, rms: f32, activity: f32, floor: f32) {
+        self.tick = (self.tick + 1) % (self.samples.len() * 3);
+        if !self.tick.is_multiple_of(3) { return; }
+        self.samples[self.tick / 3] = (rms, activity);
+        self.filled = (self.filled + 1).min(self.samples.len());
+        let mut usable = 0;
+        let mut edges = 0;
+        let mut changes = 0;
+        let mut last = self.samples[self.tick / 3];
+        for i in 1..self.filled {
+            let (level, act) = self.samples[(self.tick / 3 + self.samples.len() - i) % self.samples.len()];
+            if level >= floor * 0.34 && act > 0.025 {
+                usable += 1;
+                if last.0 >= floor * 0.34 {
+                    if last.0.max(level) > last.0.min(level) * 1.16 { edges += 1; }
+                    if (last.1 - act).abs() > 0.024 { changes += 1; }
+                }
+            }
+            last = (level, act);
+        }
+        self.active = (usable >= 12 && edges >= 2 && changes >= 2)
+            || (self.active && usable >= 10 && edges >= 1 && changes >= 1);
     }
 }
 
@@ -39,10 +75,38 @@ impl VadDetector {
             slow_ready: false,
             in_dip: false,
             consecutive_active: 0,
+            quiet_music: QuietMusic::default(),
         }
     }
 
+    pub(crate) fn music_motion(&self) -> bool { self.quiet_music.active }
+
+    // 弱段复核还考虑两秒内较慢的音色变化，首识维持原来的短时判断。
+    pub(crate) fn sustained_motion(&self) -> bool {
+        let q = &self.quiet_music;
+        if q.active { return true; }
+        if q.filled < q.samples.len() { return false; }
+        let mut low = 1.0f32;
+        let mut high = 0.0f32;
+        let mut changes = 0;
+        for i in 1..q.samples.len() {
+            let idx = (q.tick / 3 + i) % q.samples.len();
+            let (a, activity) = q.samples[idx];
+            let b = q.samples[(idx + 1) % q.samples.len()].0;
+            low = low.min(activity);
+            high = high.max(activity);
+            if a.max(b) > a.min(b) * 1.25 { changes += 1; }
+        }
+        changes >= 3 && high - low >= 0.035
+    }
+
+    pub(crate) fn mic_threshold(&mut self, rms: f32, activity: f32, floor: f32) -> f32 {
+        self.quiet_music.observe(rms, activity, floor);
+        if self.quiet_music.active && activity > 0.025 { floor * 0.34 } else { floor }
+    }
+
     pub fn reset(&mut self) {
+        self.quiet_music = QuietMusic::default();
         self.ema_rms = 0.0;
         self.baseline_ready = false;
         self.slow_rms = 0.0;

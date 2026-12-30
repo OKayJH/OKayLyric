@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::lrc::{merge_translation, parse_lrc, parse_yrc, Lyrics};
 use crate::normalize::{
     artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
-    version_compatible,
+    recording_compatible,
 };
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
@@ -190,6 +190,7 @@ pub fn rank_netease_songs<'a>(
     query: &TrackQuery,
     songs: &'a [NeteaseSong],
 ) -> Vec<&'a NeteaseSong> {
+    let language = crate::normalize::language(&query.title, query.album.as_deref());
     let target_title = normalize_text(&query.title);
     let mut scored: Vec<(&NeteaseSong, f64)> = Vec::new();
 
@@ -208,10 +209,11 @@ pub fn rank_netease_songs<'a>(
             .join(", ");
         let cand_dur = (song.duration > 0).then_some(song.duration as f64 / 1000.0);
 
-        if !version_compatible(&query.title, query.duration_secs, &song.name, cand_dur) {
+        if !recording_compatible(query, &song.name, song.album.as_ref().map(|a| a.name.as_str()), cand_dur) {
             continue;
         }
 
+        let candidate_language = crate::normalize::language(&song.name, song.album.as_ref().map(|a| a.name.as_str()));
         let artist_ok = artists_overlap(&query.artist, &cand_artists);
         let cross_script = is_cross_script_artist_pair(&query.artist, &cand_artists);
         let dur_diff = match (query.duration_secs, cand_dur) {
@@ -249,6 +251,7 @@ pub fn rank_netease_songs<'a>(
                 score -= diff * 6.0;
             }
         }
+        if language.is_some() && language == candidate_language { score += 20.; }
         if let (Some(qa), Some(ca)) = (&query.album, song.album.as_ref().map(|a| &a.name)) {
             if normalize_text(qa) == normalize_text(ca) {
                 score += 12.0;

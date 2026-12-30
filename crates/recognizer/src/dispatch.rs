@@ -189,9 +189,8 @@ impl Dispatcher {
 
 fn cover_candidate(h: &RecognitionResult) -> bool {
     let name = h.track.title.to_ascii_lowercase();
-    ["(cover", "（cover", "翻唱"]
-        .iter()
-        .any(|s| name.contains(s))
+    ["(cover", "（cover", "翻唱", "cover】", "cover]", "cover）", "cover)"]
+        .iter().any(|s| name.contains(s))
 }
 
 fn suspect(h: &RecognitionResult) -> bool {
@@ -201,11 +200,18 @@ fn suspect(h: &RecognitionResult) -> bool {
 fn choose(a: Reply, b: Reply, pinned: Option<(u64, f64)>) -> (Reply, bool) {
     match (&a, &b) {
         (Ok(Some(x)), Ok(Some(y))) => {
-            let conflict = normalize_basic(&x.track.title) != normalize_basic(&y.track.title)
-                || normalize_basic(&x.track.artist) != normalize_basic(&y.track.artist)
-                || (x.offset_secs - y.offset_secs).abs() > 4.;
             // 两个来源均已返回时才比较，正常的首识和单路复核没有额外等待。
-            if conflict && !suspect(x)
+            let same_title = normalize_basic(&x.track.title) == normalize_basic(&y.track.title);
+            let same_artist = normalize_basic(&x.track.artist) == normalize_basic(&y.track.artist);
+            let conflict = !same_title || !same_artist || (x.offset_secs - y.offset_secs).abs() > 4.;
+            let cjk = |s: &str| s.chars().any(|c| ('一'..='鿿').contains(&c));
+            let conflict_artist = same_title && !same_artist && cjk(&x.track.artist) == cjk(&y.track.artist);
+            let variant = |s: &str| {
+                let name = s.to_ascii_lowercase();
+                (name.contains("remix"), ["(live", "（live", "现场", " - live"].iter().any(|t| name.contains(t)))
+            };
+            if conflict && !suspect(x) && !conflict_artist && !cover_candidate(y)
+                && variant(&x.track.title) == variant(&y.track.title)
                 && (x.offset_secs - y.offset_secs).abs() <= 0.4
                 && pinned.is_some_and(|(id, pos)| {
                     y.track.netease_id() == Some(id) && (pos - y.offset_secs).abs() <= 0.4
@@ -380,6 +386,18 @@ mod tests {
             let (r, conflict) = d.recognize(Route::Both, &clip()).await;
             assert!(!conflict);
             assert_eq!(r.unwrap().unwrap().track.provider, "shazam");
+        }
+    }
+
+    #[test]
+    fn identical_timing_cannot_pin_another_singer_or_live_recording() {
+        for (title,artist) in [("原曲","歌手乙"),("原曲 (Live)","测试")] {
+            let mut secondary = hit("netease",title,1.);
+            let second = &mut secondary.as_mut().unwrap().as_mut().unwrap().track;
+            second.provider_track_id = Some("42".into());
+            second.artist = artist.into();
+            let (reply,_) = choose(hit("shazam","原曲",1.),secondary,Some((42,169.)));
+            assert_eq!(reply.unwrap().unwrap().track.provider,"shazam");
         }
     }
 

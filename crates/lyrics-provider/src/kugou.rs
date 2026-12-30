@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::lrc::{parse_lrc, Lyrics};
 use crate::normalize::{
     artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
-    version_compatible,
+    recording_compatible,
 };
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
@@ -222,6 +222,7 @@ pub fn decode_kugou_lrc_base64(encoded: &str) -> Option<String> {
 /// 1. 严格歌名匹配 + 版本标签一致（自动剔除翻唱、钢琴版、童声版与非对应 Live）；
 /// 2. 同语种要求歌手重叠；跨语种（如 Shazam 英文艺名对酷狗中文歌手）在歌名精确匹配且时长吻合（或位居搜索前两位）时放行。
 pub fn rank_kugou_songs<'a>(query: &TrackQuery, songs: &'a [KugouSong]) -> Vec<&'a KugouSong> {
+    let language = crate::normalize::language(&query.title, query.album.as_deref());
     let target_title = normalize_text(&query.title);
     let mut scored: Vec<(&KugouSong, f64)> = Vec::new();
 
@@ -230,10 +231,11 @@ pub fn rank_kugou_songs<'a>(query: &TrackQuery, songs: &'a [KugouSong]) -> Vec<&
             continue;
         }
         let cand_dur = (song.duration > 0).then_some(song.duration as f64);
-        if !version_compatible(&query.title, query.duration_secs, &song.songname, cand_dur) {
+        if !recording_compatible(query, &song.songname, Some(&song.album_name), cand_dur) {
             continue;
         }
 
+        let candidate_language = crate::normalize::language(&song.songname, Some(&song.album_name));
         let artist_ok = artists_overlap(&query.artist, &song.singername);
         let cross_script = is_cross_script_artist_pair(&query.artist, &song.singername);
         let title_exact = normalize_text(&song.songname) == target_title;
@@ -270,6 +272,7 @@ pub fn rank_kugou_songs<'a>(query: &TrackQuery, songs: &'a [KugouSong]) -> Vec<&
                 continue;
             }
         }
+        if language.is_some() && language == candidate_language { score += 20.; }
         if let (Some(qa), ca) = (&query.album, song.album_name.as_str()) {
             if !ca.is_empty() && normalize_text(qa) == normalize_text(ca) {
                 score += 12.0;
@@ -283,13 +286,27 @@ pub fn rank_kugou_songs<'a>(query: &TrackQuery, songs: &'a [KugouSong]) -> Vec<&
 }
 
 fn select_best_lyric_candidate<'a>(
+    query: &TrackQuery,
     song: &KugouSong,
     cands: &'a [KugouLyricCandidate],
 ) -> Option<&'a KugouLyricCandidate> {
     let target_ms = song.duration.saturating_mul(1000) as f64;
+    let expected = crate::normalize::language(&query.title, query.album.as_deref())
+        .or_else(|| crate::normalize::language(&song.songname, Some(&song.album_name)));
     cands
         .iter()
         .filter(|c| !c.id.is_empty() && !c.accesskey.is_empty())
+        .filter(|c| c.singer.trim().is_empty() || [&query.artist, &song.singername].iter()
+            .all(|name| name.trim().is_empty() || artists_overlap(name, &c.singer)
+                || is_cross_script_artist_pair(name, &c.singer)))
+        .filter(|c| {
+            if c.song.trim().is_empty() { return true; }
+            let tagged = crate::normalize::language(&c.song,None);
+            title_matches(&song.songname,&c.song)
+                && !expected.zip(tagged).is_some_and(|(a,b)| a != b)
+                && crate::version_compatible(&song.songname, (song.duration>0).then_some(song.duration as f64),
+                    &c.song, (c.duration>0).then_some(c.duration as f64/1000.))
+        })
         .filter(|c| {
             if target_ms <= 0.0 || c.duration == 0 {
                 true
@@ -324,7 +341,7 @@ impl LyricsProvider for KugouProvider {
             let Ok(cands) = self.search_lyrics_for_song(song).await else {
                 continue;
             };
-            let Some(best_cand) = select_best_lyric_candidate(song, &cands) else {
+            let Some(best_cand) = select_best_lyric_candidate(query, song, &cands) else {
                 continue;
             };
             let Ok(Some(raw_lrc)) = self.download_lrc(best_cand).await else {
@@ -367,6 +384,26 @@ impl LyricsProvider for KugouProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyric_score_does_not_override_known_language_or_artist() {
+        let song = KugouSong {songname:"歌曲".into(), singername:"歌手甲".into(),
+            album_name:"专辑（国语版）".into(), duration:200, hash:"sample".into()};
+        let row = |title: &str, singer:&str, score:i32| KugouLyricCandidate {
+            id:score.to_string(), accesskey:"key".into(), song:title.into(), singer:singer.into(),
+            score, duration:200000
+        };
+        let candidates = [row("歌曲（粤语版）","歌手甲",99),row("歌曲","歌手乙",98),row("","",1)];
+        let query = TrackQuery { title:song.songname.clone(), artist:song.singername.clone(),
+            album:None, duration_secs:Some(200.) };
+        assert_eq!(select_best_lyric_candidate(&query,&song,&candidates).unwrap().score,1);
+        let explicit = TrackQuery { album:Some(song.album_name.clone()), ..query };
+        let untagged = KugouSong { album_name:String::new(), ..song };
+        assert_eq!(select_best_lyric_candidate(&explicit,&untagged,&candidates).unwrap().score,1);
+        let original = TrackQuery { artist:"Singer One".into(), ..explicit };
+        let lyrics = [row("歌曲","Another Artist",99),row("歌曲","Singer One",5)];
+        assert_eq!(select_best_lyric_candidate(&original,&untagged,&lyrics).unwrap().score,5);
+    }
 
     #[test]
     fn matches_cross_script_english_artist_and_rejects_piano_and_live() {

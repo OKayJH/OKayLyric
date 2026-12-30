@@ -26,6 +26,7 @@ fn simplify_common_cjk(c: char) -> char {
         '響' => '响', '傷' => '伤', '歡' => '欢', '樂' => '乐', '離' => '离',
         '別' => '别', '戀' => '恋', '憶' => '忆', '淚' => '泪', '願' => '愿',
         '終' => '终', '無' => '无', '盡' => '尽', '難' => '难', '書' => '书',
+        '粵' => '粤', '東' => '东',
         '畫' => '画', '詩' => '诗', '國' => '国', '華' => '华', '語' => '语',
         '見' => '见', '親' => '亲', '寶' => '宝', '貝' => '贝', '氣' => '气',
         '電' => '电', '車' => '车', '門' => '门', '陽' => '阳', '陰' => '阴',
@@ -278,7 +279,7 @@ pub fn extract_version_tags(title: &str) -> Vec<&'static str> {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    VERSION_KEYWORDS
+    let mut tags: Vec<_> = VERSION_KEYWORDS
         .iter()
         .copied()
         .filter(|kw| {
@@ -288,7 +289,47 @@ pub fn extract_version_tags(title: &str) -> Vec<&'static str> {
                 half.contains(kw)
             }
         })
-        .collect()
+        .collect();
+    // 同名的不同语言录音常共用伴奏，保留括号和专辑中的语种提示。
+    for word in padded.split_whitespace() {
+        let tag = match word {
+            "live版" => "live",
+            "国" | "国语" | "国语版" | "mandarin" | "普通话" => "mandarin",
+            "粤" | "粤语" | "粤语版" | "cantonese" | "广东话" => "cantonese",
+            _ if word.contains("国语精选") => "mandarin",
+            _ if word.contains("粤语精选") => "cantonese",
+            _ => continue,
+        };
+        if !tags.contains(&tag) { tags.push(tag); }
+    }
+    tags
+}
+
+pub fn language(title: &str, album: Option<&str>) -> Option<&'static str> {
+    [Some(title), album].into_iter().flatten().find_map(|s| {
+        extract_version_tags(s).into_iter().find(|t| matches!(*t, "mandarin" | "cantonese"))
+    })
+}
+
+pub(crate) fn recording_compatible(
+    query: &crate::TrackQuery, title: &str, album: Option<&str>, duration: Option<f64>,
+) -> bool {
+    let ours = language(&query.title, query.album.as_deref());
+    let theirs = language(title, album);
+    if ours != theirs {
+        // 未标语种的候选需要专辑或时长佐证，避免同名专辑间串用歌词。
+        let same_album = query.album.as_deref().zip(album)
+            .is_some_and(|(a,b)| !a.is_empty() && normalize_text(a) == normalize_text(b));
+        if ours.is_some() && theirs.is_some()
+            || !(same_album || query.duration_secs.zip(duration).is_some_and(|(a,b)| (a-b).abs() <= 1.)) {
+            return false;
+        }
+    }
+    if let Some(tag) = ours.or(theirs) {
+        return version_compatible(&format!("{} ({tag})",query.title), query.duration_secs,
+            &format!("{title} ({tag})"), duration);
+    }
+    version_compatible(&query.title,query.duration_secs,title,duration)
 }
 
 /// 判断候选歌词时间轴是否匹配当前曲目版本：
@@ -315,6 +356,14 @@ pub fn version_compatible(
         }
     }
 
+    if (ours.contains(&"mandarin") && theirs.contains(&"cantonese"))
+        || (ours.contains(&"cantonese") && theirs.contains(&"mandarin"))
+        || (ours.contains(&"remix") != theirs.contains(&"remix"))
+        || (theirs.iter().any(|t| matches!(*t, "live" | "现场"))
+            && !ours.iter().any(|t| matches!(*t, "live" | "现场")))
+    {
+        return false;
+    }
     if let (Some(a), Some(b)) = (track_duration, candidate_duration) {
         return (a - b).abs() <= 3.5;
     }
@@ -378,6 +427,21 @@ fn strip_dash_qualifier(src: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_checks_language_markers_survive_title_cleanup() {
+        for (a, b) in [("歌曲 (國)", "歌曲 (粵)"), ("歌曲（国语版）", "歌曲（廣東話）"),
+                       ("歌曲 (Mandarin)", "歌曲 (Cantonese)")] {
+            assert!(!version_compatible(a, Some(213.), b, Some(213.)));
+        }
+        assert!(extract_version_tags("国王和皇后").is_empty());
+        assert!(!version_compatible("歌曲", Some(213.), "歌曲（Live版）", Some(213.)));
+        let q = crate::TrackQuery { title:"歌曲".into(), artist:"歌手".into(),
+            album:Some("专辑 (國)".into()), duration_secs:None };
+        assert!(recording_compatible(&q,"歌曲 (国语版)",None,Some(213.)));
+        assert!(!recording_compatible(&q,"歌曲",Some("专辑（粤）"),Some(213.)));
+        assert!(!recording_compatible(&q,"歌曲",None,Some(213.)));
+    }
 
     #[test]
     fn cleans_redundant_tags_and_fullwidth_forms() {

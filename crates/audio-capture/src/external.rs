@@ -8,6 +8,35 @@ use crate::resample::Resampler;
 use crate::ring::{AudioSource, MicHighPass, MicProcessor, RingBuffer, SAMPLE_RATE};
 use crate::wasapi::RING_SECONDS;
 
+// 每八个样本抽查一个，记录输入端接近满幅的比例，不保存波形。
+#[derive(Default)]
+struct InputQuality {
+    checked: usize,
+    clipped: usize,
+    peak: f32,
+    previous: Option<Instant>,
+    max_gap_ms: u128,
+}
+
+impl InputQuality {
+    fn observe(&mut self, data: &[f32], rate: u32, channels: u16) {
+        let now = Instant::now();
+        if let Some(last) = self.previous.replace(now) {
+            self.max_gap_ms = self.max_gap_ms.max(now.duration_since(last).as_millis());
+        }
+        for v in data.iter().step_by(8) {
+            self.peak = self.peak.max(v.abs());
+            self.clipped += usize::from(v.abs() >= 0.999);
+            self.checked += 1;
+        }
+        if self.checked >= rate as usize * channels as usize {
+            log::info!("[MIC] 输入峰值={:.4} 近满幅={:.3}% 最大回调间隔={}ms",
+                self.peak, self.clipped as f64 * 100. / self.checked as f64, self.max_gap_ms);
+            *self = Self { previous: Some(now), ..Self::default() };
+        }
+    }
+}
+
 struct ExternalState {
     resampler: Resampler,
     mic_hp: MicHighPass,
@@ -17,6 +46,7 @@ struct ExternalState {
     is_microphone: bool,
     f32_scratch: Vec<f32>,
     out_scratch: Vec<f32>,
+    quality: InputQuality,
     raw_scratch: Vec<f32>,
 }
 
@@ -55,6 +85,7 @@ impl ExternalAudioHandle {
                 is_microphone,
                 f32_scratch: Vec::with_capacity(4096),
                 out_scratch: Vec::with_capacity(2048),
+                quality: InputQuality::default(),
                 raw_scratch: Vec::with_capacity(2048),
             })),
         }
@@ -73,6 +104,9 @@ impl ExternalAudioHandle {
         let rate = sample_rate.max(8000);
         let ch = channels.max(1);
         if let Ok(mut guard) = self.state.lock() {
+            if guard.sample_rate != rate || guard.channels != ch || guard.is_microphone != is_microphone {
+                guard.quality = InputQuality::default();
+            }
             if guard.sample_rate != rate || guard.channels != ch {
                 guard.resampler = Resampler::new(rate, ch);
                 guard.mic_hp.reset();
@@ -120,6 +154,7 @@ impl ExternalAudioHandle {
             state
                 .f32_scratch
                 .extend(pcm.iter().map(|&v| v as f32 / 32768.0));
+            if state.is_microphone { state.quality.observe(&state.f32_scratch, state.sample_rate, state.channels); }
             state.out_scratch.clear();
             if state.sample_rate == SAMPLE_RATE && state.channels == 1 {
                 state.out_scratch.extend_from_slice(&state.f32_scratch);
@@ -151,6 +186,7 @@ impl ExternalAudioHandle {
         self.reconfigure(sample_rate, channels, is_microphone);
         if let Ok(mut guard) = self.state.lock() {
             let state = &mut *guard;
+            if state.is_microphone { state.quality.observe(pcm, state.sample_rate, state.channels); }
             state.out_scratch.clear();
             if state.sample_rate == SAMPLE_RATE && state.channels == 1 {
                 state.out_scratch.extend_from_slice(pcm);

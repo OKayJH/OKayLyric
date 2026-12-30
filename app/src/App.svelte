@@ -284,6 +284,12 @@
     }
   });
 
+  const listeningStatus = $derived(
+    !isRemote && !ui?.monitoringPaused && ["正在确认歌曲", "正在重新识别", "声音较弱"].includes(ui?.notice)
+      ? ui.notice
+      : ui?.track && engineState === "recognizing" && !isRemote && !ui?.monitoringPaused ? "正在识别" : ""
+  );
+
   const modeLabel = $derived.by(() => {
     switch (ui?.mode) {
       case "system-loopback":
@@ -473,6 +479,9 @@
       {:else}
         <span class="track-name muted" data-tauri-drag-region>{stateMeta.label}</span>
       {/if}
+      {#if listeningStatus}
+        <span role="status" class="remote-tag">{listeningStatus}</span>
+      {/if}
       {#if isRemote}
         <span class="remote-tag" title={`正在同步「${remoteSync.peerName || "远程设备"}」的实时歌词`}>
           同步自 {remoteSync.peerName || "远程设备"}
@@ -596,7 +605,7 @@
   </section>
 
   <!-- 克制的非侵入状态/提示条（瞬时状态与告警优先于新版本提示） -->
-  {#if ui?.toast || ui?.notice}
+  {#if ui?.toast || (ui?.notice && ui.notice !== listeningStatus)}
     <div class="toast">{ui.toast ?? ui.notice}</div>
   {:else if showUpdateBanner}
     <div class="update-banner">

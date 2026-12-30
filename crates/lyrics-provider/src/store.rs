@@ -126,6 +126,14 @@ impl LocalStore {
         hasher.update(normalize_text(&query.artist).as_bytes());
         hasher.update(b"|");
         hasher.update(normalize_text(&query.title).as_bytes());
+        for tag in crate::extract_version_tags(&query.title) {
+            hasher.update(b"|tag:");
+            hasher.update(tag.as_bytes());
+        }
+        if let Some(album) = query.album.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            hasher.update(b"|album:");
+            hasher.update(album.to_lowercase().as_bytes());
+        }
         if let Some(d) = query.duration_secs {
             let bucket = (d / 4.0).round() as i64;
             hasher.update(format!("|{bucket}").as_bytes());
@@ -358,6 +366,15 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
+
+    #[test]
+    fn revision_checks_same_title_has_distinct_recordings() {
+        let key = |s: &str, a: &str| LocalStore::track_cache_key(&TrackQuery {
+            title: s.into(), artist: "歌手".into(), album: Some(a.into()), duration_secs: Some(230.),
+        });
+        assert_ne!(key("同名歌 (国语版)", "专辑"), key("同名歌 (粤语版)", "专辑"));
+        assert_ne!(key("同名歌", "第一张"), key("同名歌", "第二张"));
+    }
 
     #[test]
     fn cached_timing_refresh_is_throttled_per_recording() {

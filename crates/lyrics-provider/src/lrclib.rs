@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::lrc::{parse_lrc, Lyrics};
 use crate::normalize::{
     artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
-    version_compatible,
+    recording_compatible,
 };
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
@@ -93,12 +93,7 @@ impl LyricsProvider for LrclibProvider {
         }
 
         Ok(select_best_record(query, &records).map(|rec| {
-            let compatible = version_compatible(
-                &query.title,
-                query.duration_secs,
-                &rec.track_name,
-                rec.duration,
-            );
+            let compatible = recording_compatible(query, &rec.track_name, rec.album_name.as_deref(), rec.duration);
             let synced = if compatible {
                 rec.synced_lyrics
                     .as_deref()
@@ -140,7 +135,7 @@ pub fn select_best_record(query: &TrackQuery, records: &[LrclibRecord]) -> Optio
             if !title_matches(&query.title, &r.track_name) {
                 return false;
             }
-            if !version_compatible(&query.title, query.duration_secs, &r.track_name, r.duration) {
+            if !recording_compatible(query, &r.track_name, r.album_name.as_deref(), r.duration) {
                 return false;
             }
             let artist_ok = artists_overlap(&query.artist, &r.artist_name);

@@ -351,6 +351,7 @@ struct RingInner {
     /// 麦克风经高通滤波但未经自动增益压缩的原始近期样本（最多保留 250ms），
     /// 供状态机准确感知真实音量骤降与停播，不受后续增益均衡影响。
     raw_recent: VecDeque<f32>,
+    levels: Option<(f32, f32)>,
     last_push: Option<Instant>,
     error: Option<String>,
     device_id: String,
@@ -366,6 +367,7 @@ impl RingBuffer {
             inner: Mutex::new(RingInner {
                 samples: VecDeque::with_capacity(capacity),
                 raw_recent: VecDeque::with_capacity(RAW_RECENT_CAPACITY),
+                levels: None,
                 last_push: None,
                 error: None,
                 device_id: "default".to_string(),
@@ -375,6 +377,23 @@ impl RingBuffer {
             bluetooth: AtomicBool::new(false),
             microphone: AtomicBool::new(false),
         }
+    }
+
+    // 同一批输入只计算一次音量与频谱变化，避免两次复制滑窗。
+    fn levels(&self) -> (f32, f32) {
+        let Ok(mut g) = self.inner.lock() else { return (0., 0.) };
+        if g.last_push.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) { return (0.,0.); }
+        if let Some(v) = g.levels { return v; }
+        let v = if !g.raw_recent.is_empty() {
+            let raw = g.raw_recent.make_contiguous();
+            (rms(raw), spectral_activity(raw))
+        } else {
+            let start = g.samples.len().saturating_sub(RAW_RECENT_CAPACITY);
+            let window: Vec<_> = g.samples.range(start..).copied().collect();
+            (rms(&window), spectral_activity(&window))
+        };
+        g.levels = Some(v);
+        v
     }
 
     pub fn set_device_meta(&self, id: String, name: String, is_bluetooth: bool, is_microphone: bool) {
@@ -399,6 +418,7 @@ impl RingBuffer {
                 guard.samples.push_back(s);
             }
             guard.raw_recent.clear();
+            guard.levels = None;
             guard.last_push = Some(at);
             guard.error = None;
         }
@@ -419,6 +439,7 @@ impl RingBuffer {
                 }
                 guard.raw_recent.push_back(s);
             }
+            guard.levels = None;
             guard.last_push = Some(at);
             guard.error = None;
         }
@@ -446,6 +467,7 @@ impl RingBuffer {
                     guard.raw_recent.push_back(0.0);
                 }
             }
+            guard.levels = None;
             guard.last_push = Some(at);
             guard.error = None;
         }
@@ -467,6 +489,7 @@ impl RingBuffer {
         if let Ok(mut guard) = self.inner.lock() {
             guard.samples.clear();
             guard.raw_recent.clear();
+            guard.levels = None;
             guard.last_push = None;
         }
     }
@@ -497,39 +520,9 @@ impl AudioSource for RingBuffer {
         })
     }
 
-    fn level(&self) -> f32 {
-        if let Ok(guard) = self.inner.lock() {
-            let Some(end) = guard.last_push else {
-                return 0.0;
-            };
-            if end.elapsed() > Duration::from_millis(3000) {
-                return 0.0;
-            }
-            if !guard.raw_recent.is_empty() {
-                let raw: Vec<f32> = guard.raw_recent.iter().copied().collect();
-                return rms(&raw);
-            }
-        }
-        self.latest(0.25).map(|c| c.rms()).unwrap_or(0.0)
-    }
+    fn level(&self) -> f32 { self.levels().0 }
 
-    fn activity(&self) -> f32 {
-        if let Ok(guard) = self.inner.lock() {
-            let Some(end) = guard.last_push else {
-                return 0.0;
-            };
-            if end.elapsed() > Duration::from_millis(3000) {
-                return 0.0;
-            }
-            if !guard.raw_recent.is_empty() {
-                let raw: Vec<f32> = guard.raw_recent.iter().copied().collect();
-                return spectral_activity(&raw);
-            }
-        }
-        self.latest(0.25)
-            .map(|c| c.spectral_activity())
-            .unwrap_or(0.0)
-    }
+    fn activity(&self) -> f32 { self.levels().1 }
 
     fn error(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|g| g.error.clone())
