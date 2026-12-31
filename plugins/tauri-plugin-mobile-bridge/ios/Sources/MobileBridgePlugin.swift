@@ -206,6 +206,7 @@ class MobileBridgePlugin: Plugin {
   private var lastRootTheme: String = "frost-light"
   private var layoutObserversRegistered: Bool = false
 
+  private var lastPowerLogAt: TimeInterval = 0
   private var lastAudioLogAt: TimeInterval = 0
   private var chunksSentSinceLog: Int = 0
   private var lastHardwareRate: Int = 0
@@ -555,6 +556,7 @@ class MobileBridgePlugin: Plugin {
 
   @objc public func stopCapture(_ invoke: Invoke) {
     DispatchQueue.main.async {
+      if self.shouldBeCapturing { self.reportPower(at: ProcessInfo.processInfo.systemUptime, ending: true) }
       self.shouldBeCapturing = false
       self.pendingRestartWork?.cancel()
       self.pendingRestartWork = nil
@@ -953,8 +955,27 @@ class MobileBridgePlugin: Plugin {
         let msg = String(format: "ios_pcm_heartbeat chunks=%d hwRate=%d outRate=%d rawRms=%.5f", cnt, rate, outRate, rawRms)
         let diag = DiagnosticEvent(category: "audio", message: msg)
         try? channel.send(diag)
+        DispatchQueue.main.async { [weak self] in
+          self?.reportPower(at: ProcessInfo.processInfo.systemUptime, ending: false)
+        }
       }
     }
+  }
+
+  // 复用采音心跳，区分充电、退到后台和系统热状态变化。采样后恢复原有电量监测设置。
+  private func reportPower(at now: TimeInterval, ending: Bool) {
+    guard shouldBeCapturing, ending || lastPowerLogAt == 0 || now - lastPowerLogAt >= 120 else { return }
+    lastPowerLogAt = ending ? 0 : now
+    let device = UIDevice.current
+    let monitoring = device.isBatteryMonitoringEnabled
+    if !monitoring { device.isBatteryMonitoringEnabled = true }
+    defer { if !monitoring { device.isBatteryMonitoringEnabled = false } }
+    let level = device.batteryLevel
+    let percent = level < 0 ? -1 : Int((level * 100).rounded())
+    let process = ProcessInfo.processInfo
+    let background = UIApplication.shared.applicationState == .background
+    let msg = "ios_power battery=\(percent) state=\(device.batteryState.rawValue) thermal=\(process.thermalState.rawValue) lowPower=\(process.isLowPowerModeEnabled) background=\(background) ending=\(ending)"
+    emitDiagnostic(category: "audio", message: msg)
   }
 
   private func ensureAudioObservers() {

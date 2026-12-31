@@ -151,11 +151,14 @@ impl Dispatcher {
         tokio::select! {
             biased;
             a = &mut primary => {
-                if matches!(&a, Ok(Some(h)) if !suspect(h)) {
+                let check_suffix = matches!(&a, Ok(Some(h)) if clip.is_microphone && lyric_suffix(&h.track.title));
+                if matches!(&a, Ok(Some(h)) if !suspect(h) && !check_suffix) {
                     return (a, false);
                 }
-                match tokio::time::timeout(Duration::from_millis(600), other).await {
-                    Ok(b) => choose(a, b, pinned),
+                let wait = if check_suffix && matches!(&a, Ok(Some(h)) if !suspect(h)) { 200 } else { 600 };
+                match tokio::time::timeout(Duration::from_millis(wait), other).await {
+                    Ok(b) => choose(a, b, pinned, clip.is_microphone),
+                    Err(_) if wait < 600 => (a, false),
                     Err(_) => {
                         let timeout = Err(RecognizerError::Network("网易云识曲等待超时".into()));
                         self.health.lock().unwrap()[1].observe(&timeout, None);
@@ -165,7 +168,7 @@ impl Dispatcher {
             },
             b = &mut other => {
                 let Ok(Some(second)) = &b else {
-                    return choose(primary.await, b, pinned);
+                    return choose(primary.await, b, pinned, clip.is_microphone);
                 };
                 let verify = cover_candidate(second);
                 match tokio::time::timeout(Duration::from_millis(600), primary).await {
@@ -178,7 +181,7 @@ impl Dispatcher {
                                 *candidate = Some(second.track.clone());
                             }
                         }
-                        choose(a, b, pinned)
+                        choose(a, b, pinned, clip.is_microphone)
                     },
                     Err(_) => (b, verify),
                 }
@@ -193,11 +196,22 @@ fn cover_candidate(h: &RecognitionResult) -> bool {
         .iter().any(|s| name.contains(s))
 }
 
+// 翻唱上传时常在歌名后附上一句歌词。仅用于等待已在进行的另一请求。
+fn lyric_suffix(title: &str) -> bool {
+    let Some((base, rest)) = title.rsplit_once(['(', '（']) else { return false };
+    let name = rest.to_ascii_lowercase();
+    !["演唱会", "演唱會", "现场", "現場", "主题", "主題", "片头", "片頭", "片尾", "原声", "原聲",
+      "插曲", "电影", "電影", "电视", "電視", "国语", "國語", "粤语", "粵語", "版本", "live", "remix"]
+        .iter().any(|credit| name.contains(credit))
+        && !base.trim().is_empty() && rest.trim_end().ends_with([')', '）'])
+        && rest.chars().filter(|c| ('一'..='鿿').contains(c)).take(7).count() == 7
+}
+
 fn suspect(h: &RecognitionResult) -> bool {
     (h.rate - 1.).abs() >= 0.03 && h.alternatives.len() <= 1
 }
 
-fn choose(a: Reply, b: Reply, pinned: Option<(u64, f64)>) -> (Reply, bool) {
+fn choose(a: Reply, b: Reply, pinned: Option<(u64, f64)>, microphone: bool) -> (Reply, bool) {
     match (&a, &b) {
         (Ok(Some(x)), Ok(Some(y))) => {
             // 两个来源均已返回时才比较，正常的首识和单路复核没有额外等待。
@@ -210,6 +224,16 @@ fn choose(a: Reply, b: Reply, pinned: Option<(u64, f64)>) -> (Reply, bool) {
                 let name = s.to_ascii_lowercase();
                 (name.contains("remix"), ["(live", "（live", "现场", " - live"].iter().any(|t| name.contains(t)))
             };
+            // 同名异人且主结果附有长句时，先用有编号的简短曲名取独立声音复核。
+            if microphone && same_title && !same_artist && lyric_suffix(&x.track.title)
+                && variant(&x.track.title) == (false, false)
+                && !y.track.title.contains(['(', '（', '[', '【']) && !cover_candidate(y)
+                && y.track.netease_id().is_some() && !x.track.artist.trim().is_empty()
+                && !y.track.artist.trim().is_empty() && variant(&y.track.title) == (false, false)
+                && (x.offset_secs - y.offset_secs).abs() <= 1.
+            {
+                return (b, true);
+            }
             if conflict && !suspect(x) && !conflict_artist && !cover_candidate(y)
                 && variant(&x.track.title) == variant(&y.track.title)
                 && (x.offset_secs - y.offset_secs).abs() <= 0.4
@@ -396,7 +420,7 @@ mod tests {
             let second = &mut secondary.as_mut().unwrap().as_mut().unwrap().track;
             second.provider_track_id = Some("42".into());
             second.artist = artist.into();
-            let (reply,_) = choose(hit("shazam","原曲",1.),secondary,Some((42,169.)));
+            let (reply,_) = choose(hit("shazam","原曲",1.),secondary,Some((42,169.)),true);
             assert_eq!(reply.unwrap().unwrap().track.provider,"shazam");
         }
     }
@@ -408,5 +432,36 @@ mod tests {
         let (r, conflict) = d.recognize(Route::Both, &clip()).await;
         assert!(begin.elapsed().as_millis().abs_diff(700) <= 3);
         assert!(conflict && r.unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_lyric_suffix_with_another_singer_needs_a_clean_confirmation() {
+        for (primary, secondary) in [(200, 300), (400, 200)] {
+            let mut x = hit("shazam", "原曲（繁星照亮了远处的天空）", 1.);
+            x.as_mut().unwrap().as_mut().unwrap().track.artist = "另一位".into();
+            let mut y = hit("netease", "原曲", 1.);
+            y.as_mut().unwrap().as_mut().unwrap().track.provider_track_id = Some("72".into());
+            let (d, _) = both(primary, x, secondary, y);
+            let (r, conflict) = d.recognize(Route::Both, &clip()).await;
+            assert!(conflict);
+            assert_eq!(r.unwrap().unwrap().track.provider, "netease");
+        }
+    }
+
+    #[test]
+    fn release_credits_are_not_lyric_suffixes() {
+        for title in ["原曲（巡回演唱会现场录音）", "原曲（电影原声带中文主题曲）", "原曲 (電視劇粵語片尾曲)"] {
+            assert!(!lyric_suffix(title));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extra_words_without_a_conflicting_singer_keep_the_primary() {
+        for other in ["另一首歌", "原曲"] {
+            let (d, _) = both(20, hit("shazam", "原曲（繁星照亮了远处的天空）", 1.), 60, hit("netease", other, 1.));
+            let (r, conflict) = d.recognize(Route::Both, &clip()).await;
+            assert!(!conflict);
+            assert_eq!(r.unwrap().unwrap().track.provider, "shazam");
+        }
     }
 }
