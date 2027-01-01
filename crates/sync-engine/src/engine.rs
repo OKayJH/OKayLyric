@@ -1543,8 +1543,22 @@ impl SyncEngine {
                         self.switch_hint = true;
                         self.confirm_requested = true;
                     }
-                    let weak_switch = self.switch_hint && !ended_now && !needs_verify && misses == 0
-                        && self.pending_switch.is_none() && self.vad.music_motion() && fresh < first_clip_secs
+                    // 首次校准已经到期且反复变轻时，允许用完整的连续长片段核对，避免计时一直重置。
+                    let overdue = self.switch_hint && needs_verify && is_mic && !follows_player && reading.is_active
+                        && verify_elapsed >= self.cfg.initial_verify_delay_secs
+                        && since_last >= 2. * resync_clip_secs && self.fresh_from > self.last_check
+                        && now.saturating_duration_since(self.fresh_from).as_secs_f64() >= self.cfg.hint_check_spacing_secs
+                        && self.current.as_ref().is_some_and(|c| c.transition_at != Some(self.fresh_from)
+                            && c.last_gap.is_none_or(|g| g <= self.last_check)
+                            // 整段均方电平低于 约 -24 dBFS，排除正常响度的强弱交替。
+                            && c.levels[0].0 > 0. && c.levels.iter().map(|(r,_)| r * r).sum::<f32>() < 0.004 * c.levels.len() as f32)
+                        && self.vad.sustained_motion()
+                        && self.source.latest(0.1).is_some_and(|tail|
+                            now.saturating_duration_since(tail.end) <= Duration::from_millis(150)
+                                && tail.rms() >= self.cfg.mic_silence_rms);
+                    let weak_switch = self.switch_hint && !ended_now && misses == 0
+                        && self.pending_switch.is_none() && (overdue || (!needs_verify && self.vad.music_motion()))
+                        && fresh < first_clip_secs
                         && since_last.min(active_for) >= resync_clip_secs
                         && (since_last >= self.cfg.max_hold_poll_interval_secs || self.cfg.rate_budget_per_min == 0
                             || self.recent_rec_at.len() + 4 < self.cfg.rate_budget_per_min)
@@ -6106,6 +6120,37 @@ mod tests {
             let start = if gap { end } else { now };
             assert_eq!(e.next_attempt, start + Duration::from_millis(1200));
             assert!(!e.snapshot(now).playback_paused);
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_first_check_uses_only_continuous_quiet_music() {
+        for (level, stale, expect) in [(0.02, false, true), (0.15, false, false), (0.02, true, false)] {
+            let (mut e, at) = rolling_mic(31.).await;
+            let now = at + Duration::from_secs(11);
+            let ring = Arc::new(audio_capture::RingBuffer::new(12.));
+            ring.set_device_meta("mic".into(), "mic".into(), false, true);
+            let data = (0..80000).map(|i| (i as f32 * 0.2).sin() * 0.02).collect::<Vec<_>>();
+            let end = if stale { now - Duration::from_secs(1) } else { now };
+            ring.push_with_raw(&data, &data, end);
+            e.source = ring;
+            let c = e.current.as_mut().unwrap();
+            c.needs_initial_verify = true;
+            c.weak_frames = 95;
+            c.level_at = Some(now);
+            c.levels.fill((level, 0.20));
+            e.active_since = Some(at);
+            e.sound_since = Some(now - Duration::from_secs(1));
+            e.fresh_from = now - Duration::from_secs(2);
+            e.last_check = at;
+            e.confirm_requested = true;
+            e.switch_hint = true;
+            for i in 0..90 {
+                let (rms, act) = if i % 12 < 6 { (0.02, 0.26) } else { (0.01, 0.19) };
+                e.vad.mic_threshold(rms, act, e.cfg.mic_silence_rms);
+            }
+            e.tick(now);
+            assert_eq!(e.in_flight, expect, "level={level}, stale={stale}");
         }
     }
 }
