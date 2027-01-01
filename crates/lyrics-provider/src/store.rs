@@ -12,7 +12,7 @@ use crate::lrc::Lyrics;
 use crate::normalize::normalize_text;
 use crate::TrackQuery;
 
-const MISS_TTL_SECS: i64 = 600;
+const MISS_TTL_SECS: i64 = 60;
 /// 同一首歌在 5 分钟内重复识别时不重复刷写听歌历史。
 const HISTORY_DEDUP_WINDOW_SECS: i64 = 300;
 
@@ -126,6 +126,14 @@ impl LocalStore {
         hasher.update(normalize_text(&query.artist).as_bytes());
         hasher.update(b"|");
         hasher.update(normalize_text(&query.title).as_bytes());
+        for tag in crate::extract_version_tags(&query.title) {
+            hasher.update(b"|tag:");
+            hasher.update(tag.as_bytes());
+        }
+        if let Some(album) = query.album.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            hasher.update(b"|album:");
+            hasher.update(album.to_lowercase().as_bytes());
+        }
         if let Some(d) = query.duration_secs {
             let bucket = (d / 4.0).round() as i64;
             hasher.update(format!("|{bucket}").as_bytes());
@@ -139,7 +147,15 @@ impl LocalStore {
     }
 
     pub fn get_lyrics(&self, query: &TrackQuery) -> CacheLookup {
-        let key = Self::track_cache_key(query);
+        self.get_recording(query, None)
+    }
+
+    fn recording_key(query: &TrackQuery, id: Option<u64>) -> String {
+        id.map(|n| format!("netease:{n}")).unwrap_or_else(|| Self::track_cache_key(query))
+    }
+
+    pub(crate) fn get_recording(&self, query: &TrackQuery, id: Option<u64>) -> CacheLookup {
+        let key = Self::recording_key(query, id);
         let Ok(conn) = self.conn.lock() else {
             return CacheLookup::Unknown;
         };
@@ -156,7 +172,8 @@ impl LocalStore {
             return CacheLookup::Unknown;
         };
         match json_opt {
-            Some(raw) => serde_json::from_str::<Lyrics>(&raw)
+            Some(raw) => serde_json::from_str::<Lyrics>(&raw).ok()
+                .filter(|l| l.is_synced() || unix_now() - saved_at < MISS_TTL_SECS)
                 .map(CacheLookup::Hit)
                 .unwrap_or(CacheLookup::Unknown),
             None => {
@@ -169,8 +186,24 @@ impl LocalStore {
         }
     }
 
+    // 逐行歌词继续立即显示，超过一天才在后台尝试更新一次。
+    pub(crate) fn claim_timing_refresh(&self, query: &TrackQuery, id: Option<u64>) -> bool {
+        let key = Self::recording_key(query, id);
+        let now = unix_now();
+        self.conn.lock().ok().is_some_and(|conn| {
+            conn.execute(
+                "UPDATE lyrics_cache SET saved_at = ?1 WHERE track_key = ?2 AND saved_at < ?3 AND lyrics_json IS NOT NULL",
+                params![now, key, now - 86400],
+            ).is_ok_and(|count| count == 1)
+        })
+    }
+
     pub fn put_lyrics(&self, query: &TrackQuery, lyrics: Option<&Lyrics>) {
-        let key = Self::track_cache_key(query);
+        self.put_recording(query, None, lyrics)
+    }
+
+    pub(crate) fn put_recording(&self, query: &TrackQuery, id: Option<u64>, lyrics: Option<&Lyrics>) {
+        let key = Self::recording_key(query, id);
         let json_opt = lyrics.and_then(|l| serde_json::to_string(l).ok());
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute(
@@ -333,6 +366,41 @@ fn unix_now() -> i64 {
 mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
+
+    #[test]
+    fn revision_checks_same_title_has_distinct_recordings() {
+        let key = |s: &str, a: &str| LocalStore::track_cache_key(&TrackQuery {
+            title: s.into(), artist: "歌手".into(), album: Some(a.into()), duration_secs: Some(230.),
+        });
+        assert_ne!(key("同名歌 (国语版)", "专辑"), key("同名歌 (粤语版)", "专辑"));
+        assert_ne!(key("同名歌", "第一张"), key("同名歌", "第二张"));
+    }
+
+    #[test]
+    fn cached_timing_refresh_is_throttled_per_recording() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let q = TrackQuery { title: "清晨".into(), artist: "演唱者".into(), album: None, duration_secs: None };
+        let lyrics = Lyrics { synced: parse_lrc("[00:02.00]海风"), ..Default::default() };
+        store.put_recording(&q, Some(88), Some(&lyrics));
+        assert!(!store.claim_timing_refresh(&q, Some(88)));
+        store.conn.lock().unwrap().execute("UPDATE lyrics_cache SET saved_at = 1", []).unwrap();
+        assert!(!store.claim_timing_refresh(&q, Some(99)));
+        assert!(store.claim_timing_refresh(&q, Some(88)));
+        assert!(!store.claim_timing_refresh(&q, Some(88)));
+        assert!(matches!(store.get_recording(&q, Some(88)), CacheLookup::Hit(_)));
+    }
+
+    #[test]
+    fn retries_when_only_plain_lyrics_were_cached() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let q = TrackQuery {
+            title: "I Do".into(), artist: "Eason Chan".into(), album: None, duration_secs: None,
+        };
+        store.put_lyrics(&q, Some(&Lyrics { plain: Some("text".into()), ..Default::default() }));
+        assert!(matches!(store.get_lyrics(&q), CacheLookup::Hit(_)));
+        store.conn.lock().unwrap().execute("UPDATE lyrics_cache SET saved_at = 0", []).unwrap();
+        assert!(matches!(store.get_lyrics(&q), CacheLookup::Unknown));
+    }
 
     #[test]
     fn sqlite_persists_lyrics_device_offsets_and_deduped_history() {

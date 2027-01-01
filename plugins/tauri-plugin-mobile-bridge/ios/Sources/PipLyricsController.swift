@@ -19,8 +19,14 @@ final class PipLyricsController: NSObject,
   private var hostView: UIView?
   private var displayLayer: AVSampleBufferDisplayLayer?
   private var pipController: AVPictureInPictureController?
-  private var pendingStartWork: DispatchWorkItem?
-  private var isActive = false
+  /// 用户是否开启了画中画（对应主界面按钮黑色激活态）：开启后切至桌面自动浮现，回到应用自动收起但保持开启，关闭后彻底销毁绝不自动弹出。
+  private var userArmed = false
+  private var isPresenting = false
+  private var isRestoringToApp = false
+  private var suppressDisableOnStop = false
+
+  var onStateChanged: ((Bool, String) -> Void)?
+  var onDiagnostic: ((String, String) -> Void)?
 
   private var lastTitle = "OKayLyric"
   private var lastPrevLine = ""
@@ -31,31 +37,92 @@ final class PipLyricsController: NSObject,
   private var currentTheme = "frost-light"
 
   deinit {
-    pendingStartWork?.cancel()
+    teardownPip()
   }
 
   func isSupported() -> Bool {
     return AVPictureInPictureController.isPictureInPictureSupported()
   }
 
+  func isPipRunning() -> Bool {
+    return isPresenting || (pipController?.isPictureInPictureActive ?? false)
+  }
+
+  func isArmed() -> Bool {
+    return userArmed
+  }
+
   func setEnabled(_ enabled: Bool, rootView: UIView?) -> Bool {
     guard isSupported() else { return false }
-    pendingStartWork?.cancel()
-    pendingStartWork = nil
     if enabled {
+      userArmed = true
+      suppressDisableOnStop = false
+      isRestoringToApp = false
       ensurePlaybackAudioSessionForPip()
       ensureSetup(rootView: rootView)
+      pipController?.canStartPictureInPictureAutomaticallyFromInline = true
       renderCurrentFrame()
-      isActive = true
-      attemptStartPictureInPicture(retriesLeft: 5)
+      pipController?.invalidatePlaybackState()
+      onDiagnostic?("pip", "armed_for_background")
+      onStateChanged?(true, "pip_armed")
       return true
     } else {
-      if let controller = pipController, controller.isPictureInPictureActive {
-        controller.stopPictureInPicture()
-      }
-      isActive = false
+      userArmed = false
+      teardownPip()
+      onDiagnostic?("pip", "disarmed_and_torn_down")
+      onStateChanged?(false, "stopped_by_user")
       return true
     }
+  }
+
+  /// 即将退入后台前刷新一帧并确认内联自动画中画开关状态，确保开启时必定浮现、关闭时绝不弹出。
+  func onAppWillResignActive(rootView: UIView?) {
+    if !userArmed {
+      teardownPip()
+      return
+    }
+    ensurePlaybackAudioSessionForPip()
+    ensureSetup(rootView: rootView)
+    pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+    renderCurrentFrame()
+    pipController?.invalidatePlaybackState()
+  }
+
+  /// 回到应用前台时自动收起浮窗，但保持 `userArmed == true`（按钮维持黑色激活态），下次切出仍会自动浮现。
+  func onAppDidBecomeActive(rootView: UIView?) {
+    if !userArmed {
+      teardownPip()
+      return
+    }
+    if let controller = pipController, controller.isPictureInPictureActive {
+      suppressDisableOnStop = true
+      controller.stopPictureInPicture()
+      onDiagnostic?("pip", "stopping_on_foreground_keep_armed")
+      return
+    }
+    ensureSetup(rootView: rootView)
+    pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+    renderCurrentFrame()
+    pipController?.invalidatePlaybackState()
+  }
+
+  private func teardownPip() {
+    if let controller = pipController {
+      controller.canStartPictureInPictureAutomaticallyFromInline = false
+      controller.delegate = nil
+      if controller.isPictureInPictureActive {
+        controller.stopPictureInPicture()
+      }
+    }
+    displayLayer?.flushAndRemoveImage()
+    displayLayer?.removeFromSuperlayer()
+    hostView?.removeFromSuperview()
+    pipController = nil
+    displayLayer = nil
+    hostView = nil
+    isPresenting = false
+    isRestoringToApp = false
+    suppressDisableOnStop = false
   }
 
   /// 远程同步或未开麦克风时也需激活支持后台播放的音频会话，否则系统会拒绝启动画中画。
@@ -72,23 +139,6 @@ final class PipLyricsController: NSObject,
     }
   }
 
-  private func attemptStartPictureInPicture(retriesLeft: Int) {
-    guard isActive, let controller = pipController else { return }
-    if controller.isPictureInPictureActive {
-      return
-    }
-    renderCurrentFrame()
-    if controller.isPictureInPicturePossible || retriesLeft <= 0 {
-      controller.startPictureInPicture()
-      return
-    }
-    let work = DispatchWorkItem { [weak self] in
-      self?.attemptStartPictureInPicture(retriesLeft: retriesLeft - 1)
-    }
-    pendingStartWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-  }
-
   func updateLyric(
     title: String,
     artist: String,
@@ -99,21 +149,33 @@ final class PipLyricsController: NSObject,
     layout: String,
     theme: String
   ) {
+    let nextTitle: String
     if !title.isEmpty && !artist.isEmpty {
-      lastTitle = "\(title) - \(artist)"
+      nextTitle = "\(title) - \(artist)"
     } else if !title.isEmpty {
-      lastTitle = title
+      nextTitle = title
     } else {
-      lastTitle = "OKayLyric"
+      nextTitle = "OKayLyric"
     }
+    let nextMain = currentLine.isEmpty ? "等待播放音乐" : currentLine
+
+    let changed = nextTitle != lastTitle
+      || prevLine != lastPrevLine
+      || nextMain != lastMainLine
+      || nextLine != lastNextLine
+      || translation != lastTranslation
+      || layout != currentLayout
+      || theme != currentTheme
+
+    lastTitle = nextTitle
     lastPrevLine = prevLine
-    lastMainLine = currentLine.isEmpty ? "等待播放音乐" : currentLine
+    lastMainLine = nextMain
     lastNextLine = nextLine
     lastTranslation = translation
     currentLayout = layout
     currentTheme = theme
 
-    if isActive || (pipController?.isPictureInPictureActive ?? false) {
+    if changed && (userArmed || isPresenting || (pipController?.isPictureInPictureActive ?? false)) {
       renderCurrentFrame()
     }
   }
@@ -497,24 +559,59 @@ final class PipLyricsController: NSObject,
     _ pictureInPictureController: AVPictureInPictureController,
     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
   ) {
-    // 轻点画中画返回应用入口时直接恢复 OKayLyric 主界面
+    // 轻点画中画返回应用入口时直接恢复 OKayLyric 主界面，并标记保留画中画激活状态
+    isRestoringToApp = true
     completionHandler(true)
+  }
+
+  func pictureInPictureControllerDidStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    isPresenting = true
+    onDiagnostic?("pip", "presented_in_background armed=\(userArmed)")
+    if !userArmed {
+      // 防御性清理：若用户已关闭画中画但系统残留启动，立即中止并销毁
+      teardownPip()
+      onStateChanged?(false, "pip_stopped_unarmed")
+    } else if UIApplication.shared.applicationState == .active {
+      // 极端竞态保护：用户回前台瞬间画中画刚完成启动时自动收起浮窗并维持按钮激活态
+      suppressDisableOnStop = true
+      pictureInPictureController.stopPictureInPicture()
+    }
   }
 
   func pictureInPictureController(
     _ pictureInPictureController: AVPictureInPictureController,
     failedToStartPictureInPictureWithError error: Error
   ) {
-    pendingStartWork?.cancel()
-    pendingStartWork = nil
-    isActive = false
+    isPresenting = false
+    onDiagnostic?("pip", "start_failed error=\(error.localizedDescription)")
   }
 
   func pictureInPictureControllerDidStopPictureInPicture(
     _ pictureInPictureController: AVPictureInPictureController
   ) {
-    pendingStartWork?.cancel()
-    pendingStartWork = nil
-    isActive = false
+    isPresenting = false
+    let returningToForeground =
+      suppressDisableOnStop
+      || isRestoringToApp
+      || UIApplication.shared.applicationState != .background
+    suppressDisableOnStop = false
+    isRestoringToApp = false
+
+    if userArmed && returningToForeground {
+      // 回到应用前台导致浮窗收起：保持按钮黑色激活态，并刷新首帧以便下次切出自动再浮现
+      pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+      renderCurrentFrame()
+      pipController?.invalidatePlaybackState()
+      onDiagnostic?("pip", "hidden_on_foreground_stay_armed")
+      return
+    }
+
+    // 用户在桌面/其他应用中主动点击画中画关闭叉号：彻底关闭并同步按钮回未激活状态
+    userArmed = false
+    teardownPip()
+    onDiagnostic?("pip", "closed_externally")
+    onStateChanged?(false, "pip_closed_by_user")
   }
 }

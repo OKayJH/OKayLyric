@@ -207,9 +207,20 @@ jobs:
             cp -f src-tauri/icons/ios/*.png "${IOS_ICONSET}/"
           fi
 
-      - name: Patch iOS Info.plist Permissions
+      - name: Patch iOS Info.plist & Embed Live Activity Extension
         run: |
-          INFO_PLIST=$(find app/src-tauri/gen/apple -maxdepth 2 -name "Info.plist" | head -n 1)
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 app/src-tauri/ios-extensions/patch_ios_project.py app/src-tauri/gen/apple app/src-tauri/ios-extensions
+          (cd app/src-tauri/gen/apple && xcodegen generate)
+
+          INFO_PLIST=$(find app/src-tauri/gen/apple -maxdepth 2 -path "*_iOS/Info.plist" | head -n 1)
+          if [ -z "${INFO_PLIST}" ]; then
+            INFO_PLIST=$(find app/src-tauri/gen/apple -maxdepth 2 -name "Info.plist" ! -path "*LiveActivity*" | head -n 1)
+          fi
           echo "Patching Info.plist: ${INFO_PLIST}"
           test -n "${INFO_PLIST}"
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
@@ -218,6 +229,10 @@ jobs:
             /usr/libexec/PlistBuddy -c "Add :NSAppleMusicUsageDescription string 用于读取本机音乐当前播放曲目与进度，辅助实时同步歌词" "$INFO_PLIST"
           /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" "$INFO_PLIST" >/dev/null 2>&1 || \
             /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 用于在局域网内发现并与电脑或其他手机互相共享实时歌词" "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivities" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :NSSupportsLiveActivities bool true" "$INFO_PLIST"
+          /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivitiesFrequentUpdates" "$INFO_PLIST" >/dev/null 2>&1 || \
+            /usr/libexec/PlistBuddy -c "Add :NSSupportsLiveActivitiesFrequentUpdates bool true" "$INFO_PLIST"
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$INFO_PLIST" >/dev/null 2>&1 || \
             /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$INFO_PLIST"
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes:0" "$INFO_PLIST" >/dev/null 2>&1 || \
@@ -234,6 +249,7 @@ jobs:
           echo "Found iOS IPA: ${IPA_PATH}"
           test -n "${IPA_PATH}"
           cp "${IPA_PATH}" dist-mobile/OKayLyric-ios-unsigned.ipa
+          unzip -l dist-mobile/OKayLyric-ios-unsigned.ipa | grep -E "LiveActivity|Info\.plist" | head -n 20 || true
 
       - name: Upload iOS Unsigned IPA
         uses: actions/upload-artifact@v4

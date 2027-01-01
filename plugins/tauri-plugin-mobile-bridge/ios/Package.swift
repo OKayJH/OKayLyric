@@ -14,13 +14,15 @@ let package = Package(
     )
   ],
   dependencies: [
-    .package(name: "Tauri", path: "../.tauri/tauri-api")
+    .package(name: "Tauri", path: "../.tauri/tauri-api"),
+    .package(name: "OKayLyricLiveAttributes", path: "../ios-live-attributes")
   ],
   targets: [
     .target(
       name: "tauri-plugin-mobile-bridge",
       dependencies: [
-        .byName(name: "Tauri")
+        .byName(name: "Tauri"),
+        .product(name: "OKayLyricLiveAttributes", package: "OKayLyricLiveAttributes")
       ],
       path: "Sources"
     )

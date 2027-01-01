@@ -19,18 +19,31 @@ private struct OverlayToggleArgs: Decodable {
   let clickThrough: Bool?
 }
 
+private struct DiagnosticsArgs: Decodable {
+  let text: String
+  let share: Bool
+}
+
+private struct LiveActivityToggleArgs: Decodable {
+  let enabled: Bool
+}
+
 private struct OverlayLyricArgs: Decodable {
   let title: String
   let artist: String
+  let coverUrl: String?
   let prevLine: String?
   let currentLine: String
   let nextLine: String
   let translation: String
+  let lineId: Int?
+  let lineProgressPct: Int?
   let playing: Bool
   let state: String
   let layout: String?
   let opacityPct: Int?
   let theme: String?
+  let clickThrough: Bool?
 }
 
 private struct RequestPermissionArgs: Decodable {
@@ -45,6 +58,7 @@ private struct PermissionsResponse: Encodable {
   let playbackCaptureSupported: Bool
   let playbackCaptureGranted: Bool
   let pipSupported: Bool
+  let liveActivity: String
 }
 
 private struct AudioChunkEvent: Encodable {
@@ -76,11 +90,100 @@ private struct CaptureStatusEvent: Encodable {
   let error: String?
 }
 
+private struct OverlayStateEvent: Encodable {
+  let type: String = "overlayState"
+  let active: Bool
+  let reason: String
+}
+
+private struct LiveActivityEndedEvent: Encodable {
+  let type = "overlayAction"
+  let action = "liveActivityEnded"
+  let deltaMs = 0
+}
+
+private struct DiagnosticEvent: Encodable {
+  let type: String = "diagnostic"
+  let category: String
+  let message: String
+}
+
+private struct NativeDiagnosticsResponse: Encodable {
+  let platform: String
+  let iosVersion: String
+  let screenBounds: String
+  let windowBounds: String
+  let rootViewFrame: String
+  let rootSafeArea: String
+  let webviewFrame: String
+  let webviewBounds: String
+  let scrollViewFrame: String
+  let scrollContentInset: String
+  let scrollAdjustedInset: String
+  let insetBehavior: Int
+  let scrollContentSize: String
+  let audioCategory: String
+  let audioMode: String
+  let audioSampleRate: Double
+  let audioInputGain: Float
+  let audioInputs: String
+  let audioOutputs: String
+  let engineRunning: Bool
+  let pipActive: Bool
+  let liveActivityActive: Bool
+}
+
+/// 48 kHz -> 16 kHz 线性相位 15 阶低通 3:1 抽取器（零分配平滑跨帧，降低 iOS 跨桥负载至 1/3 且无断层）。
+private final class Decimator3to1 {
+  // 15 阶对称汉明窗 Sinc 低通（48 kHz 下截止 ~6.8 kHz，归一化直流增益 = 1.0000，抑制 8 kHz 奈奎斯特混叠）
+  private let taps: [Float] = [
+    -0.00493, -0.01175, -0.00863, 0.02066, 0.07545, 0.13858, 0.18749,
+    0.20626,
+    0.18749, 0.13858, 0.07545, 0.02066, -0.00863, -0.01175, -0.00493,
+  ]
+  private var history: [Float] = Array(repeating: 0.0, count: 14)
+  private var phase: Int = 0
+
+  func process(_ input: [Float]) -> [Int16] {
+    guard !input.isEmpty else { return [] }
+    let histLen = history.count
+    var combined = [Float]()
+    combined.reserveCapacity(histLen + input.count)
+    combined.append(contentsOf: history)
+    combined.append(contentsOf: input)
+
+    var out = [Int16]()
+    out.reserveCapacity(input.count / 3 + 2)
+
+    var idx = phase
+    let n = input.count
+    while idx < n {
+      var acc: Float = 0.0
+      for k in 0..<15 {
+        acc += combined[idx + k] * taps[k]
+      }
+      let clamped = max(-1.0, min(1.0, acc))
+      out.append(Int16(clamped * 32767.0))
+      idx += 3
+    }
+    phase = idx - n
+
+    if combined.count >= histLen {
+      let start = combined.count - histLen
+      for i in 0..<histLen {
+        history[i] = combined[start + i]
+      }
+    }
+    return out
+  }
+}
+
 class MobileBridgePlugin: Plugin {
   private let audioSendQueue = DispatchQueue(
     label: "com.okayjh.okaylyric.audio-send",
     qos: .userInitiated
   )
+
   private var eventChannel: Channel?
   private var audioEngine: AVAudioEngine?
   private var mediaTimer: Timer?
@@ -92,21 +195,40 @@ class MobileBridgePlugin: Plugin {
   private var lastMediaActive: Bool = false
   private var currentMode: String = "auto"
   private var shouldBeCapturing: Bool = false
+  private var hasEnteredForeground = false
   private var audioObserversRegistered: Bool = false
   private var appleMusicObserversRegistered: Bool = false
   private var pendingRestartWork: DispatchWorkItem?
 
   private var pipControllerBox: AnyObject?
+  private var liveActivityBox: AnyObject?
   private weak var attachedWebView: WKWebView?
   private var lastRootTheme: String = "frost-light"
   private var layoutObserversRegistered: Bool = false
+
+  private var lastPowerLogAt: TimeInterval = 0
+  private var lastAudioLogAt: TimeInterval = 0
+  private var chunksSentSinceLog: Int = 0
+  private var lastHardwareRate: Int = 0
 
   @objc public override func load(webview: WKWebView) {
     super.load(webview: webview)
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
+      if UIApplication.shared.applicationState == .active { self.hasEnteredForeground = true }
       self.attachedWebView = webview
       self.configureWebViewEdgeToEdge(webview)
+      // 延迟二次校准，防止 UIKit / wry 在首帧布局后回写 frame 或 contentInset
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        guard let self = self, let wv = self.attachedWebView else { return }
+        self.configureWebViewEdgeToEdge(wv)
+        self.emitLayoutDiagnostic("load_after_250ms")
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+        guard let self = self, let wv = self.attachedWebView else { return }
+        self.configureWebViewEdgeToEdge(wv)
+        self.emitLayoutDiagnostic("load_after_800ms")
+      }
       if !self.layoutObserversRegistered {
         self.layoutObserversRegistered = true
         NotificationCenter.default.addObserver(
@@ -117,40 +239,137 @@ class MobileBridgePlugin: Plugin {
         )
         NotificationCenter.default.addObserver(
           self,
-          selector: #selector(self.handleLayoutRefresh),
+          selector: #selector(self.handleAppBecomeActive),
           name: UIApplication.didBecomeActiveNotification,
+          object: nil
+        )
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleAppWillResignActive),
+          name: UIApplication.willResignActiveNotification,
+          object: nil
+        )
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleAppEnterBackground),
+          name: UIApplication.didEnterBackgroundNotification,
+          object: nil
+        )
+        NotificationCenter.default.addObserver(
+          self,
+          selector: #selector(self.handleTermination),
+          name: UIApplication.willTerminateNotification,
           object: nil
         )
       }
     }
   }
 
+  @objc private func handleTermination() {
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      (liveActivityBox as? LiveActivityController)?.terminate()
+    }
+    #endif
+  }
+
   @objc private func handleLayoutRefresh() {
     DispatchQueue.main.async { [weak self] in
       guard let self = self, let webview = self.attachedWebView else { return }
       self.configureWebViewEdgeToEdge(webview)
+      self.emitLayoutDiagnostic("orientation_change")
+      // 屏幕旋转动画结束后再次校准，确保 scrollView.contentSize 恢复当前方向宽度
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        guard let self = self, let wv = self.attachedWebView else { return }
+        self.configureWebViewEdgeToEdge(wv)
+      }
     }
   }
 
-  /// 消除 iOS WKWebView 默认安全区自动内边距造成的底部黑条，令界面铺满刘海屏至底部指示条全屏边缘。
+  @objc private func handleAppBecomeActive() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.hasEnteredForeground = true
+      if self.shouldBeCapturing { self.startAppleMusicMonitoringOnMain() }
+      if let webview = self.attachedWebView {
+        self.configureWebViewEdgeToEdge(webview)
+      }
+      if #available(iOS 15.0, *), let pip = self.pipControllerBox as? PipLyricsController {
+        pip.onAppDidBecomeActive(rootView: self.manager.viewController?.view)
+      }
+      #if canImport(ActivityKit)
+      if #available(iOS 16.2, *) {
+        (self.liveActivityBox as? LiveActivityController)?.refreshIfNeeded()
+      }
+      #endif
+      self.emitDiagnostic(category: "lifecycle", message: "ios_did_become_active capturing=\(self.shouldBeCapturing) engineRunning=\(self.audioEngine?.isRunning ?? false)")
+      self.emitLayoutDiagnostic("did_become_active")
+      // 回到前台时若引擎被系统静默挂起，则平滑拉起（不影响已识别曲目）
+      if self.shouldBeCapturing && !(self.audioEngine?.isRunning ?? false) {
+        self.scheduleEngineRestart()
+      }
+    }
+  }
+
+  @objc private func handleAppWillResignActive() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if #available(iOS 15.0, *), let pip = self.pipControllerBox as? PipLyricsController {
+        pip.onAppWillResignActive(rootView: self.manager.viewController?.view)
+      }
+    }
+  }
+
+  @objc private func handleAppEnterBackground() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.emitDiagnostic(category: "lifecycle", message: "ios_did_enter_background capturing=\(self.shouldBeCapturing) engineRunning=\(self.audioEngine?.isRunning ?? false)")
+    }
+  }
+
+  /// 消除 iOS WKWebView 安全区自动内边距与窗口收缩造成的底部色块，强制铺满屏幕边缘。
   private func configureWebViewEdgeToEdge(_ webview: WKWebView) {
     webview.scrollView.contentInsetAdjustmentBehavior = .never
     webview.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
+    webview.scrollView.contentInset = .zero
+    webview.scrollView.scrollIndicatorInsets = .zero
+    webview.scrollView.contentOffset = .zero
     webview.scrollView.bounces = false
     webview.scrollView.isScrollEnabled = false
     webview.isOpaque = false
     webview.backgroundColor = .clear
     webview.scrollView.backgroundColor = .clear
+    if #available(iOS 15.5, *) {
+      webview.setMinimumViewportInset(.zero, maximumViewportInset: .zero)
+    }
 
     let themeBg = rootColorForTheme(lastRootTheme)
     if #available(iOS 15.0, *) {
       webview.underPageBackgroundColor = themeBg
     }
+    if let vc = self.manager.viewController {
+      vc.edgesForExtendedLayout = .all
+      vc.extendedLayoutIncludesOpaqueBars = true
+    }
     if let rootView = self.manager.viewController?.view ?? webview.superview {
+      let screenBounds = rootView.window?.windowScene?.screen.bounds ?? UIScreen.main.bounds
+      if UIDevice.current.userInterfaceIdiom == .phone,
+        let win = rootView.window,
+        win.bounds.size.height < screenBounds.size.height
+      {
+        win.frame = screenBounds
+      }
+      let targetBounds = rootView.window?.bounds ?? screenBounds
+      if targetBounds.size.height > rootView.bounds.size.height
+        || targetBounds.size.width != rootView.bounds.size.width
+      {
+        rootView.frame = CGRect(origin: .zero, size: targetBounds.size)
+      }
       rootView.backgroundColor = themeBg
       rootView.window?.backgroundColor = themeBg
       webview.translatesAutoresizingMaskIntoConstraints = true
       webview.frame = rootView.bounds
+      webview.scrollView.contentSize = rootView.bounds.size
       webview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     }
   }
@@ -185,17 +404,42 @@ class MobileBridgePlugin: Plugin {
       return existing
     }
     let created = PipLyricsController()
+    created.onStateChanged = { [weak self] active, reason in
+      self?.emitOverlayState(active: active, reason: reason)
+    }
+    created.onDiagnostic = { [weak self] category, msg in
+      self?.emitDiagnostic(category: category, message: msg)
+    }
     pipControllerBox = created
     return created
   }
+
+  #if canImport(ActivityKit)
+  @available(iOS 16.2, *)
+  private func getLiveActivityController() -> LiveActivityController {
+    if let existing = liveActivityBox as? LiveActivityController {
+      return existing
+    }
+    let created = LiveActivityController()
+    created.onDiagnostic = { [weak self] category, msg in
+      self?.emitDiagnostic(category: category, message: msg)
+    }
+    created.onExternalEnd = { [weak self] in
+      guard let channel = self?.eventChannel else { return }
+      try? channel.send(LiveActivityEndedEvent())
+    }
+    liveActivityBox = created
+    return created
+  }
+  #endif
 
   @objc public func registerEventChannel(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(RegisterChannelArgs.self)
     DispatchQueue.main.async {
       self.eventChannel = args.handler
       self.ensureAudioObservers()
-      // 解耦 Apple Music 与麦克风权限：授权音乐媒体库后即可即时直连同步
       self.startAppleMusicMonitoringOnMain()
+      self.emitLayoutDiagnostic("channel_registered")
       invoke.resolve(["ok": true] as JsonObject)
     }
   }
@@ -206,14 +450,27 @@ class MobileBridgePlugin: Plugin {
     DispatchQueue.main.async {
       self.currentMode = mode
       self.shouldBeCapturing = true
+      // 锁屏关闭按钮可在后台启动进程，第一次进入前台才开始采音。
+      if UIApplication.shared.applicationState == .active { self.hasEnteredForeground = true }
+      guard self.hasEnteredForeground else {
+        invoke.resolve(["started": false] as JsonObject)
+        return
+      }
       self.ensureAudioObservers()
       self.startAppleMusicMonitoringOnMain()
+      // 若引擎已在健康采集，避免重复 stop/start 造成瞬断丢帧
+      if let engine = self.audioEngine, engine.isRunning {
+        self.emitStatus(running: true, mode: self.currentMode, deviceName: "iPhone 麦克风", error: nil)
+        invoke.resolve(["started": true] as JsonObject)
+        return
+      }
       let started = self.startAudioEngineOnMain()
       invoke.resolve(["started": started] as JsonObject)
     }
   }
 
   private func startAudioEngineOnMain() -> Bool {
+    guard hasEnteredForeground && shouldBeCapturing else { return false }
     pendingRestartWork?.cancel()
     pendingRestartWork = nil
     stopAudioEngineOnMain()
@@ -230,15 +487,17 @@ class MobileBridgePlugin: Plugin {
     }
 
     do {
-      // 使用 .default 保持 iPhone 主麦正常硬件增益与宽频灵敏度（避免 .measurement 关闭增益导致拾音偏弱），
-      // 并保留 .mixWithOthers 与 .allowBluetoothA2DP 避免压低外放音量或降质为通话单声道
+      // 测量模式尽量减少系统处理，录音启动后另行记录实际生效的配置。
+      // 搭配 .playAndRecord + .mixWithOthers + .defaultToSpeaker + .allowBluetoothA2DP 避免压低外放音量与画中画冲突
       try session.setCategory(
         .playAndRecord,
-        mode: .default,
+        mode: .measurement,
         options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
       )
+      try session.setPreferredSampleRate(48000)
       try session.setActive(true)
     } catch {
+      emitDiagnostic(category: "audio", message: "session_init_failed error=\(error.localizedDescription)")
       emitStatus(
         running: false,
         mode: currentMode,
@@ -261,10 +520,19 @@ class MobileBridgePlugin: Plugin {
       return false
     }
 
+    lastHardwareRate = Int(inputFormat.sampleRate.rounded())
+    let inputsDesc = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    let outputsDesc = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    emitDiagnostic(
+      category: "audio",
+      message: "ios_engine_start mode=\(session.mode.rawValue) voiceProcessing=\(inputNode.isVoiceProcessingEnabled) hwRate=\(lastHardwareRate) ch=\(inputFormat.channelCount) gain=\(session.inputGain) in=[\(inputsDesc)] out=[\(outputsDesc)]"
+    )
+
     let channelRef = eventChannel
-    // 直接透传原生采样率单声道 PCM 给 Rust 63 阶 Sinc 重采样器，消除 AVAudioConverter 帧边界断层
+    // 每次启停采集独立持有抽取器，由 CoreAudio 回调线程独占访问，避免跨线程数据竞争
+    let tapDecimator = Decimator3to1()
     inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-      self?.handleAudioBuffer(buffer: buffer, channel: channelRef)
+      self?.handleAudioBuffer(buffer: buffer, channel: channelRef, decimator: tapDecimator)
     }
 
     do {
@@ -275,6 +543,7 @@ class MobileBridgePlugin: Plugin {
       return true
     } catch {
       inputNode.removeTap(onBus: 0)
+      emitDiagnostic(category: "audio", message: "engine_start_failed error=\(error.localizedDescription)")
       emitStatus(
         running: false,
         mode: currentMode,
@@ -287,6 +556,7 @@ class MobileBridgePlugin: Plugin {
 
   @objc public func stopCapture(_ invoke: Invoke) {
     DispatchQueue.main.async {
+      if self.shouldBeCapturing { self.reportPower(at: ProcessInfo.processInfo.systemUptime, ending: true) }
       self.shouldBeCapturing = false
       self.pendingRestartWork?.cancel()
       self.pendingRestartWork = nil
@@ -315,6 +585,69 @@ class MobileBridgePlugin: Plugin {
     }
   }
 
+  @objc public func sendDiagnostics(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(DiagnosticsArgs.self)
+    DispatchQueue.main.async {
+      if !args.share {
+        let board = UIPasteboard.general
+        let before = board.changeCount
+        board.setItems([["public.utf8-plain-text": args.text]], options: [.localOnly: true])
+        if board.changeCount == before {
+          invoke.reject("复制未完成，请使用导出日志")
+        } else {
+          invoke.resolve(["sent": true] as JsonObject)
+        }
+        return
+      }
+      guard let presenter = self.manager.viewController, presenter.view.window != nil,
+        presenter.presentedViewController == nil else {
+        invoke.reject("请关闭其他窗口后再导出日志")
+        return
+      }
+      let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("OKayLyric-\(UUID().uuidString).json")
+      do {
+        try Data(args.text.utf8).write(to: file, options: [.atomic, .completeFileProtection])
+      } catch {
+        invoke.reject("保存日志失败，请检查可用空间")
+        return
+      }
+      let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+      if let popover = sheet.popoverPresentationController {
+        popover.sourceView = presenter.view
+        popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+        popover.permittedArrowDirections = []
+      }
+      sheet.completionWithItemsHandler = { _, completed, _, error in
+        try? FileManager.default.removeItem(at: file)
+        if error != nil {
+          invoke.reject("导出日志失败，请重试")
+        } else {
+          invoke.resolve(["sent": completed] as JsonObject)
+        }
+      }
+      presenter.present(sheet, animated: true)
+    }
+  }
+
+  @objc public func setLiveActivityEnabled(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(LiveActivityToggleArgs.self)
+    DispatchQueue.main.async {
+      #if canImport(ActivityKit)
+      if #available(iOS 16.2, *) {
+        let (actual, errMsg) = self.getLiveActivityController().setEnabled(args.enabled)
+        if let err = errMsg {
+          invoke.reject(err)
+        } else {
+          invoke.resolve(["enabled": actual] as JsonObject)
+        }
+        return
+      }
+      #endif
+      invoke.reject("灵动岛实时歌词需要 iOS 16.2 及以上系统")
+    }
+  }
+
   @objc public func updateOverlayLyric(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(OverlayLyricArgs.self)
     DispatchQueue.main.async {
@@ -336,8 +669,94 @@ class MobileBridgePlugin: Plugin {
           theme: args.theme ?? "frost-light"
         )
       }
+      #if canImport(ActivityKit)
+      if #available(iOS 16.2, *) {
+        self.getLiveActivityController().updateLyric(
+          title: args.title,
+          artist: args.artist,
+          coverUrl: args.coverUrl ?? "",
+          currentLine: args.currentLine,
+          translation: args.translation,
+          nextLine: args.nextLine,
+          lineId: args.lineId ?? 0,
+          lineProgressPct: args.lineProgressPct ?? 0,
+          playing: args.playing
+        )
+      }
+      #endif
       invoke.resolve(["ok": true] as JsonObject)
     }
+  }
+
+  @objc public func collectDiagnostics(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      invoke.resolve(self.buildDiagnosticsSnapshot())
+    }
+  }
+
+  private func fmtRect(_ r: CGRect?) -> String {
+    guard let r = r else { return "nil" }
+    return String(format: "(%.1f,%.1f,%.1fx%.1f)", r.origin.x, r.origin.y, r.size.width, r.size.height)
+  }
+
+  private func fmtInsets(_ i: UIEdgeInsets?) -> String {
+    guard let i = i else { return "nil" }
+    return String(format: "t=%.1f,b=%.1f,l=%.1f,r=%.1f", i.top, i.bottom, i.left, i.right)
+  }
+
+  private func buildDiagnosticsSnapshot() -> NativeDiagnosticsResponse {
+    let session = AVAudioSession.sharedInstance()
+    let webview = attachedWebView
+    let rootView = self.manager.viewController?.view ?? webview?.superview
+    let window = rootView?.window
+    let screen = UIScreen.main.bounds
+
+    let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+    let outputs = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+
+    var pipRunning = false
+    if #available(iOS 15.0, *) {
+      pipRunning = (pipControllerBox as? PipLyricsController)?.isPipRunning() ?? false
+    }
+    var liveRunning = false
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      liveRunning = (liveActivityBox as? LiveActivityController)?.isActive() ?? false
+    }
+    #endif
+
+    let contentSize = webview.map { String(format: "%.1fx%.1f", $0.scrollView.contentSize.width, $0.scrollView.contentSize.height) } ?? "nil"
+
+    return NativeDiagnosticsResponse(
+      platform: "ios",
+      iosVersion: UIDevice.current.systemVersion,
+      screenBounds: fmtRect(screen),
+      windowBounds: fmtRect(window?.bounds),
+      rootViewFrame: fmtRect(rootView?.frame),
+      rootSafeArea: fmtInsets(rootView?.safeAreaInsets),
+      webviewFrame: fmtRect(webview?.frame),
+      webviewBounds: fmtRect(webview?.bounds),
+      scrollViewFrame: fmtRect(webview?.scrollView.frame),
+      scrollContentInset: fmtInsets(webview?.scrollView.contentInset),
+      scrollAdjustedInset: fmtInsets(webview?.scrollView.adjustedContentInset),
+      insetBehavior: webview?.scrollView.contentInsetAdjustmentBehavior.rawValue ?? -1,
+      scrollContentSize: contentSize,
+      audioCategory: session.category.rawValue,
+      audioMode: session.mode.rawValue,
+      audioSampleRate: session.sampleRate,
+      audioInputGain: session.inputGain,
+      audioInputs: inputs,
+      audioOutputs: outputs,
+      engineRunning: audioEngine?.isRunning ?? false,
+      pipActive: pipRunning,
+      liveActivityActive: liveRunning
+    )
+  }
+
+  private func emitLayoutDiagnostic(_ tag: String) {
+    let d = buildDiagnosticsSnapshot()
+    let msg = "tag=\(tag) screen=\(d.screenBounds) win=\(d.windowBounds) root=\(d.rootViewFrame) safe=\(d.rootSafeArea) wv=\(d.webviewFrame) sv=\(d.scrollViewFrame) adj=\(d.scrollAdjustedInset) beh=\(d.insetBehavior) cs=\(d.scrollContentSize)"
+    emitDiagnostic(category: "layout", message: msg)
   }
 
   @objc public func getPermissions(_ invoke: Invoke) {
@@ -398,6 +817,13 @@ class MobileBridgePlugin: Plugin {
       pipSupported = getPipController().isSupported()
     }
 
+    var liveStatus = "unsupported"
+    #if canImport(ActivityKit)
+    if #available(iOS 16.2, *) {
+      liveStatus = getLiveActivityController().authorizationStatus()
+    }
+    #endif
+
     return PermissionsResponse(
       microphone: micState,
       overlay: pipSupported ? "granted" : "unsupported",
@@ -405,11 +831,16 @@ class MobileBridgePlugin: Plugin {
       appleMusic: musicState,
       playbackCaptureSupported: false,
       playbackCaptureGranted: false,
-      pipSupported: pipSupported
+      pipSupported: pipSupported,
+      liveActivity: liveStatus
     )
   }
 
-  private func handleAudioBuffer(buffer: AVAudioPCMBuffer, channel: Channel?) {
+  private func handleAudioBuffer(
+    buffer: AVAudioPCMBuffer,
+    channel: Channel?,
+    decimator: Decimator3to1
+  ) {
     guard let channel = channel, buffer.frameLength > 0 else { return }
     let format = buffer.format
     let frames = Int(buffer.frameLength)
@@ -417,16 +848,17 @@ class MobileBridgePlugin: Plugin {
     let rate = Int(format.sampleRate.rounded())
     guard rate > 0 else { return }
 
+    var monoFloat = [Float](repeating: 0.0, count: frames)
+    var sumSq: Float = 0.0
+
     if let floatChannels = buffer.floatChannelData {
-      // 转为 16-bit 单声道 PCM 降低跨桥 Base64 负载一半，同时保留完整声纹精度交由 Rust 63 阶重采样
-      var mono = [Int16](repeating: 0, count: frames)
       if channels == 1 {
         let ptr = floatChannels[0]
         for i in 0..<frames {
           let raw = ptr[i]
-          let safe: Float = raw.isFinite ? raw : 0.0
-          let clamped = max(-1.0, min(1.0, safe))
-          mono[i] = Int16(clamped * 32767.0)
+          let safe: Float = raw.isFinite ? max(-1.0, min(1.0, raw)) : 0.0
+          monoFloat[i] = safe
+          sumSq += safe * safe
         }
       } else if format.isInterleaved {
         let src = floatChannels[0]
@@ -436,12 +868,11 @@ class MobileBridgePlugin: Plugin {
           let base = i * channels
           for ch in 0..<channels {
             let v = src[base + ch]
-            if v.isFinite {
-              sum += v
-            }
+            if v.isFinite { sum += v }
           }
-          let clamped = max(-1.0, min(1.0, sum * inv))
-          mono[i] = Int16(clamped * 32767.0)
+          let safe = max(-1.0, min(1.0, sum * inv))
+          monoFloat[i] = safe
+          sumSq += safe * safe
         }
       } else {
         let inv = 1.0 / Float(channels)
@@ -449,68 +880,102 @@ class MobileBridgePlugin: Plugin {
           var sum: Float = 0
           for ch in 0..<channels {
             let v = floatChannels[ch][i]
-            if v.isFinite {
-              sum += v
-            }
+            if v.isFinite { sum += v }
           }
-          let clamped = max(-1.0, min(1.0, sum * inv))
-          mono[i] = Int16(clamped * 32767.0)
+          let safe = max(-1.0, min(1.0, sum * inv))
+          monoFloat[i] = safe
+          sumSq += safe * safe
         }
       }
-      let pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
-
-      audioSendQueue.async {
-        let event = AudioChunkEvent(
-          encoding: "pcm16",
-          data: pcmData.base64EncodedString(),
-          sampleRate: rate,
-          channels: 1,
-          isMicrophone: true
-        )
-        try? channel.send(event)
+    } else if let int16Channels = buffer.int16ChannelData {
+      let inv = 1.0 / Float(channels * 32768)
+      if format.isInterleaved {
+        let src = int16Channels[0]
+        for i in 0..<frames {
+          var sum: Float = 0
+          let base = i * channels
+          for ch in 0..<channels {
+            sum += Float(src[base + ch])
+          }
+          let safe = max(-1.0, min(1.0, sum * inv))
+          monoFloat[i] = safe
+          sumSq += safe * safe
+        }
+      } else {
+        for i in 0..<frames {
+          var sum: Float = 0
+          for ch in 0..<channels {
+            sum += Float(int16Channels[ch][i])
+          }
+          let safe = max(-1.0, min(1.0, sum * inv))
+          monoFloat[i] = safe
+          sumSq += safe * safe
+        }
       }
+    } else {
       return
     }
 
-    if let int16Channels = buffer.int16ChannelData {
-      let pcmData: Data
-      if channels == 1 {
-        pcmData = Data(bytes: int16Channels[0], count: frames * MemoryLayout<Int16>.size)
-      } else if format.isInterleaved {
-        let src = int16Channels[0]
-        var mono = [Int16](repeating: 0, count: frames)
-        for i in 0..<frames {
-          var sum: Int32 = 0
-          let base = i * channels
-          for ch in 0..<channels {
-            sum += Int32(src[base + ch])
-          }
-          mono[i] = Int16(clamping: sum / Int32(channels))
-        }
-        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
-      } else {
-        var mono = [Int16](repeating: 0, count: frames)
-        for i in 0..<frames {
-          var sum: Int32 = 0
-          for ch in 0..<channels {
-            sum += Int32(int16Channels[ch][i])
-          }
-          mono[i] = Int16(clamping: sum / Int32(channels))
-        }
-        pcmData = mono.withUnsafeBufferPointer { Data(buffer: $0) }
-      }
+    let rawRms = sqrt(sumSq / Float(max(1, frames)))
 
-      audioSendQueue.async {
-        let event = AudioChunkEvent(
-          encoding: "pcm16",
-          data: pcmData.base64EncodedString(),
-          sampleRate: rate,
-          channels: 1,
-          isMicrophone: true
-        )
-        try? channel.send(event)
+    // 48 kHz 原生输入直接走 15 阶低通 3:1 抽取至 16 kHz，跨桥体积减至 1/3；其余采样率透传给 Rust 63 阶重采样
+    let outRate: Int
+    let pcmData: Data
+    if rate == 48000 {
+      let decimated = decimator.process(monoFloat)
+      guard !decimated.isEmpty else { return }
+      pcmData = decimated.withUnsafeBufferPointer { Data(buffer: $0) }
+      outRate = 16000
+    } else {
+      var mono16 = [Int16](repeating: 0, count: frames)
+      for i in 0..<frames {
+        mono16[i] = Int16(monoFloat[i] * 32767.0)
+      }
+      pcmData = mono16.withUnsafeBufferPointer { Data(buffer: $0) }
+      outRate = rate
+    }
+
+    audioSendQueue.async { [weak self] in
+      let event = AudioChunkEvent(
+        encoding: "pcm16",
+        data: pcmData.base64EncodedString(),
+        sampleRate: outRate,
+        channels: 1,
+        isMicrophone: true
+      )
+      try? channel.send(event)
+
+      guard let self = self else { return }
+      self.chunksSentSinceLog += 1
+      let now = Date().timeIntervalSince1970
+      if now - self.lastAudioLogAt >= 6.0 {
+        let cnt = self.chunksSentSinceLog
+        self.chunksSentSinceLog = 0
+        self.lastAudioLogAt = now
+        let msg = String(format: "ios_pcm_heartbeat chunks=%d hwRate=%d outRate=%d rawRms=%.5f", cnt, rate, outRate, rawRms)
+        let diag = DiagnosticEvent(category: "audio", message: msg)
+        try? channel.send(diag)
+        DispatchQueue.main.async { [weak self] in
+          self?.reportPower(at: ProcessInfo.processInfo.systemUptime, ending: false)
+        }
       }
     }
+  }
+
+  // 复用采音心跳，区分充电、退到后台和系统热状态变化。采样后恢复原有电量监测设置。
+  private func reportPower(at now: TimeInterval, ending: Bool) {
+    guard shouldBeCapturing, ending || lastPowerLogAt == 0 || now - lastPowerLogAt >= 120 else { return }
+    lastPowerLogAt = ending ? 0 : now
+    let device = UIDevice.current
+    let monitoring = device.isBatteryMonitoringEnabled
+    if !monitoring { device.isBatteryMonitoringEnabled = true }
+    defer { if !monitoring { device.isBatteryMonitoringEnabled = false } }
+    let level = device.batteryLevel
+    let percent = level < 0 ? -1 : Int((level * 100).rounded())
+    let process = ProcessInfo.processInfo
+    let background = UIApplication.shared.applicationState == .background
+    let msg = "ios_power battery=\(percent) state=\(device.batteryState.rawValue) thermal=\(process.thermalState.rawValue) lowPower=\(process.isLowPowerModeEnabled) background=\(background) ending=\(ending)"
+    emitDiagnostic(category: "audio", message: msg)
   }
 
   private func ensureAudioObservers() {
@@ -535,9 +1000,14 @@ class MobileBridgePlugin: Plugin {
     guard
       let info = notification.userInfo,
       let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-      let type = AVAudioSession.InterruptionType(rawValue: rawType),
-      type == .ended
+      let type = AVAudioSession.InterruptionType(rawValue: rawType)
     else { return }
+    if type == .began {
+      emitDiagnostic(category: "audio", message: "ios_interruption_began")
+      return
+    }
+    let opts = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+    emitDiagnostic(category: "audio", message: "ios_interruption_ended opts=\(opts)")
     scheduleEngineRestart()
   }
 
@@ -547,7 +1017,7 @@ class MobileBridgePlugin: Plugin {
       let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
     else { return }
-    // 忽略自身调用 setCategory / setActive 触发的 .categoryChange / .override，避免无限重启循环
+    emitDiagnostic(category: "audio", message: "ios_route_change reason=\(rawReason)")
     switch reason {
     case .newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange:
       scheduleEngineRestart()
@@ -570,6 +1040,7 @@ class MobileBridgePlugin: Plugin {
   }
 
   private func startAppleMusicMonitoringOnMain() {
+    guard hasEnteredForeground else { return }
     guard MPMediaLibrary.authorizationStatus() == .authorized else { return }
     if !appleMusicObserversRegistered {
       appleMusicObserversRegistered = true
@@ -708,6 +1179,18 @@ class MobileBridgePlugin: Plugin {
       deviceName: deviceName,
       error: error
     )
+    try? channel.send(ev)
+  }
+
+  private func emitOverlayState(active: Bool, reason: String) {
+    guard let channel = eventChannel else { return }
+    let ev = OverlayStateEvent(active: active, reason: reason)
+    try? channel.send(ev)
+  }
+
+  private func emitDiagnostic(category: String, message: String) {
+    guard let channel = eventChannel else { return }
+    let ev = DiagnosticEvent(category: category, message: message)
     try? channel.send(ev)
   }
 }

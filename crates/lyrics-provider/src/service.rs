@@ -155,6 +155,15 @@ impl MultiSourceLyricsService {
         query: &TrackQuery,
         lyrics: &Lyrics,
     ) -> Option<Lyrics> {
+        self.translate_recording(query, lyrics, None).await
+    }
+
+    pub async fn translate_recording(
+        &self,
+        query: &TrackQuery,
+        lyrics: &Lyrics,
+        song_id: Option<u64>,
+    ) -> Option<Lyrics> {
         if !self.is_auto_translate_enabled() {
             return None;
         }
@@ -198,9 +207,73 @@ impl MultiSourceLyricsService {
         normalize_lyrics_to_simplified(&mut updated);
         updated.recompute_flags();
         if let Some(store) = &self.store {
-            store.put_lyrics(query, Some(&updated));
+            store.put_recording(query, song_id, Some(&updated));
         }
         Some(updated)
+    }
+
+    /// 已经上屏的逐行歌词可在后台补齐时间，录音编号及原文保持不变。
+    pub async fn refresh_word_times(
+        &self, query: &TrackQuery, lyrics: &Lyrics, song_id: Option<u64>,
+    ) -> Option<Lyrics> {
+        let store = self.store.as_ref()?;
+        if !self.is_chinese_source_enabled() || lyrics.has_word_timing || !lyrics.is_synced()
+            || !store.claim_timing_refresh(query, song_id)
+        {
+            return None;
+        }
+        let fetch = async {
+            if let Some(id) = song_id {
+                self.netease.fetch_by_song_id(id, query.duration_secs).await
+            } else {
+                self.netease.fetch(query).await
+            }
+        };
+        let mut donor = tokio::time::timeout(self.per_source_timeout, fetch).await.ok()?.ok()??;
+        if !self.is_chinese_source_enabled() { return None; }
+        normalize_lyrics_to_simplified(&mut donor);
+        let CacheLookup::Hit(mut current) = store.get_recording(query, song_id) else { return None };
+        if current.synced.len() != lyrics.synced.len()
+            || current.synced.iter().zip(&lyrics.synced).any(|(a,b)| a.time != b.time || a.text != b.text)
+            || fill_word_times(&mut current, &donor) == 0
+        {
+            return None;
+        }
+        store.put_recording(query, song_id, Some(&current));
+        Some(current)
+    }
+
+    /// 声纹提供的录音编号优先于同名版本的搜索缓存，失败后仍允许其他来源提供同步歌词。
+    pub async fn lookup_recording(
+        &self, query: &TrackQuery, song_id: Option<u64>,
+    ) -> (Option<u64>, Result<Option<Lyrics>, LyricsError>) {
+        let Some(id) = song_id.filter(|id| *id > 0 && self.is_chinese_source_enabled()) else {
+            return (None, self.get(query).await);
+        };
+        if let Some(store) = &self.store {
+            if let CacheLookup::Hit(lyrics) = store.get_recording(query, Some(id)) {
+                if lyrics.is_synced() { return (Some(id), Ok(Some(lyrics))); }
+            }
+        }
+        let lookup = self.netease.fetch_by_song_id(id, query.duration_secs);
+        if let Ok(Ok(Some(mut lyrics))) = tokio::time::timeout(Duration::from_millis(900), lookup).await {
+            if lyrics.is_synced() && self.is_chinese_source_enabled() {
+                propagate_repeated_line_translations(&mut lyrics.synced);
+                normalize_lyrics_to_simplified(&mut lyrics);
+                lyrics.recompute_flags();
+                if !lyrics.has_word_timing {
+                    if let Some(CacheLookup::Hit(cached)) = self.store.as_ref().map(|s| s.get_lyrics(query)) {
+                        fill_word_times(&mut lyrics, &cached);
+                    }
+                }
+                log::info!("[LYR] 网易云按录音编号取词，同步行={}", lyrics.synced.len());
+                if let Some(store) = &self.store {
+                    store.put_recording(query, Some(id), Some(&lyrics));
+                }
+                return (Some(id), Ok(Some(lyrics)));
+            }
+        }
+        (None, self.get(query).await)
     }
 
     /// 优先查 SQLite 缓存；未命中时并发请求 LRCLIB、网易云与酷狗，
@@ -209,10 +282,14 @@ impl MultiSourceLyricsService {
         if let Some(store) = &self.store {
             match store.get_lyrics(query) {
                 CacheLookup::Hit(mut cached) => {
+                    log::info!("[LYR] 缓存来源={} 同步行={} 逐字={}", cached.source, cached.synced.len(), cached.has_word_timing);
                     normalize_lyrics_to_simplified(&mut cached);
                     return Ok(Some(cached));
                 }
-                CacheLookup::KnownMiss => return Ok(None),
+                CacheLookup::KnownMiss => {
+                    log::info!("[LYR] 暂无匹配，等待缓存过期");
+                    return Ok(None);
+                }
                 CacheLookup::Unknown => {}
             }
         }
@@ -288,9 +365,11 @@ impl MultiSourceLyricsService {
             }
         }
 
+        log::info!("[LYR] 中文源={use_cn} 返回={:?}", candidates.iter()
+            .map(|l| (&l.source, l.synced.len(), l.has_word_timing)).collect::<Vec<_>>());
         let donors: Vec<Lyrics> = candidates
             .iter()
-            .filter(|c| c.has_translation && c.is_synced())
+            .filter(|c| (c.has_translation || c.has_word_timing) && c.is_synced())
             .cloned()
             .collect();
 
@@ -304,11 +383,15 @@ impl MultiSourceLyricsService {
             if lyrics.is_synced() {
                 for donor in &donors {
                     if donor.source != lyrics.source {
-                        merge_translations_from_donor(&mut lyrics.synced, &donor.synced);
+                        if donor.has_translation {
+                            merge_translations_from_donor(&mut lyrics.synced, &donor.synced);
+                        }
+                        fill_word_times(&mut lyrics, donor);
                     }
                 }
                 propagate_repeated_line_translations(&mut lyrics.synced);
             }
+            log::info!("[LYR] 选用={} 同步行={} 逐字={}", lyrics.source, lyrics.synced.len(), lyrics.has_word_timing);
             normalize_lyrics_to_simplified(&mut lyrics);
             lyrics.recompute_flags();
             if let Some(store) = &self.store {
@@ -328,6 +411,53 @@ impl MultiSourceLyricsService {
     }
 }
 
+// 只借用文字、句首和前后顺序相符的时间，不用其他版本替换原词。
+pub(crate) fn fill_word_times(target: &mut Lyrics, donor: &Lyrics) -> usize {
+    if !donor.has_word_timing || target.synced.len() < 3
+        || target.duration_secs.zip(donor.duration_secs).is_some_and(|(a,b)| (a-b).abs() > 1.)
+    {
+        return 0;
+    }
+    let mut matches = Vec::new();
+    let mut index = 0;
+    for (i, line) in target.synced.iter().enumerate() {
+        if line.text.trim().is_empty() { continue; }
+        while index < donor.synced.len() && donor.synced[index].time < line.time - 0.24 {
+            index += 1;
+        }
+        let Some(other) = donor.synced.get(index) else { break };
+        if (other.time - line.time).abs() <= 0.24 && other.text.trim() == line.text.trim() {
+            matches.push((i, index));
+            index += 1;
+        }
+    }
+    if matches.len() < 3 || matches.len() * 2 < target.synced.len() { return 0; }
+    let mut count = 0;
+    for (i, j) in matches {
+        let src = &donor.synced[j];
+        let next = target.synced.get(i + 1).map_or(f64::INFINITY, |l| l.time);
+        let line = &mut target.synced[i];
+        let delta = line.time - src.time;
+        let end = line.end_time.unwrap_or(next).min(next);
+        if !line.words.is_empty() || src.words.len() < 2
+            || src.words.iter().any(|w| !w.start.is_finite() || !w.end.is_finite()
+                || w.end <= w.start || w.start < src.time || w.end + delta > end + 0.05)
+            || src.words.windows(2).any(|pair| pair[1].start < pair[0].start)
+            || src.words.iter().map(|w| w.text.as_str()).collect::<String>().trim() != line.text.trim()
+        {
+            continue;
+        }
+        line.words.clone_from(&src.words);
+        for word in &mut line.words {
+            word.start += delta;
+            word.end += delta;
+        }
+        count += 1;
+    }
+    if count > 0 { target.recompute_flags(); }
+    count
+}
+
 fn contains_cjk(text: &str) -> bool {
     text.chars()
         .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3040}'..='\u{30FF}').contains(&c))
@@ -341,7 +471,8 @@ fn score_lyrics(query: &TrackQuery, lyrics: &Lyrics) -> f64 {
         score += 20.0;
     }
     if lyrics.has_word_timing {
-        score += 25.0;
+        let timed = lyrics.synced.iter().filter(|l| l.words.len() >= 2).count();
+        score += 25.0 * timed as f64 / lyrics.synced.len().max(1) as f64;
     }
     if lyrics.has_translation {
         score += 18.0;
@@ -374,6 +505,27 @@ mod tests {
     use super::*;
     use crate::lrc::parse_lrc;
     use async_trait::async_trait;
+
+    #[test]
+    fn fills_only_matching_recording_and_preserves_existing_words() {
+        let mut original = Lyrics {
+            synced: parse_lrc("[00:01.10]清晨\n[00:04.00]海边\n[00:07.00]回家\n[00:10.00]远方"),
+            ..Default::default()
+        };
+        let mut donor = Lyrics {
+            synced: crate::parse_yrc("[1000,2000](1000,800,0)清(1800,1200,0)晨\n[4000,2000](4000,800,0)海(4800,1200,0)边\n[7000,2000](7000,800,0)回(7800,1200,0)家\n[10000,2000](10000,800,0)大(10800,1200,0)海"),
+            ..Default::default()
+        };
+        donor.recompute_flags();
+        let mut live = original.clone();
+        live.synced[0].time = 0.;
+        assert_eq!(fill_word_times(&mut live, &donor), 0);
+        assert_eq!(fill_word_times(&mut original, &donor), 3);
+        assert_eq!(original.synced[0].words[0].start, 1.1);
+        assert!(original.synced[3].words.is_empty());
+        assert!(original.has_word_timing);
+        assert_eq!(fill_word_times(&mut original, &donor), 0);
+    }
 
     struct StubProvider {
         id: &'static str,
@@ -498,5 +650,111 @@ mod tests {
             .translation
             .as_deref()
             .is_some_and(|t| t.contains("完整翻译")));
+    }
+
+    #[tokio::test]
+    async fn exact_id_beats_cached_miss_but_respects_source_setting() {
+        let q = TrackQuery {
+            title: "时过境迁".into(),
+            artist: "苏艺馨Chency".into(),
+            album: None,
+            duration_secs: None,
+        };
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        store.put_lyrics(&q, None);
+        let stub = Arc::new(StubProvider {
+            id: "none",
+            result: Ok(None),
+        });
+        let svc =
+            MultiSourceLyricsService::with_providers(stub.clone(), stub, Some(store.clone()), true);
+        for id in [2078101758, 3447077863] {
+            let lyrics = Lyrics {
+                synced: parse_lrc(&format!("[00:01.00]{id}")),
+                source: "netease".into(),
+                ..Default::default()
+            };
+            store.put_recording(&q, Some(id), Some(&lyrics));
+        }
+        for id in [3447077863, 2078101758] {
+            let l = svc.lookup_recording(&q, Some(id)).await.1.unwrap().unwrap();
+            assert_eq!(l.synced[0].text, id.to_string());
+        }
+        svc.set_chinese_source_enabled(false);
+        assert!(svc
+            .lookup_recording(&q, Some(2078101758))
+            .await
+            .1
+            .unwrap()
+            .is_none());
+        assert!(svc.get(&q).await.unwrap().is_none());
+    }
+    #[tokio::test]
+    #[ignore = "显式联网检查网易云歌曲编号对应的同步歌词"]
+    async fn exact_lyrics_live() {
+        let svc = MultiSourceLyricsService::new(None, true);
+        for (id, duration) in [
+            (3412835914, 237.599),
+            (2078101758, 269.117),
+            (3447077863, 236.818),
+            (431610389, 249.236),
+        ] {
+            let q = TrackQuery {
+                title: String::new(),
+                artist: String::new(),
+                album: None,
+                duration_secs: Some(duration),
+            };
+            let l = svc.lookup_recording(&q, Some(id)).await.1.unwrap().unwrap();
+            println!(
+                "LYRIC {id} {} {} {}",
+                l.source,
+                l.synced.len(),
+                l.has_word_timing
+            );
+            assert_eq!(l.source, "netease");
+            assert!(l.is_synced());
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_fallback_keeps_its_own_cache_key() {
+        let q = TrackQuery {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_secs: None,
+        };
+        let store = Arc::new(LocalStore::open_in_memory().unwrap());
+        let source = Arc::new(StubProvider {
+            id: "lrclib",
+            result: Ok(Some(Lyrics {
+                synced: parse_lrc("[00:01.00]Take one step"),
+                source: "lrclib".into(),
+                ..Default::default()
+            })),
+        });
+        let ne = Arc::new(StubProvider {
+            id: "netease",
+            result: Ok(None),
+        });
+        let svc = MultiSourceLyricsService::with_providers_and_translator(
+            source,
+            ne,
+            Arc::new(StubTranslator),
+            Some(store.clone()),
+            true,
+            true,
+        );
+        let (actual, lyrics) = svc.lookup_recording(&q, Some(123)).await;
+        assert!(actual.is_none());
+        svc.translate_recording(&q, &lyrics.unwrap().unwrap(), actual)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get_recording(&q, Some(123)),
+            CacheLookup::Unknown
+        ));
+        assert!(matches!(store.get_lyrics(&q),CacheLookup::Hit(l) if l.has_translation));
     }
 }

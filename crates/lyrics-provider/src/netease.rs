@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::lrc::{merge_translation, parse_lrc, parse_yrc, Lyrics};
 use crate::normalize::{
     artists_overlap, clean_title, is_cross_script_artist_pair, normalize_text, title_matches,
-    version_compatible,
+    recording_compatible,
 };
 use crate::{LyricsError, LyricsProvider, TrackQuery};
 
@@ -119,11 +119,26 @@ impl NeteaseProvider {
             ));
         }
 
-        let parsed: NeteaseSearchResponse = resp
-            .json()
-            .await
+        let body: serde_json::Value = resp.json().await
+            .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
+        if matches!(body.get("code").and_then(|n| n.as_u64()), Some(405 | 429)) {
+            return Err(LyricsError::RateLimited(PROVIDER_ID.into()));
+        }
+        let parsed: NeteaseSearchResponse = serde_json::from_value(body)
             .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
         Ok(parsed.result.map(|r| r.songs).unwrap_or_default())
+    }
+
+    async fn lookup_artist(&self, name: &str) -> Result<Option<String>, LyricsError> {
+        let response = self.http.get("https://music.163.com/api/search/get/web")
+            .header("Referer", "https://music.163.com/")
+            .query(&[("s", name), ("type", "100"), ("limit", "10"), ("offset", "0")])
+            .send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| LyricsError::Network(e.without_url().to_string()))?
+            .json::<serde_json::Value>().await
+            .map_err(|e| LyricsError::BadResponse(PROVIDER_ID.into(), e.to_string()))?;
+        Ok(verified_artist(name, &response))
     }
 
     async fn fetch_lyric_by_id(&self, song_id: u64) -> Result<NeteaseLyricResponse, LyricsError> {
@@ -134,9 +149,9 @@ impl NeteaseProvider {
             .header("Referer", "https://music.163.com/")
             .query(&[
                 ("id", id_str.as_str()),
-                ("lv", "1"),
-                ("tv", "1"),
-                ("yv", "1"),
+                ("lv", "-1"),
+                ("tv", "-1"),
+                ("yv", "-1"),
             ])
             .send()
             .await
@@ -155,11 +170,27 @@ impl NeteaseProvider {
     }
 }
 
+// 跨语言艺名需由歌手目录中的完整别名证实，不采用同名搜索排名。
+fn verified_artist(name: &str, response: &serde_json::Value) -> Option<String> {
+    let target = normalize_text(name);
+    let mut matches = response.get("result")?.get("artists")?.as_array()?.iter()
+        .filter_map(|artist| {
+            let canonical = artist.get("name")?.as_str()?;
+            let aliases = artist.get("alias")?.as_array()?;
+            (is_cross_script_artist_pair(name, canonical)
+                && aliases.iter().filter_map(|v| v.as_str()).any(|v| normalize_text(v) == target))
+                .then_some(canonical)
+        });
+    let first = matches.next()?;
+    matches.all(|other| other == first).then(|| first.to_string())
+}
+
 /// 根据清洗后的歌名、歌手一致性、版本标签与时长误差对网易云候选曲目严格排序。
 pub fn rank_netease_songs<'a>(
     query: &TrackQuery,
     songs: &'a [NeteaseSong],
 ) -> Vec<&'a NeteaseSong> {
+    let language = crate::normalize::language(&query.title, query.album.as_deref());
     let target_title = normalize_text(&query.title);
     let mut scored: Vec<(&NeteaseSong, f64)> = Vec::new();
 
@@ -178,10 +209,11 @@ pub fn rank_netease_songs<'a>(
             .join(", ");
         let cand_dur = (song.duration > 0).then_some(song.duration as f64 / 1000.0);
 
-        if !version_compatible(&query.title, query.duration_secs, &song.name, cand_dur) {
+        if !recording_compatible(query, &song.name, song.album.as_ref().map(|a| a.name.as_str()), cand_dur) {
             continue;
         }
 
+        let candidate_language = crate::normalize::language(&song.name, song.album.as_ref().map(|a| a.name.as_str()));
         let artist_ok = artists_overlap(&query.artist, &cand_artists);
         let cross_script = is_cross_script_artist_pair(&query.artist, &cand_artists);
         let dur_diff = match (query.duration_secs, cand_dur) {
@@ -219,6 +251,7 @@ pub fn rank_netease_songs<'a>(
                 score -= diff * 6.0;
             }
         }
+        if language.is_some() && language == candidate_language { score += 20.; }
         if let (Some(qa), Some(ca)) = (&query.album, song.album.as_ref().map(|a| &a.name)) {
             if normalize_text(qa) == normalize_text(ca) {
                 score += 12.0;
@@ -240,22 +273,121 @@ pub fn select_best_netease_song<'a>(
     rank_netease_songs(query, songs).into_iter().next()
 }
 
+fn parse_recording(lyric_resp: NeteaseLyricResponse, cand_dur: Option<f64>) -> Lyrics {
+    let yrc_text = lyric_resp
+        .yrc
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+    let lrc_text = lyric_resp
+        .lrc
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+    let tlyric_text = lyric_resp
+        .tlyric
+        .and_then(|f| f.lyric)
+        .filter(|s| !s.trim().is_empty());
+
+    let mut lines = if let Some(ref yrc) = yrc_text {
+        let parsed = parse_yrc(yrc);
+        if !parsed.is_empty() {
+            parsed
+        } else {
+            lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+        }
+    } else {
+        lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
+    };
+
+    if let Some(ref tl) = tlyric_text {
+        merge_translation(&mut lines, tl);
+    }
+
+    let mut lyrics = Lyrics {
+        synced: lines,
+        plain: lrc_text.map(|raw| {
+            parse_lrc(&raw)
+                .into_iter()
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        instrumental: false,
+        has_word_timing: false,
+        has_translation: false,
+        duration_secs: cand_dur,
+        source: PROVIDER_ID.to_string(),
+    };
+    lyrics.recompute_flags();
+    lyrics
+}
+
 #[async_trait]
 impl LyricsProvider for NeteaseProvider {
     fn id(&self) -> &'static str {
         PROVIDER_ID
     }
 
+    async fn fetch_by_song_id(&self, song_id: u64, duration: Option<f64>) -> Result<Option<Lyrics>, LyricsError> {
+        let data = self.fetch_lyric_by_id(song_id).await?;
+        if data.nolyric { return Ok(None); }
+        let lyrics = parse_recording(data, duration);
+        Ok(lyrics.is_synced().then_some(lyrics))
+    }
+
     async fn fetch(&self, query: &TrackQuery) -> Result<Option<Lyrics>, LyricsError> {
-        let songs = self.search_songs(query).await?;
-        let ranked = rank_netease_songs(query, &songs);
+        let started = std::time::Instant::now();
+        let mut lookup = query.clone();
+        if !crate::zh::contains_japanese_kana(&lookup.title) {
+            lookup.title = crate::to_simplified_chinese(&lookup.title);
+        }
+        let mut songs = self.search_songs(&lookup).await?;
+        if rank_netease_songs(&lookup, &songs).is_empty() && (
+            (songs.is_empty() && query.artist.is_ascii()) || songs.iter().any(|song| {
+                title_matches(&lookup.title, &song.name)
+                    && song.artists.iter().any(|a| is_cross_script_artist_pair(&query.artist, &a.name))
+            })
+        ) {
+            let primary = query.artist.split([',', '&', '/', ';', '、']).next().unwrap_or("").trim();
+            if let Some(name) = self.lookup_artist(primary).await? {
+                lookup.artist = name;
+                if rank_netease_songs(&lookup, &songs).is_empty() {
+                    songs = self.search_songs(&lookup).await?;
+                }
+                log::info!("[LYR] 已核对跨语言艺名");
+            }
+        }
+        let ranked = rank_netease_songs(&lookup, &songs);
+        log::info!("[LYR] 网易云 搜索={} 匹配={}", songs.len(), ranked.len());
+        let mut failure = None;
         let mut fallback_instrumental: Option<Lyrics> = None;
+        let mut synced: Option<Lyrics> = None;
+        let mut first_tags = Vec::new();
 
         // 依次尝试前 3 个高匹配候选，避免首条无歌词或版权空壳直接放弃
         for best in ranked.into_iter().take(3) {
             let cand_dur = (best.duration > 0).then_some(best.duration as f64 / 1000.0);
-            let Ok(lyric_resp) = self.fetch_lyric_by_id(best.id).await else {
-                continue;
+            if let Some(first) = synced.as_mut() {
+                // 仅再查一个时长相近且版本标记相同的录音，保留首选版本的原文和翻译。
+                if started.elapsed() > Duration::from_secs(4) { break; }
+                if !cand_dur.zip(first.duration_secs).is_some_and(|(a,b)| (a-b).abs() <= 1.)
+                    || first_tags != crate::extract_version_tags(&lookup.title)
+                    || first_tags != crate::extract_version_tags(&best.name)
+                {
+                    continue;
+                }
+                if let Ok(Ok(Some(extra))) = tokio::time::timeout(
+                    Duration::from_millis(300), self.fetch_by_song_id(best.id, cand_dur),
+                ).await {
+                    crate::service::fill_word_times(first, &extra);
+                }
+                break;
+            }
+            let lyric_resp = match self.fetch_lyric_by_id(best.id).await {
+                Ok(response) => response,
+                Err(e) => {
+                    failure = Some(e);
+                    continue;
+                }
             };
 
             if lyric_resp.nolyric {
@@ -273,56 +405,18 @@ impl LyricsProvider for NeteaseProvider {
                 continue;
             }
 
-            let yrc_text = lyric_resp
-                .yrc
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-            let lrc_text = lyric_resp
-                .lrc
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-            let tlyric_text = lyric_resp
-                .tlyric
-                .and_then(|f| f.lyric)
-                .filter(|s| !s.trim().is_empty());
-
-            let mut lines = if let Some(ref yrc) = yrc_text {
-                let parsed = parse_yrc(yrc);
-                if !parsed.is_empty() {
-                    parsed
-                } else {
-                    lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
-                }
-            } else {
-                lrc_text.as_deref().map(parse_lrc).unwrap_or_default()
-            };
-
-            if let Some(ref tl) = tlyric_text {
-                merge_translation(&mut lines, tl);
-            }
-
-            let mut lyrics = Lyrics {
-                synced: lines,
-                plain: lrc_text.map(|raw| {
-                    parse_lrc(&raw)
-                        .into_iter()
-                        .map(|l| l.text)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }),
-                instrumental: false,
-                has_word_timing: false,
-                has_translation: false,
-                duration_secs: cand_dur,
-                source: PROVIDER_ID.to_string(),
-            };
-            lyrics.recompute_flags();
-
+            let lyrics = parse_recording(lyric_resp, cand_dur);
             if lyrics.is_synced() {
-                return Ok(Some(lyrics));
+                if lyrics.has_word_timing { return Ok(Some(lyrics)); }
+                first_tags = crate::extract_version_tags(&best.name);
+                synced = Some(lyrics);
             }
         }
 
+        if synced.is_some() { return Ok(synced); }
+        if let Some(e) = failure {
+            return Err(e);
+        }
         Ok(fallback_instrumental)
     }
 }
@@ -330,6 +424,18 @@ impl LyricsProvider for NeteaseProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifies_cross_script_alias_without_trusting_a_similar_name() {
+        let mut result = serde_json::json!({"result":{"artists":[
+            {"name":"陈奕迅","alias":["Eason Chan"]},
+            {"name":"同名歌手","alias":["Eason Chan Band"]}
+        ]}});
+        assert_eq!(verified_artist("Eason Chan", &result).as_deref(), Some("陈奕迅"));
+        assert!(verified_artist("Eason", &result).is_none());
+        result["result"]["artists"][1]["alias"][0] = "Eason Chan".into();
+        assert!(verified_artist("Eason Chan", &result).is_none());
+    }
 
     #[test]
     fn selects_studio_version_over_live_by_duration() {

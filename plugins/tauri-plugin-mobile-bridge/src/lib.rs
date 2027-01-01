@@ -36,6 +36,7 @@ pub struct MobilePermissions {
     pub playback_capture_supported: bool,
     pub playback_capture_granted: bool,
     pub pip_supported: bool,
+    pub live_activity: String,
 }
 
 /// Android 原生拉起系统 APK 安装器结果。
@@ -65,10 +66,16 @@ pub struct OverlayLyricPayload {
     pub title: String,
     pub artist: String,
     #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
     pub prev_line: String,
     pub current_line: String,
     pub next_line: String,
     pub translation: String,
+    #[serde(default)]
+    pub line_id: u32,
+    #[serde(default)]
+    pub line_progress_pct: u8,
     pub playing: bool,
     pub state: String,
     #[serde(default = "default_overlay_layout")]
@@ -77,6 +84,8 @@ pub struct OverlayLyricPayload {
     pub opacity_pct: u8,
     #[serde(default = "default_overlay_theme")]
     pub theme: String,
+    #[serde(default)]
+    pub click_through: bool,
 }
 
 impl Default for OverlayLyricPayload {
@@ -84,15 +93,19 @@ impl Default for OverlayLyricPayload {
         Self {
             title: String::new(),
             artist: String::new(),
+            cover_url: String::new(),
             prev_line: String::new(),
             current_line: String::new(),
             next_line: String::new(),
             translation: String::new(),
+            line_id: 0,
+            line_progress_pct: 0,
             playing: false,
             state: String::new(),
             layout: default_overlay_layout(),
             opacity_pct: default_overlay_opacity_pct(),
             theme: default_overlay_theme(),
+            click_through: false,
         }
     }
 }
@@ -138,6 +151,33 @@ pub enum MobileNativeEvent {
         #[serde(default)]
         error: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
+    OverlayState {
+        active: bool,
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OverlayAction {
+        action: String,
+        #[serde(default)]
+        delta_ms: i64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Diagnostic {
+        #[serde(default)]
+        category: String,
+        #[serde(default)]
+        message: String,
+    },
+}
+
+/// 移动端原生侧除音频与媒体会话外的扩展回调事件（悬浮窗状态同步、悬浮工具栏操作、真机诊断日志）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobileAuxEvent {
+    OverlayState { active: bool, reason: String },
+    OverlayAction { action: String, delta_ms: i64 },
+    Diagnostic { category: String, message: String },
 }
 
 fn default_true() -> bool {
@@ -186,6 +226,16 @@ pub fn dispatch_native_event(
     event: MobileNativeEvent,
     audio: &ExternalAudioHandle,
     on_media: &(dyn Fn(Option<MediaSessionInfo>) + Send + Sync),
+) {
+    dispatch_native_event_with_aux(event, audio, on_media, None);
+}
+
+/// 将单条移动端原生事件路由到音频缓冲、媒体会话以及扩展悬浮窗/诊断回调。
+pub fn dispatch_native_event_with_aux(
+    event: MobileNativeEvent,
+    audio: &ExternalAudioHandle,
+    on_media: &(dyn Fn(Option<MediaSessionInfo>) + Send + Sync),
+    on_aux: Option<&(dyn Fn(MobileAuxEvent) + Send + Sync)>,
 ) {
     match event {
         MobileNativeEvent::AudioChunk {
@@ -247,6 +297,21 @@ pub fn dispatch_native_event(
                 audio.clear_error();
             }
         }
+        MobileNativeEvent::OverlayState { active, reason } => {
+            if let Some(cb) = on_aux {
+                cb(MobileAuxEvent::OverlayState { active, reason });
+            }
+        }
+        MobileNativeEvent::OverlayAction { action, delta_ms } => {
+            if let Some(cb) = on_aux {
+                cb(MobileAuxEvent::OverlayAction { action, delta_ms });
+            }
+        }
+        MobileNativeEvent::Diagnostic { category, message } => {
+            if let Some(cb) = on_aux {
+                cb(MobileAuxEvent::Diagnostic { category, message });
+            }
+        }
     }
 }
 
@@ -259,17 +324,23 @@ pub struct MobileBridge<R: Runtime> {
 }
 
 impl<R: Runtime> MobileBridge<R> {
-    /// 绑定音频流与媒体会话事件通道（仅移动端有效）。
+    /// 绑定音频流、媒体会话与悬浮窗/诊断扩展事件通道（仅移动端有效）。
     #[cfg(mobile)]
-    pub async fn attach_stream(
+    pub async fn attach_stream_with_aux(
         &self,
         audio: ExternalAudioHandle,
         on_media: Arc<dyn Fn(Option<MediaSessionInfo>) + Send + Sync>,
+        on_aux: Option<Arc<dyn Fn(MobileAuxEvent) + Send + Sync>>,
     ) -> Result<(), String> {
         let channel = Channel::<serde_json::Value>::new(move |body| {
             if let InvokeResponseBody::Json(raw) = body {
                 match serde_json::from_str::<MobileNativeEvent>(&raw) {
-                    Ok(ev) => dispatch_native_event(ev, &audio, on_media.as_ref()),
+                    Ok(ev) => dispatch_native_event_with_aux(
+                        ev,
+                        &audio,
+                        on_media.as_ref(),
+                        on_aux.as_deref(),
+                    ),
                     Err(err) => log::debug!("忽略无法解析的移动端事件: {err}"),
                 }
             }
@@ -286,13 +357,23 @@ impl<R: Runtime> MobileBridge<R> {
     }
 
     #[cfg(not(mobile))]
+    pub async fn attach_stream_with_aux(
+        &self,
+        audio: ExternalAudioHandle,
+        on_media: Arc<dyn Fn(Option<MediaSessionInfo>) + Send + Sync>,
+        on_aux: Option<Arc<dyn Fn(MobileAuxEvent) + Send + Sync>>,
+    ) -> Result<(), String> {
+        let _ = (audio, on_media, on_aux);
+        Ok(())
+    }
+
+    /// 绑定音频流与媒体会话事件通道（仅移动端有效）。
     pub async fn attach_stream(
         &self,
         audio: ExternalAudioHandle,
         on_media: Arc<dyn Fn(Option<MediaSessionInfo>) + Send + Sync>,
     ) -> Result<(), String> {
-        let _ = (audio, on_media);
-        Ok(())
+        self.attach_stream_with_aux(audio, on_media, None).await
     }
 
     /// 启动移动端音频采集（`auto` / `system-loopback` / `microphone`）。
@@ -373,6 +454,54 @@ impl<R: Runtime> MobileBridge<R> {
         Ok(())
     }
 
+    /// 开启或关闭 iOS 灵动岛与锁屏实时活动歌词（仅 iOS 16.2+ 有效）。
+    #[cfg(target_os = "ios")]
+    pub async fn set_live_activity_enabled(&self, enabled: bool) -> Result<bool, String> {
+        let val: serde_json::Value = self
+            .handle
+            .run_mobile_plugin_async(
+                "setLiveActivityEnabled",
+                serde_json::json!({ "enabled": enabled }),
+            )
+            .await
+            .map_err(|err| format!("切换灵动岛实时歌词失败: {err}"))?;
+        Ok(val
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(enabled))
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub async fn set_live_activity_enabled(&self, enabled: bool) -> Result<bool, String> {
+        let _ = enabled;
+        Ok(false)
+    }
+
+    #[cfg(target_os = "ios")]
+    pub async fn send_diagnostics(&self, text: &str, share: bool) -> Result<bool, String> {
+        let result: serde_json::Value = self.handle
+            .run_mobile_plugin_async("sendDiagnostics", serde_json::json!({ "text": text, "share": share }))
+            .await
+            .map_err(|err| err.to_string())?;
+        result.get("sent").and_then(|v| v.as_bool()).ok_or_else(|| "日志操作未完成".into())
+    }
+
+    /// 采集移动端原生窗口尺寸、安全区与音频会话实时诊断信息。
+    #[cfg(mobile)]
+    pub async fn collect_native_diagnostics(&self) -> Result<String, String> {
+        let val: serde_json::Value = self
+            .handle
+            .run_mobile_plugin_async("collectDiagnostics", serde_json::json!({}))
+            .await
+            .map_err(|err| format!("采集移动端诊断信息失败: {err}"))?;
+        Ok(val.to_string())
+    }
+
+    #[cfg(not(mobile))]
+    pub async fn collect_native_diagnostics(&self) -> Result<String, String> {
+        Ok("{}".to_string())
+    }
+
     /// 查询移动端各项系统权限状态。
     #[cfg(mobile)]
     pub async fn get_permissions(&self) -> Result<MobilePermissions, String> {
@@ -392,6 +521,7 @@ impl<R: Runtime> MobileBridge<R> {
             playback_capture_supported: false,
             playback_capture_granted: false,
             pip_supported: false,
+            live_activity: "unsupported".to_string(),
         })
     }
 
@@ -532,6 +662,44 @@ mod tests {
         assert_eq!(
             audio.source().error().as_deref(),
             Some("请先授予麦克风权限")
+        );
+
+        let aux_seen = Arc::new(Mutex::new(Vec::<MobileAuxEvent>::new()));
+        let aux_clone = aux_seen.clone();
+        let on_aux = move |ev: MobileAuxEvent| {
+            aux_clone.lock().unwrap().push(ev);
+        };
+        let ov_ev: MobileNativeEvent = serde_json::from_str(
+            r#"{"type":"overlayState","active":false,"reason":"pip_stopped"}"#,
+        )
+        .unwrap();
+        dispatch_native_event_with_aux(ov_ev, &audio, &on_media, Some(&on_aux));
+        let act_ev: MobileNativeEvent = serde_json::from_str(
+            r#"{"type":"overlayAction","action":"adjustOffset","deltaMs":-100}"#,
+        )
+        .unwrap();
+        dispatch_native_event_with_aux(act_ev, &audio, &on_media, Some(&on_aux));
+        let diag_ev: MobileNativeEvent = serde_json::from_str(
+            r#"{"type":"diagnostic","category":"layout","message":"webview=393x852"}"#,
+        )
+        .unwrap();
+        dispatch_native_event_with_aux(diag_ev, &audio, &on_media, Some(&on_aux));
+
+        let seen = aux_seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[0],
+            MobileAuxEvent::OverlayState {
+                active: false,
+                reason: "pip_stopped".into()
+            }
+        );
+        assert_eq!(
+            seen[1],
+            MobileAuxEvent::OverlayAction {
+                action: "adjustOffset".into(),
+                delta_ms: -100
+            }
         );
     }
 }

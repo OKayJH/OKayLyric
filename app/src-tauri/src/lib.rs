@@ -22,7 +22,7 @@ use lyrics_provider::{HistoryItem, LocalStore, MultiSourceLyricsService};
 use peer_client::{
     parse_peer_target, PeerClient, RemoteFrame, RemoteSyncStatus, SharedStatePayload,
 };
-use recognizer::{RecognizerChain, ShazamRecognizer};
+use recognizer::{NeteaseRecognizer, RecognizerChain, ShazamRecognizer};
 use relay::{RelayHost, RelayStatus};
 use serde::Serialize;
 use settings::{AppPaths, AppSettings, LayoutMode, ShortcutSettings, ThemeMode};
@@ -54,7 +54,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 #[cfg(mobile)]
 use audio_capture::ExternalAudioHandle;
 #[cfg(mobile)]
-use tauri_plugin_mobile_bridge::OverlayLyricPayload;
+use tauri_plugin_mobile_bridge::{MobileAuxEvent, OverlayLyricPayload};
 
 #[cfg(desktop)]
 const MULTI_DEFAULT_SIZE: (f64, f64) = (440.0, 620.0);
@@ -104,6 +104,10 @@ struct AppState {
     remote_status: Arc<Mutex<RemoteSyncStatus>>,
     remote_latest: Arc<Mutex<Option<RemoteFrame>>>,
     mobile_permissions: Mutex<MobilePermissions>,
+    #[cfg(mobile)]
+    live_started: tokio::sync::Notify,
+    diag_client: Mutex<String>,
+    diag_native: Mutex<String>,
     updater: Arc<UpdateManager>,
 }
 
@@ -260,6 +264,74 @@ impl AppState {
             log::warn!("保存应用配置失败: {err}");
         }
     }
+
+    fn build_diagnostic_json(&self) -> String {
+        let (snap, _) = self.effective_snapshot_and_palette();
+        let settings = self.settings.lock().unwrap().clone();
+        let perms = self.mobile_permissions.lock().unwrap().clone();
+        let client_diag = self.diag_client.lock().unwrap().clone();
+        let native_diag = self.diag_native.lock().unwrap().clone();
+        let device_name = resolved_device_name(&settings);
+        let (logs, log_source) = logging::diagnostic_logs(&self.paths.log_file);
+
+        let report = serde_json::json!({
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "platform": current_platform_kind(),
+            "deviceName": device_name,
+            "state": snap.state,
+            "mode": snap.mode,
+            "monitoringPaused": snap.monitoring_paused,
+            "playbackPaused": snap.playback_paused,
+            "track": snap.track.as_ref().map(|t| format!("{} - {}", t.title, t.artist)),
+            "positionSecs": snap.position_secs,
+            "rate": snap.rate,
+            "level": snap.level,
+            "lastRttMs": snap.last_rtt_ms,
+            "activeDevice": snap.active_device_name,
+            "notice": snap.notice,
+            "settings": {
+                "audioMode": settings.audio_mode,
+                "layout": settings.layout,
+                "theme": settings.theme,
+                "opacity": settings.opacity,
+                "mobileOverlayEnabled": settings.mobile_overlay_enabled,
+                "liveActivityEnabled": settings.live_activity_enabled,
+                "clickThrough": settings.click_through,
+                "holdLyrics": settings.hold_lyrics_until_next_track,
+            },
+            "permissions": perms,
+            "nativeLayout": native_diag,
+            "clientLayout": client_diag,
+            "logSource": log_source,
+            "logLineCount": logs.len(),
+            "lyricsSource": snap.lyrics.as_ref().map(|l| l.source.as_str()),
+            "syncedLines": snap.lyrics.as_ref().map_or(0, |l| l.synced.len()),
+            "hasWordTiming": snap.lyrics.as_ref().is_some_and(|l| l.has_word_timing),
+            "logs": logs,
+        });
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+/// 导出运行日志前脱敏地址中的配对口令与跨网段共享码，避免复制分享时泄露有效凭据。
+fn redact_sensitive_query(line: &str) -> String {
+    let mut out = line.to_string();
+    for key in ["token=", "code=", "accesskey="] {
+        let mut cursor = 0usize;
+        while let Some(pos) = out[cursor..].find(key) {
+            let val_start = cursor + pos + key.len();
+            let val_len = out[val_start..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .unwrap_or(out.len() - val_start);
+            if val_len > 0 {
+                out.replace_range(val_start..val_start + val_len, "***");
+                cursor = val_start + 3;
+            } else {
+                cursor = val_start;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(desktop)]
@@ -300,7 +372,7 @@ fn make_state_notifier(app: &AppHandle, state: &Arc<AppState>) -> Arc<dyn Fn() +
     })
 }
 
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "ios"))]
 fn show_brief_toast(app: &AppHandle, state: &Arc<AppState>, text: impl Into<String>) {
     *state.toast_text.lock().unwrap() = Some(text.into());
     push_state(app, state);
@@ -642,6 +714,11 @@ fn apply_desktop_backdrop(app: &AppHandle, state: &AppState) {
     };
     // 纯透明模式或极简主题（弹窗关闭时）须撤销 Windows Mica 与窗口阴影，否则背景仍会残留不透明底板
     let pure_transparent = !modal_open && (opacity <= 0.01 || theme == ThemeMode::Minimal);
+    let _ = w.set_theme(Some(if theme == ThemeMode::FrostLight {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    }));
     if pure_transparent {
         let _ = w.set_effects(None);
         let _ = w.set_shadow(false);
@@ -1147,6 +1224,19 @@ fn theme_wire_name(theme: ThemeMode) -> String {
 }
 
 #[cfg(mobile)]
+fn lyric_line_id(title: &str, artist: &str, active_idx: usize, text: &str) -> u32 {
+    let mut hash: u32 = 2166136261;
+    for part in [title.as_bytes(), b"\0", artist.as_bytes(), b"\0", text.as_bytes()] {
+        for &b in part {
+            hash ^= u32::from(b);
+            hash = hash.wrapping_mul(16777619);
+        }
+    }
+    hash ^= (active_idx as u32).wrapping_mul(2654435761);
+    (hash & 0x7FFF_FFFF).max(1)
+}
+
+#[cfg(mobile)]
 fn compute_overlay_payload(
     snap: &EngineSnapshot,
     at_pos: f64,
@@ -1154,6 +1244,8 @@ fn compute_overlay_payload(
     layout: LayoutMode,
     opacity: f32,
     theme: ThemeMode,
+    click_through: bool,
+    include_line_progress: bool,
 ) -> OverlayLyricPayload {
     let title = snap
         .track
@@ -1164,6 +1256,11 @@ fn compute_overlay_payload(
         .track
         .as_ref()
         .map(|t| t.artist.clone())
+        .unwrap_or_default();
+    let cover_url = snap
+        .track
+        .as_ref()
+        .and_then(|t| t.cover_url.clone())
         .unwrap_or_default();
     let playing = !snap.monitoring_paused && !snap.playback_paused && snap.rate > 0.0;
     let state_label = format!("{:?}", snap.state).to_lowercase();
@@ -1196,18 +1293,40 @@ fn compute_overlay_payload(
             } else {
                 String::new()
             };
+            let line_id = lyric_line_id(&title, &artist, idx, &current_line);
+            // 仅在启用灵动岛实时活动时上报句内进度，避免 Android/仅画中画模式每 250ms 产生多余跨桥调用；
+            // 暂停时保持当前进度百分比而不归零，防止灵动岛跑马灯回弹句首
+            let line_progress_pct = if include_line_progress && idx > 0 {
+                let start = lines[active].time;
+                let end = if active + 1 < lines.len() {
+                    lines[active + 1].time
+                } else {
+                    snap.track
+                        .as_ref()
+                        .and_then(|t| t.duration_secs)
+                        .unwrap_or(start + 5.0)
+                };
+                let dur = (end - start).clamp(1.2, 20.0);
+                (((at_pos - start) / dur).clamp(0.0, 1.0) * 100.0).round() as u8
+            } else {
+                0
+            };
             return OverlayLyricPayload {
                 title,
                 artist,
+                cover_url,
                 prev_line,
                 current_line,
                 next_line,
                 translation,
+                line_id,
+                line_progress_pct,
                 playing,
                 state: state_label,
                 layout: layout_str,
                 opacity_pct,
                 theme: theme_str,
+                click_through,
             };
         }
     }
@@ -1219,19 +1338,24 @@ fn compute_overlay_payload(
     } else {
         "等待播放音乐".to_string()
     };
+    let line_id = lyric_line_id(&title, &artist, 0, &current_line);
 
     OverlayLyricPayload {
         title,
         artist,
+        cover_url,
         prev_line: String::new(),
         current_line,
         next_line: String::new(),
         translation: String::new(),
+        line_id,
+        line_progress_pct: 0,
         playing,
         state: state_label,
         layout: layout_str,
         opacity_pct,
         theme: theme_str,
+        click_through,
     }
 }
 
@@ -1344,7 +1468,8 @@ async fn set_capture_mode(
         return Ok(());
     }
     let paused = state.latest.borrow().monitoring_paused;
-    restart_capture(&app, state.inner().clone(), paused, false).await
+    // 切换模式时保留当前已识别曲目与歌词时钟，避免轻点按钮或操作设置导致丢歌重识
+    restart_capture(&app, state.inner().clone(), paused, true).await
 }
 
 #[tauri::command]
@@ -1406,19 +1531,38 @@ fn set_theme(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.settings.lock().unwrap().theme = theme;
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.theme = theme;
+        s.theme_customized = true;
+    }
     state.save_settings();
     #[cfg(desktop)]
     apply_desktop_backdrop(&app, &state);
     #[cfg(mobile)]
     {
-        let (show_trans, layout, opacity) = {
+        let (show_trans, layout, opacity, click_through, live_on) = {
             let s = state.settings.lock().unwrap();
-            (s.show_translation, s.layout, s.opacity)
+            (
+                s.show_translation,
+                s.layout,
+                s.opacity,
+                s.click_through,
+                s.live_activity_enabled,
+            )
         };
         let (snap, _) = state.effective_snapshot_and_palette();
         let pos = snap.position_secs.unwrap_or(0.0).max(0.0);
-        let payload = compute_overlay_payload(&snap, pos, show_trans, layout, opacity, theme);
+        let payload = compute_overlay_payload(
+            &snap,
+            pos,
+            show_trans,
+            layout,
+            opacity,
+            theme,
+            click_through,
+            live_on,
+        );
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
             let _ = app_c.mobile_bridge().update_overlay_lyric(&payload).await;
@@ -1477,6 +1621,20 @@ async fn set_lyrics_options(
         .send(EngineCommand::SetAutoTranslateEnabled(auto_translate_active))
         .await
         .map_err(|e| e.to_string())?;
+    push_state(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_netease_recognition(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    state.cmd.send(EngineCommand::SetNeteaseRecognition(enabled))
+        .await.map_err(|e| e.to_string())?;
+    state.settings.lock().unwrap().netease_recognition_enabled = enabled;
+    state.save_settings();
     push_state(&app, &state);
     Ok(())
 }
@@ -1742,6 +1900,15 @@ async fn get_mobile_permissions(
     state: State<'_, Arc<AppState>>,
 ) -> Result<MobilePermissions, String> {
     let perms = app.mobile_bridge().get_permissions().await?;
+    #[cfg(target_os = "ios")]
+    if perms.live_activity != "granted" {
+        let was_enabled = state.settings.lock().unwrap().live_activity_enabled;
+        if was_enabled {
+            state.settings.lock().unwrap().live_activity_enabled = false;
+            state.save_settings();
+            let _ = app.mobile_bridge().set_live_activity_enabled(false).await;
+        }
+    }
     *state.mobile_permissions.lock().unwrap() = perms.clone();
     push_state(&app, &state);
     Ok(perms)
@@ -1783,7 +1950,87 @@ async fn set_mobile_overlay(
     state.settings.lock().unwrap().mobile_overlay_enabled = enabled;
     state.save_settings();
     push_state(&app, &state);
+    #[cfg(target_os = "ios")]
+    show_brief_toast(
+        &app,
+        state.inner(),
+        if enabled {
+            "已开启画中画，切到桌面或其它应用时自动浮现"
+        } else {
+            "已关闭画中画"
+        },
+    );
     Ok(enabled)
+}
+
+#[tauri::command]
+async fn set_live_activity(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let actual = app
+        .mobile_bridge()
+        .set_live_activity_enabled(enabled)
+        .await?;
+    state.settings.lock().unwrap().live_activity_enabled = actual;
+    #[cfg(mobile)]
+    if actual {
+        state.live_started.notify_one();
+    }
+    state.save_settings();
+    push_state(&app, &state);
+    Ok(actual)
+}
+
+#[tauri::command]
+fn report_client_diag(
+    category: String,
+    message: String,
+    state: State<'_, Arc<AppState>>,
+) {
+    if category == "layout" {
+        *state.diag_client.lock().unwrap() = message.clone();
+    }
+    logging::record_diagnostic(&category, &message);
+}
+
+#[tauri::command]
+async fn export_diagnostic_report(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    #[cfg(mobile)]
+    {
+        if let Ok(native) = app.mobile_bridge().collect_native_diagnostics().await {
+            if !native.trim().is_empty() && native != "{}" {
+                *state.diag_native.lock().unwrap() = native.clone();
+                logging::record_diagnostic("native", &native);
+            }
+        }
+    }
+    #[cfg(not(mobile))]
+    let _ = app;
+    Ok(state.build_diagnostic_json())
+}
+
+#[tauri::command]
+async fn send_diagnostics(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    share: bool,
+) -> Result<usize, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let report = export_diagnostic_report(app.clone(), state).await?;
+        let sent = app.mobile_bridge().send_diagnostics(&report, share).await?;
+        Ok(if sent { report.len() } else { 0 })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (app, state, share);
+        Err("当前设备请使用复制日志".into())
+    }
 }
 
 #[tauri::command]
@@ -2123,7 +2370,7 @@ pub fn run() {
         ));
 
         let recognizers = RecognizerChain {
-            recognizers: vec![Arc::new(ShazamRecognizer::new())],
+            recognizers: vec![Arc::new(ShazamRecognizer::new()), Arc::new(NeteaseRecognizer::default())],
         };
 
         #[cfg(mobile)]
@@ -2137,7 +2384,7 @@ pub fn run() {
             hold_lyrics_until_next_track: settings.hold_lyrics_until_next_track,
             ..EngineConfig::default()
         };
-        let engine = SyncEngine::new(
+        let mut engine = SyncEngine::new(
             engine_cfg,
             settings.audio_mode,
             initial_source,
@@ -2146,6 +2393,10 @@ pub fn run() {
             Some(store.clone()),
         );
 
+        engine.handle_command(
+            EngineCommand::SetNeteaseRecognition(settings.netease_recognition_enabled),
+            Instant::now(),
+        );
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let (snap_tx, snap_rx) = watch::channel(engine.snapshot(Instant::now()));
         tauri::async_runtime::spawn(engine.run(cmd_rx, snap_tx));
@@ -2212,8 +2463,20 @@ pub fn run() {
             remote_status,
             remote_latest,
             mobile_permissions: Mutex::new(MobilePermissions::default()),
+            #[cfg(mobile)]
+            live_started: tokio::sync::Notify::new(),
+            diag_client: Mutex::new(String::new()),
+            diag_native: Mutex::new(String::new()),
             updater,
         });
+        {
+            let st_diag = state.clone();
+            let provider: companion::DiagProvider =
+                Arc::new(move || st_diag.build_diagnostic_json());
+            if let Ok(srv) = state.companion_srv.try_lock() {
+                srv.set_diag_provider(provider);
+            }
+        }
         app.manage(state.clone());
 
         // 延迟静默检查在线更新，不影响首屏启动速度
@@ -2305,7 +2568,7 @@ pub fn run() {
 
         #[cfg(mobile)]
         {
-            // 绑定移动端原生音频通道与媒体会话，查询权限并在授权后自动开始本机独立监听
+            // 绑定移动端原生音频通道、媒体会话、悬浮窗状态同步与诊断事件，授权后自动开始监听
             let app_mob = app.handle().clone();
             let st_mob = state.clone();
             let ext_audio = external_audio;
@@ -2315,27 +2578,221 @@ pub fn run() {
                     Arc::new(move |info| {
                         let _ = media_tx.try_send(EngineCommand::MediaSession(info));
                     });
+                let app_aux = app_mob.clone();
+                let st_aux = st_mob.clone();
+                let on_aux: Arc<dyn Fn(MobileAuxEvent) + Send + Sync> = Arc::new(move |ev| {
+                    match ev {
+                        MobileAuxEvent::OverlayState { active, reason } => {
+                            logging::record_diagnostic(
+                                "overlay",
+                                &format!("state active={active} reason={reason}"),
+                            );
+                            let mut changed = false;
+                            {
+                                let mut s = st_aux.settings.lock().unwrap();
+                                if s.mobile_overlay_enabled != active {
+                                    s.mobile_overlay_enabled = active;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                st_aux.save_settings();
+                                push_state(&app_aux, &st_aux);
+                            }
+                        }
+                        MobileAuxEvent::OverlayAction { action, delta_ms } => {
+                            logging::record_diagnostic(
+                                "overlay",
+                                &format!("action={action} delta={delta_ms}"),
+                            );
+                            if action == "liveActivityEnded" {
+                                st_aux.settings.lock().unwrap().live_activity_enabled = false;
+                                st_aux.save_settings();
+                                push_state(&app_aux, &st_aux);
+                                return;
+                            }
+                            let app_c = app_aux.clone();
+                            let st_c = st_aux.clone();
+                            tauri::async_runtime::spawn(async move {
+                                match action.as_str() {
+                                    "togglePause" => {
+                                        if st_c.is_remote_active() {
+                                            let _ = st_c
+                                                .peer_client
+                                                .lock()
+                                                .await
+                                                .send_action("togglePause", 0)
+                                                .await;
+                                        } else {
+                                            let next = !st_c.latest.borrow().monitoring_paused;
+                                            if next {
+                                                let _ = st_c
+                                                    .cmd
+                                                    .send(EngineCommand::SetMonitoringPaused(true))
+                                                    .await;
+                                                let _ = restart_capture(
+                                                    &app_c,
+                                                    st_c.clone(),
+                                                    true,
+                                                    true,
+                                                )
+                                                .await;
+                                            } else {
+                                                let _ = restart_capture(
+                                                    &app_c,
+                                                    st_c.clone(),
+                                                    false,
+                                                    true,
+                                                )
+                                                .await;
+                                                let _ = st_c
+                                                    .cmd
+                                                    .send(EngineCommand::SetMonitoringPaused(false))
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    "retry" => {
+                                        if st_c.is_remote_active() {
+                                            let _ = st_c
+                                                .peer_client
+                                                .lock()
+                                                .await
+                                                .send_action("retry", 0)
+                                                .await;
+                                        } else {
+                                            let _ = st_c.cmd.send(EngineCommand::RetryNow).await;
+                                        }
+                                    }
+                                    "adjustOffset" => {
+                                        let delta = delta_ms.clamp(-2000, 2000);
+                                        if st_c.is_remote_active() {
+                                            let _ = st_c
+                                                .peer_client
+                                                .lock()
+                                                .await
+                                                .send_action("adjustOffset", delta)
+                                                .await;
+                                        } else {
+                                            let _ = st_c
+                                                .cmd
+                                                .send(EngineCommand::AdjustOffsetMs(delta))
+                                                .await;
+                                        }
+                                    }
+                                    "cycleLayout" => {
+                                        let next = {
+                                            let s = st_c.settings.lock().unwrap();
+                                            match s.layout {
+                                                LayoutMode::Multi => LayoutMode::Compact,
+                                                LayoutMode::Compact => LayoutMode::Single,
+                                                LayoutMode::Single => LayoutMode::Multi,
+                                            }
+                                        };
+                                        let _ = apply_layout(&app_c, &st_c, next);
+                                    }
+                                    "cycleOpacity" => {
+                                        {
+                                            let mut s = st_c.settings.lock().unwrap();
+                                            s.opacity = if s.opacity > 0.65 {
+                                                0.45
+                                            } else if s.opacity > 0.15 {
+                                                0.0
+                                            } else {
+                                                0.88
+                                            };
+                                        }
+                                        st_c.save_settings();
+                                        push_state(&app_c, &st_c);
+                                    }
+                                    "setClickThrough" => {
+                                        let locked = delta_ms != 0;
+                                        st_c.settings.lock().unwrap().click_through = locked;
+                                        st_c.save_settings();
+                                        let ov_on =
+                                            st_c.settings.lock().unwrap().mobile_overlay_enabled;
+                                        if ov_on {
+                                            let _ = app_c
+                                                .mobile_bridge()
+                                                .set_overlay_enabled(true, locked)
+                                                .await;
+                                        }
+                                        push_state(&app_c, &st_c);
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }
+                        MobileAuxEvent::Diagnostic { category, message } => {
+                            if category == "layout" || category == "native" {
+                                *st_aux.diag_native.lock().unwrap() = message.clone();
+                            }
+                            logging::record_diagnostic(&category, &message);
+                        }
+                    }
+                });
                 if let Err(err) = app_mob
                     .mobile_bridge()
-                    .attach_stream(ext_audio, on_media)
+                    .attach_stream_with_aux(ext_audio, on_media, Some(on_aux))
                     .await
                 {
                     log::error!("绑定移动端音频通道失败: {err}");
                 }
                 if let Ok(perms) = app_mob.mobile_bridge().get_permissions().await {
                     *st_mob.mobile_permissions.lock().unwrap() = perms.clone();
+                    #[cfg(target_os = "ios")]
+                    {
+                        let (want_pip, want_live, click_through) = {
+                            let s = st_mob.settings.lock().unwrap();
+                            (s.mobile_overlay_enabled, s.live_activity_enabled, s.click_through)
+                        };
+                        if want_pip && perms.pip_supported {
+                            if app_mob
+                                .mobile_bridge()
+                                .set_overlay_enabled(true, click_through)
+                                .await
+                                .is_err()
+                            {
+                                st_mob.settings.lock().unwrap().mobile_overlay_enabled = false;
+                                st_mob.save_settings();
+                            }
+                        }
+                        if !want_live || perms.live_activity != "granted" {
+                            // 上次被系统终止时，旧活动可能仍显示在锁屏上。
+                            let _ = app_mob.mobile_bridge().set_live_activity_enabled(false).await;
+                        }
+                        if want_live && perms.live_activity != "granted" {
+                            st_mob.settings.lock().unwrap().live_activity_enabled = false;
+                            st_mob.save_settings();
+                        } else if want_live {
+                            match app_mob.mobile_bridge().set_live_activity_enabled(true).await {
+                                Ok(true) => st_mob.live_started.notify_one(),
+                                _ => {
+                                    st_mob.settings.lock().unwrap().live_activity_enabled = false;
+                                    st_mob.save_settings();
+                                }
+                            }
+                        }
+                    }
                     push_state(&app_mob, &st_mob);
+                }
+                if let Ok(native) = app_mob.mobile_bridge().collect_native_diagnostics().await {
+                    if !native.trim().is_empty() && native != "{}" {
+                        *st_mob.diag_native.lock().unwrap() = native.clone();
+                        logging::record_diagnostic("native", &native);
+                    }
                 }
                 let _ = restart_capture(&app_mob, st_mob.clone(), false, false).await;
             });
 
-            // 移动端原生悬浮窗 / 画中画歌词定时同步（同时支持本机独立识曲与接收远程共享）
+            // 移动端原生悬浮窗 / 画中画 / 灵动岛歌词定时同步（同时支持本机独立识曲与接收远程共享）
             let app_ov = app.handle().clone();
             let st_ov = state.clone();
             let mut rx_ov = snap_rx.clone();
             tauri::async_runtime::spawn(async move {
                 let mut local_anchor_at = Instant::now();
                 let mut last_sent = OverlayLyricPayload::default();
+                let mut last_live_refresh: Option<Instant> = None;
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(250));
                 loop {
                     tokio::select! {
@@ -2346,43 +2803,69 @@ pub fn run() {
                             let _ = rx_ov.borrow_and_update();
                             local_anchor_at = Instant::now();
                         }
+                        // 快速关开时内容可能相同，新活动仍需立即收到当前句。
+                        _ = st_ov.live_started.notified() => last_live_refresh = None,
                         _ = ticker.tick() => {}
                     }
-                    let (overlay_on, show_trans, layout, opacity, theme) = {
+                    let (overlay_on, live_on, show_trans, layout, opacity, theme, click_through) = {
                         let s = st_ov.settings.lock().unwrap();
                         (
                             s.mobile_overlay_enabled,
+                            s.live_activity_enabled,
                             s.show_translation,
                             s.layout,
                             s.opacity,
                             s.theme,
+                            s.click_through,
                         )
                     };
-                    if !overlay_on {
+                    if !live_on {
+                        last_live_refresh = None;
+                    }
+                    if !overlay_on && !live_on {
                         continue;
                     }
                     let (snap, _) = st_ov.effective_snapshot_and_palette();
-                    let pos = if st_ov.is_remote_active() {
+                    let pos = if st_ov.is_remote_active() || snap.playback_paused || snap.monitoring_paused {
                         snap.position_secs.unwrap_or(0.0)
                     } else {
                         snap.position_secs.unwrap_or(0.0)
                             + snap.rate * local_anchor_at.elapsed().as_secs_f64()
                     };
-                    let payload = compute_overlay_payload(
+                    let mut payload = compute_overlay_payload(
                         &snap,
                         pos.max(0.0),
                         show_trans,
                         layout,
                         opacity,
                         theme,
+                        click_through,
+                        live_on,
                     );
-                    if payload != last_sent {
+                    // 长间奏和暂停时内容可能完全相同，仍需让系统知道本次活动有效。
+                    // 暂停时只保留活动续期，距离系统过期仍留五秒余量。
+                    let refresh_interval = if payload.playing { 6 } else { 9 };
+                    let refresh = live_on && last_live_refresh.is_none_or(|t| t.elapsed().as_secs() >= refresh_interval);
+                    // 跨句、暂停、换歌立即提交，仅合并同一句的进度变化。
+                    if live_on && last_sent.line_id == payload.line_id && last_sent.playing == payload.playing
+                        && last_live_refresh.is_some_and(|t| t.elapsed().as_millis() < 620)
+                    {
+                        payload.line_progress_pct = last_sent.line_progress_pct;
+                    }
+                    if live_on && (last_sent.line_id != payload.line_id || last_live_refresh.is_none()) {
+                        let lag = snap.lyrics.as_ref().and_then(|l| l.line_at(pos).map(|i| pos - l.synced[i].time));
+                        log::info!("[LIVE] line={} pos={pos:.2} lineAgeMs={:?}", payload.line_id, lag.map(|d| (d * 1000.) as i64));
+                    }
+                    if payload != last_sent || refresh {
                         if app_ov
                             .mobile_bridge()
                             .update_overlay_lyric(&payload)
                             .await
                             .is_ok()
                         {
+                            if live_on {
+                                last_live_refresh = Some(Instant::now());
+                            }
                             last_sent = payload;
                         }
                     }
@@ -2505,6 +2988,7 @@ pub fn run() {
             set_appearance,
             set_lyrics_options,
             set_hold_lyrics_until_next_track,
+            set_netease_recognition,
             set_always_on_top,
             set_click_through,
             set_launch_at_startup,
@@ -2522,6 +3006,10 @@ pub fn run() {
             get_mobile_permissions,
             request_mobile_permission,
             set_mobile_overlay,
+            set_live_activity,
+            report_client_diag,
+            export_diagnostic_report,
+            send_diagnostics,
             list_history,
             delete_history_item,
             clear_history,

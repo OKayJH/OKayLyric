@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
@@ -58,15 +60,19 @@ class OverlayToggleArgs {
 class OverlayLyricArgs {
     var title: String = ""
     var artist: String = ""
+    var coverUrl: String = ""
     var prevLine: String = ""
     var currentLine: String = ""
     var nextLine: String = ""
     var translation: String = ""
+    var lineId: Long = 0L
+    var lineProgressPct: Int = 0
     var playing: Boolean = false
     var state: String = "idle"
     var layout: String = "multi"
     var opacityPct: Int = 88
     var theme: String = "frost-light"
+    var clickThrough: Boolean = false
 }
 
 @InvokeArg
@@ -107,6 +113,15 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Volatile
     private var captureDesired: Boolean = false
 
+    @Volatile
+    private var activeSampleRateHz: Int = 0
+
+    @Volatile
+    private var lastClickThrough: Boolean = false
+
+    @Volatile
+    private var lastOverlayVisualKey: String = ""
+
     private val lifecycleRegistered = AtomicBoolean(false)
 
     private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
@@ -141,6 +156,15 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             LyricMediaListenerService.setCallback { mediaPayload ->
                 eventChannel?.send(mediaPayload)
             }
+            overlay.onStateChanged = { active, reason ->
+                emitOverlayState(active, reason)
+            }
+            overlay.onAction = { action, deltaMs ->
+                emitOverlayAction(action, deltaMs)
+            }
+            LyricCaptureService.onUnlockClickThrough = {
+                emitOverlayAction("setClickThrough", 0L)
+            }
             LyricMediaListenerService.requestRebindIfPermitted(activity)
             invoke.resolve(JSObject().apply { put("ok", true) })
         } catch (ex: Exception) {
@@ -173,6 +197,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
         val serviceIntent = Intent(activity, LyricCaptureService::class.java).apply {
             action = LyricCaptureService.ACTION_START
             putExtra(LyricCaptureService.EXTRA_USE_PROJECTION, wantPlayback)
+            putExtra(LyricCaptureService.EXTRA_CLICK_THROUGH, lastClickThrough)
             if (wantPlayback && projData != null) {
                 putExtra(LyricCaptureService.EXTRA_RESULT_CODE, projCode)
                 putExtra(LyricCaptureService.EXTRA_RESULT_DATA, projData)
@@ -234,6 +259,8 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun setOverlayEnabled(invoke: Invoke) {
         val args = invoke.parseArgs(OverlayToggleArgs::class.java)
+        lastClickThrough = args.enabled && args.clickThrough
+        updateServiceLockNotification(lastClickThrough)
         mainHandler.post {
             if (args.enabled) {
                 if (!overlay.canDraw()) {
@@ -256,6 +283,18 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun updateOverlayLyric(invoke: Invoke) {
         val args = invoke.parseArgs(OverlayLyricArgs::class.java)
+        val wantLocked = overlay.isShowing() && args.clickThrough
+        if (lastClickThrough != wantLocked) {
+            lastClickThrough = wantLocked
+            updateServiceLockNotification(lastClickThrough)
+        }
+        val visualKey =
+            "${args.title}|${args.artist}|${args.prevLine}|${args.currentLine}|${args.nextLine}|${args.translation}|${args.playing}|${args.layout}|${args.opacityPct}|${args.theme}|${args.clickThrough}"
+        if (visualKey == lastOverlayVisualKey) {
+            invoke.resolve(JSObject().apply { put("ok", true) })
+            return
+        }
+        lastOverlayVisualKey = visualKey
         mainHandler.post {
             overlay.updateLyric(
                 args.title,
@@ -264,11 +303,31 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 args.currentLine,
                 args.nextLine,
                 args.translation,
+                args.playing,
                 args.layout,
                 args.opacityPct,
-                args.theme
+                args.theme,
+                args.clickThrough
             )
             invoke.resolve(JSObject().apply { put("ok", true) })
+        }
+    }
+
+    @Command
+    fun collectDiagnostics(invoke: Invoke) {
+        mainHandler.post {
+            val dm = activity.resources.displayMetrics
+            val diag = JSObject().apply {
+                put("platform", "android")
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("screenPx", "${dm.widthPixels}x${dm.heightPixels}")
+                put("density", dm.density.toDouble())
+                put("capturing", capturing.get())
+                put("sampleRateHz", activeSampleRateHz)
+                put("mode", currentMode)
+                put("overlay", overlay.diagnosticsSummary())
+            }
+            invoke.resolve(diag)
         }
     }
 
@@ -411,6 +470,9 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
     override fun onDestroy() {
         captureDesired = false
         LyricCaptureService.onProjectionReady = null
+        LyricCaptureService.onUnlockClickThrough = null
+        overlay.onStateChanged = null
+        overlay.onAction = null
         stopAudioLoop()
         if (lifecycleRegistered.compareAndSet(true, false)) {
             activity.application.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
@@ -453,6 +515,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 )
             )
             put("pipSupported", false)
+            put("liveActivity", "unsupported")
         }
     }
 
@@ -520,7 +583,9 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             }
 
             audioRecord = activeRecorder
+            activeSampleRateHz = activeSampleRate
             capturing.set(true)
+            emitDiagnostic("audio", "android_capture_start rate=$activeSampleRateHz playback=$usingPlayback")
             val deviceName = if (usingPlayback) "Android 系统内录" else "手机麦克风"
             val isMicrophone = !usingPlayback
             emitStatus(true, if (usingPlayback) "system-loopback" else "microphone", deviceName, null)
@@ -532,6 +597,7 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 val byteBuf = ByteArray(shortBuf.size * 2)
                 try {
                     activeRecorder.startRecording()
+                    if (isMicrophone) reportMicProcessing(activeRecorder)
                     while (capturing.get()) {
                         val readCount = activeRecorder.read(shortBuf, 0, shortBuf.size)
                         if (readCount > 0) {
@@ -616,6 +682,24 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
         return null
     }
 
+    // 只读取当前会话的效果列表，创建新的效果实例可能改变采音。
+    private fun reportMicProcessing(recorder: AudioRecord) {
+        val status = runCatching {
+            val manager = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val raw = if (Build.VERSION.SDK_INT >= 24) {
+                manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+            } else null
+            val effects = if (Build.VERSION.SDK_INT >= 29) {
+                recorder.activeRecordingConfiguration?.effects?.map { it.type }
+            } else null
+            val summary = effects?.let {
+                "aec=${AudioEffect.EFFECT_TYPE_AEC in it} ns=${AudioEffect.EFFECT_TYPE_NS in it} agc=${AudioEffect.EFFECT_TYPE_AGC in it}"
+            } ?: "effects=unknown"
+            "source=${recorder.audioSource} rate=${recorder.sampleRate} rawSupported=${raw ?: "unknown"} $summary"
+        }.getOrDefault("effects=unknown")
+        emitDiagnostic("audio", "android_mic $status")
+    }
+
     private fun stopAudioLoop() {
         synchronized(audioLock) {
             stopAudioLoopLocked()
@@ -647,5 +731,45 @@ class MobileBridgePlugin(private val activity: Activity) : Plugin(activity) {
             if (error != null) put("error", error)
         }
         eventChannel?.send(payload)
+    }
+
+    private fun emitOverlayState(active: Boolean, reason: String) {
+        val payload = JSObject().apply {
+            put("type", "overlayState")
+            put("active", active)
+            put("reason", reason)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun emitOverlayAction(action: String, deltaMs: Long) {
+        val payload = JSObject().apply {
+            put("type", "overlayAction")
+            put("action", action)
+            put("deltaMs", deltaMs)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun emitDiagnostic(category: String, message: String) {
+        val payload = JSObject().apply {
+            put("type", "diagnostic")
+            put("category", category)
+            put("message", message)
+        }
+        eventChannel?.send(payload)
+    }
+
+    private fun updateServiceLockNotification(locked: Boolean) {
+        if (!capturing.get()) return
+        try {
+            val intent = Intent(activity, LyricCaptureService::class.java).apply {
+                action = LyricCaptureService.ACTION_UPDATE_LOCK
+                putExtra(LyricCaptureService.EXTRA_CLICK_THROUGH, locked)
+            }
+            activity.startService(intent)
+        } catch (ex: Exception) {
+            // 忽略后台启动受限异常
+        }
     }
 }

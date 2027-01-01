@@ -9,6 +9,7 @@ pub struct VadDetector {
     slow_ready: bool,
     in_dip: bool,
     consecutive_active: u32,
+    quiet_music: QuietMusic,
 }
 
 impl Default for VadDetector {
@@ -17,13 +18,50 @@ impl Default for VadDetector {
     }
 }
 
+/// 低电平时观察约两秒内的起伏。只把多次同时出现的频谱和响度变化当作弱音乐。
+#[derive(Default, Clone, Debug)]
+struct QuietMusic {
+    samples: [(f32, f32); 20],
+    tick: usize,
+    filled: usize,
+    active: bool,
+}
+
+impl QuietMusic {
+    fn observe(&mut self, rms: f32, activity: f32, floor: f32) {
+        self.tick = (self.tick + 1) % (self.samples.len() * 3);
+        if !self.tick.is_multiple_of(3) { return; }
+        self.samples[self.tick / 3] = (rms, activity);
+        self.filled = (self.filled + 1).min(self.samples.len());
+        let mut usable = 0;
+        let mut edges = 0;
+        let mut changes = 0;
+        let mut last = self.samples[self.tick / 3];
+        for i in 1..self.filled {
+            let (level, act) = self.samples[(self.tick / 3 + self.samples.len() - i) % self.samples.len()];
+            if level >= floor * 0.34 && act > 0.025 {
+                usable += 1;
+                if last.0 >= floor * 0.34 {
+                    if last.0.max(level) > last.0.min(level) * 1.16 { edges += 1; }
+                    if (last.1 - act).abs() > 0.024 { changes += 1; }
+                }
+            }
+            last = (level, act);
+        }
+        self.active = (usable >= 12 && edges >= 2 && changes >= 2)
+            || (self.active && usable >= 10 && edges >= 1 && changes >= 1);
+    }
+}
+
 /// 单帧 VAD 分析结果。
 #[derive(Clone, Copy, Debug)]
 pub struct VadReading {
     pub is_active: bool,
     pub energy_jump: bool,
-    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -8.9 dB 以下），指示停播或换歌间隙。
+    /// 麦克风拾音期间能量相对近期音乐基线骤降（约 -10.5 dB 以下），触发停播探测确认。
     pub dip: bool,
+    /// 相对近期音乐慢基线的深度骤降（约 -12 dB 以下，对应真实停播跌至底噪而非轻柔唱段）。
+    pub deep_dip: bool,
     pub rms: f32,
     pub activity: f32,
 }
@@ -37,10 +75,38 @@ impl VadDetector {
             slow_ready: false,
             in_dip: false,
             consecutive_active: 0,
+            quiet_music: QuietMusic::default(),
         }
     }
 
+    pub(crate) fn music_motion(&self) -> bool { self.quiet_music.active }
+
+    // 弱段复核还考虑两秒内较慢的音色变化，首识维持原来的短时判断。
+    pub(crate) fn sustained_motion(&self) -> bool {
+        let q = &self.quiet_music;
+        if q.active { return true; }
+        if q.filled < q.samples.len() { return false; }
+        let mut low = 1.0f32;
+        let mut high = 0.0f32;
+        let mut changes = 0;
+        for i in 1..q.samples.len() {
+            let idx = (q.tick / 3 + i) % q.samples.len();
+            let (a, activity) = q.samples[idx];
+            let b = q.samples[(idx + 1) % q.samples.len()].0;
+            low = low.min(activity);
+            high = high.max(activity);
+            if a.max(b) > a.min(b) * 1.25 { changes += 1; }
+        }
+        changes >= 3 && high - low >= 0.035
+    }
+
+    pub(crate) fn mic_threshold(&mut self, rms: f32, activity: f32, floor: f32) -> f32 {
+        self.quiet_music.observe(rms, activity, floor);
+        if self.quiet_music.active && activity > 0.025 { floor * 0.34 } else { floor }
+    }
+
     pub fn reset(&mut self) {
+        self.quiet_music = QuietMusic::default();
         self.ema_rms = 0.0;
         self.baseline_ready = false;
         self.slow_rms = 0.0;
@@ -70,12 +136,14 @@ impl VadDetector {
     ) -> VadReading {
         let is_active = rms >= rms_threshold && spectral_activity >= activity_threshold;
         let mut energy_jump = false;
-        // 相对骤降采用迟滞门限（进入 -8.0 dB，退出 -6.4 dB），兼顾灵敏停播捕捉与环境底噪波动抑制
-        let dip_ratio = if self.in_dip { 0.48 } else { 0.40 };
+        // 相对骤降采用迟滞门限（进入 -10.5 dB，退出 -8.4 dB）：
+        // 避免流行歌主副歌间常见的 -8~-10 dB 强弱落差误入骤降态，同时稳定捕捉停播跌落底噪
+        let dip_ratio = if self.in_dip { 0.38 } else { 0.30 };
         let dip = is_active
             && self.slow_ready
             && self.slow_rms > rms_threshold * 4.0
             && rms < self.slow_rms * dip_ratio;
+        let deep_dip = dip && rms < self.slow_rms * 0.25;
         self.in_dip = dip;
 
         if is_active && !dip {
@@ -117,6 +185,7 @@ impl VadDetector {
             is_active,
             energy_jump,
             dip,
+            deep_dip,
             rms,
             activity: spectral_activity,
         }
@@ -166,11 +235,17 @@ mod tests {
             assert!(!r.dip);
         }
 
+        // 常规乐句轻柔回落（-9.5 dB）不得误触发相对骤降
+        let soft_passage = vad.evaluate(0.054, 0.14, 0.0003, 0.008);
+        assert!(soft_passage.is_active);
+        assert!(!soft_passage.dip);
+
         // 音乐停播跌至环境底噪：仍高于绝对静音门限，但相对基线骤降持续超过探测窗口
         for _ in 0..120 {
             let r = vad.evaluate(0.012, 0.08, 0.0003, 0.008);
             assert!(r.is_active);
             assert!(r.dip);
+            assert!(r.deep_dip);
         }
 
         // 新歌响起立即退出骤降态
@@ -194,5 +269,99 @@ mod tests {
             assert!(r.is_active);
             assert!(r.dip, "第 {frame} 帧提前退出了相对骤降状态");
         }
+    }
+}
+
+/// 仅观察已经计算的活跃度，短促的打击乐和单帧噪声不应引起联网检查。
+#[derive(Default)]
+pub(crate) struct TimbreChange {
+    baseline: f32,
+    level: f32,
+    frames: u16,
+    streak: i8,
+    history: [(f32, f32); 8],
+    next: usize,
+    rise: u8,
+    pub(crate) strong_cut: bool,
+    pub(crate) contrast: bool,
+}
+
+impl TimbreChange {
+    pub(crate) fn simultaneous_rise(&self) -> bool {
+        self.rise == 2
+    }
+
+    pub(crate) fn observe(&mut self, activity: f32, rms: f32) -> bool {
+        if self.frames == 0 {
+            self.baseline = activity;
+            self.level = rms;
+        }
+        // 麦克风统计覆盖约 250 毫秒，跨窗口比较，避免渐变平均值掩盖突然快进。
+        let changed = self.frames > 24 && self.history.iter().any(|&(old, act)| {
+            old > 0. && rms > old * 2.2 && activity - act > 0.10
+        });
+        let (old, act) = self.history[self.next];
+        self.contrast = self.frames > 24 && old > 0.
+            && ((activity - act).abs() > 0.075
+                || (rms.max(old) > rms.min(old) * 1.6 && (activity - act).abs() > 0.03));
+        self.history[self.next] = (rms, activity);
+        self.next = (self.next + 1) % self.history.len();
+        if changed {
+            self.rise = self.rise.saturating_add(1);
+        } else {
+            self.rise = 0;
+        }
+        let delta = activity - self.baseline;
+        self.frames = self.frames.saturating_add(1);
+        let surge = rms > 3.2 * self.level && self.level > 0.;
+        self.strong_cut = surge || delta.abs() >= 0.40;
+        let spectral_cut = delta.abs() >= 0.26;
+        if self.frames > 24 && (spectral_cut || surge) {
+            let direction = if surge || delta > 0. { 1 } else { -1 };
+            self.streak = if self.streak.signum() == direction {
+                self.streak + direction
+            } else {
+                direction
+            };
+            if self.streak.abs() >= 5 {
+                self.baseline = activity;
+                self.level = rms;
+                self.streak = 0;
+                return true;
+            }
+        } else {
+            self.streak = 0;
+            self.baseline += 0.12 * delta;
+            self.level += 0.12 * (rms - self.level);
+        }
+        self.rise == 2
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+
+    #[test]
+    fn simultaneous_increase_needs_two_frames() {
+        let mut detector = TimbreChange::default();
+        for _ in 0..32 {
+            assert!(!detector.observe(0.1, 0.01));
+        }
+        assert!(!detector.observe(0.24, 0.025));
+        assert!(!detector.observe(0.1, 0.01));
+        assert!(!detector.observe(0.24, 0.025));
+        assert!(detector.observe(0.24, 0.025));
+        assert!(detector.simultaneous_rise());
+        assert!(!detector.observe(0.24, 0.025));
+    }
+
+    #[test]
+    fn a_short_transient_never_triggers_a_check() {
+        let mut detector = TimbreChange::default();
+        for x in [0.2; 40].into_iter().chain([0.7; 4]).chain([0.2; 20]) {
+            assert!(!detector.observe(x, 0.1));
+        }
+        assert_eq!((0..40).filter(|_| detector.observe(0.62, 0.1)).count(), 1);
     }
 }

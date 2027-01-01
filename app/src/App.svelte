@@ -25,6 +25,97 @@
   let settingsFocusUpdateSeq = $state(0);
   let dismissedUpdateVer = $state("");
   let quickStyleOpen = $state(false);
+  let mainEl = $state(null);
+  let bgEl = $state(null);
+  let controlsEl = $state(null);
+  let lastDiagAtByTag = {};
+  let stateRevision = 0;
+  let restoreFrame = 0;
+  let restoreRequest = 0;
+
+  function restoreLyrics(reason) {
+    if (document.visibilityState === "hidden" || activeModal || restoreFrame) return;
+    const start = performance.now();
+    restoreFrame = requestAnimationFrame(() => {
+      restoreFrame = 0;
+      if (activeModal || document.visibilityState === "hidden") return;
+      const request = ++restoreRequest;
+      const prior = stateRevision;
+      const mobile = ui?.platformKind === "ios" || ui?.platformKind === "android";
+      if (mobile) window.dispatchEvent(new Event("okaylyric-follow"));
+      // 实时推送可能比主动查询先到。迟到的查询不得覆盖已经更新的播放状态。
+      invoke("get_ui_state").then((fresh) => {
+        if (request !== restoreRequest || activeModal || document.visibilityState === "hidden") return;
+        if (stateRevision === prior) applyUiState(fresh);
+        if (mobile) {
+          invoke("report_client_diag", {
+            category: "lyrics",
+            message: JSON.stringify({ reason, refreshMs: Math.round(performance.now() - start),
+              paused: !!ui?.playbackPaused, position: Math.round(pos * 100) / 100 }),
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    });
+  }
+
+  function applyUiState(next) {
+    if (!next) return;
+    stateRevision++;
+    ui = next;
+    if (next.positionSecs != null) {
+      if (next.platformKind === "ios" || next.platformKind === "android") pos = Math.max(0, next.positionSecs);
+      clockBase = {
+        pos: next.positionSecs,
+        t: performance.now(),
+        rate: next.rate ?? 0,
+      };
+    }
+    const colors = next.palette?.colors;
+    const root = document.documentElement.style;
+    if (colors?.length >= 3) {
+      root.setProperty("--c1", colors[0]);
+      root.setProperty("--c2", colors[1]);
+      root.setProperty("--c3", colors[2]);
+    } else {
+      root.setProperty("--c1", "#e0566f");
+      root.setProperty("--c2", "#6a2f7a");
+      root.setProperty("--c3", "#f0a35e");
+    }
+  }
+
+  function reportClientLayoutDiag(tag) {
+    try {
+      const nowMs = performance.now();
+      if (nowMs - (lastDiagAtByTag[tag] ?? -Infinity) < 220) {
+        return;
+      }
+      lastDiagAtByTag[tag] = nowMs;
+      const vv = window.visualViewport;
+      const mRect = mainEl?.getBoundingClientRect();
+      const bRect = bgEl?.getBoundingClientRect();
+      const cRect = controlsEl?.getBoundingClientRect();
+      const cs = mainEl ? getComputedStyle(mainEl) : null;
+      const payload = {
+        tag,
+        dpr: Number((window.devicePixelRatio || 1).toFixed(2)),
+        inner: `${window.innerWidth}x${window.innerHeight}`,
+        client: `${document.documentElement.clientWidth}x${document.documentElement.clientHeight}`,
+        screen: `${window.screen?.width ?? 0}x${window.screen?.height ?? 0}`,
+        vv: vv ? `${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetTop)}` : "none",
+        main: mRect ? `${Math.round(mRect.left)},${Math.round(mRect.top)},${Math.round(mRect.width)}x${Math.round(mRect.height)}` : "none",
+        bg: bRect ? `${Math.round(bRect.left)},${Math.round(bRect.top)},${Math.round(bRect.width)}x${Math.round(bRect.height)}` : "none",
+        controls: cRect ? `${Math.round(cRect.left)},${Math.round(cRect.top)},${Math.round(cRect.width)}x${Math.round(cRect.height)}` : "none",
+        padTop: cs?.paddingTop ?? "",
+        padBottom: cs?.paddingBottom ?? "",
+      };
+      invoke("report_client_diag", {
+        category: "layout",
+        message: JSON.stringify(payload),
+      }).catch(() => {});
+    } catch {
+      // 诊断采样异常不影响主界面渲染
+    }
+  }
 
   onMount(() => {
     let unState;
@@ -34,25 +125,7 @@
     let unUpdate;
 
     onState((next) => {
-      ui = next;
-      if (next.positionSecs != null) {
-        clockBase = {
-          pos: next.positionSecs,
-          t: performance.now(),
-          rate: next.rate ?? 0,
-        };
-      }
-      const colors = next.palette?.colors;
-      const root = document.documentElement.style;
-      if (colors?.length >= 3) {
-        root.setProperty("--c1", colors[0]);
-        root.setProperty("--c2", colors[1]);
-        root.setProperty("--c3", colors[2]);
-      } else {
-        root.setProperty("--c1", "#e0566f");
-        root.setProperty("--c2", "#6a2f7a");
-        root.setProperty("--c3", "#f0a35e");
-      }
+      applyUiState(next);
     }).then((u) => (unState = u));
 
     onOpenSettings((tab) => openModal("settings", tab || "display", false)).then((u) => (unSettings = u));
@@ -67,20 +140,39 @@
     };
     rafId = requestAnimationFrame(frame);
 
-    const refreshPermsIfVisible = () => {
-      if (document.visibilityState === "hidden") return;
+    const t1 = setTimeout(() => reportClientLayoutDiag("mount_150ms"), 150);
+    const t2 = setTimeout(() => reportClientLayoutDiag("mount_800ms"), 800);
+
+    const refreshOnVisible = () => {
+      if (document.visibilityState === "hidden") {
+        cancelAnimationFrame(restoreFrame);
+        restoreFrame = 0;
+        restoreRequest++;
+        return;
+      }
+      restoreLyrics("visible");
       const p = ui?.platformKind;
       if (p === "android" || p === "ios") {
         invoke("get_mobile_permissions").catch(() => {});
+        reportClientLayoutDiag("visible");
       }
     };
-    document.addEventListener("visibilitychange", refreshPermsIfVisible);
-    window.addEventListener("focus", refreshPermsIfVisible);
+    const onResize = () => reportClientLayoutDiag("resize");
+    document.addEventListener("visibilitychange", refreshOnVisible);
+    window.addEventListener("focus", refreshOnVisible);
+    window.addEventListener("pageshow", refreshOnVisible);
+    window.addEventListener("resize", onResize);
 
     return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
       cancelAnimationFrame(rafId);
-      document.removeEventListener("visibilitychange", refreshPermsIfVisible);
-      window.removeEventListener("focus", refreshPermsIfVisible);
+      document.removeEventListener("visibilitychange", refreshOnVisible);
+      window.removeEventListener("focus", refreshOnVisible);
+      window.removeEventListener("pageshow", refreshOnVisible);
+      restoreRequest++;
+      cancelAnimationFrame(restoreFrame);
+      window.removeEventListener("resize", onResize);
       unState?.();
       unSettings?.();
       unCompanion?.();
@@ -192,6 +284,12 @@
     }
   });
 
+  const listeningStatus = $derived(
+    !isRemote && !ui?.monitoringPaused && ["正在确认歌曲", "正在重新识别", "声音较弱"].includes(ui?.notice)
+      ? ui.notice
+      : ui?.track && engineState === "recognizing" && !isRemote && !ui?.monitoringPaused ? "正在识别" : ""
+  );
+
   const modeLabel = $derived.by(() => {
     switch (ui?.mode) {
       case "system-loopback":
@@ -229,12 +327,15 @@
         settingsFocusUpdateSeq += 1;
       }
     }
+    restoreRequest++;
     activeModal = kind;
     invoke("set_modal_expanded", { expanded: true });
   }
 
   function closeModal() {
+    const previous = activeModal;
     activeModal = null;
+    if (isMobile) restoreLyrics(previous);
     invoke("set_modal_expanded", { expanded: false });
   }
 
@@ -339,6 +440,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <main
+  bind:this={mainEl}
   class={[
     theme === "ambient" && "theme-ambient",
     theme === "frost-light" && "theme-frost",
@@ -358,7 +460,7 @@
   onclick={onStageClick}
 >
   <!-- 封面三主色慢漂移流光底 -->
-  <div class="bg-layer" aria-hidden="true">
+  <div class="bg-layer" bind:this={bgEl} aria-hidden="true">
     <div class="glow"><i></i><i></i><i></i></div>
     <div class="veil"></div>
   </div>
@@ -376,6 +478,9 @@
         </span>
       {:else}
         <span class="track-name muted" data-tauri-drag-region>{stateMeta.label}</span>
+      {/if}
+      {#if listeningStatus}
+        <span role="status" class="remote-tag">{listeningStatus}</span>
       {/if}
       {#if isRemote}
         <span class="remote-tag" title={`正在同步「${remoteSync.peerName || "远程设备"}」的实时歌词`}>
@@ -419,6 +524,8 @@
         {theme}
         transparent={pureTransparent}
         mobile={isMobile}
+        level={isMobile && !ui.playbackPaused ? ui.level : 0}
+        songKey={JSON.stringify([ui.track.artist, ui.track.title, ui.track.providerTrackId])}
       />
     {:else if hasTrack && ui?.lyricsLoading}
       <div class="center">
@@ -498,7 +605,7 @@
   </section>
 
   <!-- 克制的非侵入状态/提示条（瞬时状态与告警优先于新版本提示） -->
-  {#if ui?.toast || ui?.notice}
+  {#if ui?.toast || (ui?.notice && ui.notice !== listeningStatus)}
     <div class="toast">{ui.toast ?? ui.notice}</div>
   {:else if showUpdateBanner}
     <div class="update-banner">
@@ -551,14 +658,14 @@
   {/if}
 
   <!-- 悬停 / 轻触控制条 -->
-  <footer class={["controls", !!activeModal && "behind-modal"]}>
+  <footer class={["controls", !!activeModal && "behind-modal"]} bind:this={controlsEl}>
     {#if isRemote}
       <button
         class="pill-btn on"
         onclick={() => invoke("disconnect_remote_peer")}
         title={`断开「${remoteSync.peerName || "其他设备"}」并恢复本机独立识曲`}
       >
-        断开同步
+        {isMobile ? "断开" : "断开同步"}
       </button>
     {:else}
       <button
@@ -574,9 +681,11 @@
       <button
         class={["pill-btn", mobileOverlayOn && "on"]}
         onclick={toggleMobileOverlay}
-        title={isAndroid ? "开启或关闭系统悬浮歌词窗" : "开启或关闭画中画悬浮歌词"}
+        title={isAndroid
+          ? (mobileOverlayOn ? "关闭系统悬浮歌词窗" : "开启系统悬浮歌词窗")
+          : (mobileOverlayOn ? "退出画中画悬浮歌词" : "开启画中画悬浮歌词")}
       >
-        {isAndroid ? (mobileOverlayOn ? "关闭悬浮" : "悬浮窗") : (mobileOverlayOn ? "退出画中画" : "画中画")}
+        {isAndroid ? "悬浮窗" : "画中画"}
       </button>
     {/if}
 
@@ -720,15 +829,52 @@
   main.mobile {
     position: fixed;
     inset: 0;
-    width: 100%;
+    width: 100vw;
+    max-width: 100vw;
     height: 100%;
-    min-height: 100dvh;
+    min-height: 100vh;
+    min-height: 100lvh;
+    overflow-x: hidden;
     border-radius: 0;
     padding-top: env(safe-area-inset-top);
     padding-bottom: env(safe-area-inset-bottom);
   }
 
-  /* 三种主题颜色变量切换 */
+  /* 深色流光与纯净悬浮主题变量 */
+  main.theme-ambient,
+  main.theme-minimal {
+    --ink: #ffffff;
+    --ink-inv: #1b1322;
+    --ink-2: rgba(235, 235, 245, 0.64);
+    --ink-3: rgba(235, 235, 245, 0.36);
+    --surface-control: rgba(16, 12, 22, 0.48);
+    --surface-control-hover: rgba(255, 255, 255, 0.16);
+    --surface-card: rgba(255, 255, 255, 0.08);
+    --surface-card-active: rgba(255, 255, 255, 0.16);
+    --border-subtle: rgba(255, 255, 255, 0.12);
+    --accent: #e5637d;
+    --accent-soft: rgba(229, 99, 125, 0.22);
+    --accent-border: rgba(229, 99, 125, 0.45);
+    --base: #1c1020;
+    --sheet-bg: rgba(18, 13, 25, 0.92);
+    --sheet-bar: rgba(24, 17, 33, 0.78);
+    --sheet-card: rgba(34, 26, 44, 0.82);
+    --sheet-card-hover: rgba(48, 38, 60, 0.9);
+    --sheet-input: rgba(44, 34, 56, 0.72);
+    --ios-sep: rgba(235, 235, 245, 0.14);
+    --ios-seg-track: rgba(118, 118, 128, 0.26);
+    --ios-seg-thumb: rgba(99, 94, 112, 0.78);
+    --ios-switch-off: rgba(120, 120, 128, 0.36);
+    --ios-green: #30d158;
+    --ios-green-soft: rgba(48, 209, 88, 0.18);
+    --ios-red: #ff453a;
+    --ios-red-soft: rgba(255, 69, 58, 0.16);
+    --ios-grabber: rgba(235, 235, 245, 0.3);
+    --active-shadow: 0 0 24px rgba(255, 255, 255, 0.28);
+    color-scheme: dark;
+  }
+
+  /* 浅色磨砂主题变量（默认） */
   main.theme-frost {
     --ink: #16141d;
     --ink-inv: #ffffff;
@@ -777,6 +923,10 @@
   main.mobile .bg-layer {
     position: fixed;
     inset: 0;
+    width: 100vw;
+    height: 100%;
+    min-height: 100vh;
+    min-height: 100lvh;
     opacity: 1;
   }
 
@@ -1370,7 +1520,14 @@
     left: 6px;
     right: 6px;
     justify-content: center;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     gap: 3px;
+  }
+
+  main.mobile .controls::-webkit-scrollbar {
+    display: none;
   }
 
   .awake .controls {
@@ -1391,12 +1548,13 @@
     cursor: pointer;
     backdrop-filter: blur(8px);
     white-space: nowrap;
+    flex: none;
   }
 
   main.mobile .pill-btn {
-    height: 28px;
-    padding: 0 7px;
-    font-size: 11px;
+    height: 27px;
+    padding: 0 6px;
+    font-size: 10.5px;
   }
 
   .pill-btn:hover {
@@ -1419,11 +1577,12 @@
     place-items: center;
     cursor: pointer;
     backdrop-filter: blur(8px);
+    flex: none;
   }
 
   main.mobile .icon {
-    width: 27px;
-    height: 27px;
+    width: 26px;
+    height: 26px;
   }
 
   .icon:hover {
@@ -1454,10 +1613,12 @@
     backdrop-filter: blur(8px);
     font-size: 11px;
     font-family: var(--font-mono);
+    flex: none;
   }
 
   main.mobile .nudge {
-    height: 28px;
+    height: 27px;
+    font-size: 10.5px;
   }
 
   .nudge button {
@@ -1485,6 +1646,7 @@
   }
 
   main.mobile .nudge .nudge-val {
-    min-width: 30px;
+    min-width: 28px;
+    padding: 0 2px;
   }
 </style>

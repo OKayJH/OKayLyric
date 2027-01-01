@@ -65,12 +65,15 @@ pub struct AppSettings {
     pub microphone_device_id: Option<String>,
     pub layout: LayoutMode,
     pub theme: ThemeMode,
+    /// 标记用户是否主动选择过主题；旧版默认写入的深色主题在升级时将一次性迁移为默认浅色磨砂。
+    pub theme_customized: bool,
     pub font_family: String,
     pub font_size: u32,
     pub opacity: f32,
     pub show_translation: bool,
     pub auto_translate_missing: bool,
     pub chinese_lyrics_enabled: bool,
+    pub netease_recognition_enabled: bool,
     pub hold_lyrics_until_next_track: bool,
     pub always_on_top: bool,
     pub click_through: bool,
@@ -82,6 +85,7 @@ pub struct AppSettings {
     pub relay_enabled: bool,
     pub device_name: Option<String>,
     pub mobile_overlay_enabled: bool,
+    pub live_activity_enabled: bool,
     pub shortcuts: ShortcutSettings,
     pub multi_bounds: Option<WindowBounds>,
     pub compact_bounds: Option<WindowBounds>,
@@ -96,12 +100,14 @@ impl Default for AppSettings {
             microphone_device_id: None,
             layout: LayoutMode::Multi,
             theme: ThemeMode::FrostLight,
+            theme_customized: false,
             font_family: "default".to_string(),
             font_size: 26,
             opacity: 0.88,
             show_translation: true,
             auto_translate_missing: true,
             chinese_lyrics_enabled: true,
+            netease_recognition_enabled: false,
             hold_lyrics_until_next_track: true,
             always_on_top: true,
             click_through: false,
@@ -113,6 +119,7 @@ impl Default for AppSettings {
             relay_enabled: false,
             device_name: None,
             mobile_overlay_enabled: false,
+            live_activity_enabled: false,
             shortcuts: ShortcutSettings::default(),
             multi_bounds: None,
             compact_bounds: None,
@@ -195,6 +202,9 @@ impl AppSettings {
             Ok(mut s) => {
                 s.font_size = s.font_size.clamp(16, 44);
                 s.opacity = s.opacity.clamp(0.0, 1.0);
+                if !s.theme_customized && s.theme == ThemeMode::Ambient {
+                    s.theme = ThemeMode::FrostLight;
+                }
                 s
             }
             Err(err) => {
@@ -239,6 +249,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognition_is_opt_in_and_survives_restart() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["neteaseRecognitionEnabled"],
+            false
+        );
+        let enabled: AppSettings =
+            serde_json::from_str(r#"{"neteaseRecognitionEnabled":true,"chineseLyricsEnabled":false}"#)
+                .unwrap();
+        let saved = serde_json::to_value(enabled).unwrap();
+        assert_eq!(saved["neteaseRecognitionEnabled"], true);
+        assert_eq!(saved["chineseLyricsEnabled"], false);
+    }
+
+    #[test]
     fn defaults_to_frost_light_and_preserves_zero_opacity_and_legacy_json() {
         let def = AppSettings::default();
         assert_eq!(def.theme, ThemeMode::FrostLight);
@@ -249,12 +274,22 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
 
-        // 模拟旧版 0.3.0 配置文件（无 autoTranslateMissing，含 0% 透明度）
+        // 模拟旧版 0.3.0 配置文件（无 themeCustomized 与 autoTranslateMissing，含 0% 透明度与旧默认 ambient）
         std::fs::write(&file, r#"{"opacity": 0.0, "theme": "ambient"}"#).unwrap();
         let loaded = AppSettings::load(&file);
         assert_eq!(loaded.opacity, 0.0);
-        assert_eq!(loaded.theme, ThemeMode::Ambient);
+        assert_eq!(loaded.theme, ThemeMode::FrostLight);
         assert!(loaded.auto_translate_missing);
+
+        // 用户主动切换深色主题后，必须完整保留用户选择
+        std::fs::write(
+            &file,
+            r#"{"opacity": 0.7, "theme": "ambient", "themeCustomized": true}"#,
+        )
+        .unwrap();
+        let custom = AppSettings::load(&file);
+        assert_eq!(custom.theme, ThemeMode::Ambient);
+        assert!(custom.theme_customized);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

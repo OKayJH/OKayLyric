@@ -1,4 +1,5 @@
 <script>
+  import { estimateWords, phraseFollower } from "./lib/lyricTiming.js";
   // Cadence 风格同步歌词组件：支持多行/双行/单行布局、40% 锚点平滑滚动、
   // 邻近句柔和淡出微模糊、逐字卡拉 OK 扫色与双语翻译同步展示。
   let {
@@ -10,6 +11,8 @@
     theme = "frost-light",
     transparent = false,
     mobile = false,
+    level = 0,
+    songKey = "",
   } = $props();
 
   let viewport = $state();
@@ -32,6 +35,17 @@
     }
     return lo - 1;
   });
+
+  const follow = phraseFollower();
+  const active = $derived(lines[index]);
+  const estimate = $derived(mobile && active && !active.words?.length);
+  const activeWords = $derived.by(() => {
+    if (!active?.text.trim()) return [];
+    if (!estimate) return active.words ?? [];
+    return estimateWords(active, lines[index + 1]?.time);
+  });
+  const fillPosition = $derived(estimate && activeWords.length
+    ? follow(songKey + ":" + active.time, activeWords, pos, level) : pos);
 
   const isBlank = (i) => !lines[i] || lines[i].text.trim() === "";
 
@@ -74,10 +88,9 @@
   const anchorKey = $derived(gap && !gap.inline ? `g${gap.at}` : `l${Math.max(index, 0)}`);
 
   function wordFillPct(word) {
-    if (pos >= word.end) return 100;
-    if (pos <= word.start) return 0;
-    const span = Math.max(0.03, word.end - word.start);
-    return Math.min(100, Math.max(0, ((pos - word.start) / span) * 100));
+    if (fillPosition >= word.end) return 100;
+    if (fillPosition <= word.start) return 0;
+    return 100 * (fillPosition - word.start) / (word.end - word.start);
   }
 
   function measure() {
@@ -96,11 +109,77 @@
     fontSize;
     showTranslation;
     anchorKey;
-    requestAnimationFrame(measure);
+    const frame = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(frame);
   });
 
   const anchorRatio = $derived(isMulti ? 0.42 : isCompact ? 0.34 : 0.5);
   const shift = $derived(height * anchorRatio - (offsets[anchorKey] ?? 0));
+  const scrollable = $derived(mobile && isMulti);
+  let browsing = $state(false);
+  let touching = $state(false);
+  let returnTimer;
+  let lastTarget;
+
+  // 页面隐藏时系统可能中断触摸，返回后立即按当前句定位，保留正常浏览的四秒等待。
+  $effect(() => {
+    if (!mobile) return;
+    function restore() {
+      clearTimeout(returnTimer);
+      touching = false;
+      browsing = false;
+      lastTarget = undefined;
+      measure();
+    }
+    window.addEventListener("okaylyric-follow", restore);
+    return () => window.removeEventListener("okaylyric-follow", restore);
+  });
+
+  function resumeFollowing() {
+    clearTimeout(returnTimer);
+    returnTimer = setTimeout(() => { browsing = false; }, 4000);
+  }
+
+  function beginTouch() {
+    if (!scrollable) return;
+    touching = true;
+    clearTimeout(returnTimer);
+  }
+
+  function browse() {
+    if (!scrollable) return;
+    lastTarget = null;
+    browsing = true;
+    if (!touching) resumeFollowing();
+  }
+
+  function endTouch() {
+    touching = false;
+    if (browsing) resumeFollowing();
+  }
+
+  $effect(() => {
+    songKey;
+    scrollable;
+    browsing = false;
+    touching = false;
+    lastTarget = undefined;
+    return () => clearTimeout(returnTimer);
+  });
+
+  $effect(() => {
+    if (!viewport) return;
+    if (!scrollable) {
+      viewport.scrollTop = 0;
+      return;
+    }
+    if (browsing || touching || !height || !offsets[anchorKey]) return;
+    const target = offsets[anchorKey];
+    if (lastTarget === target) return;
+    const smooth = lastTarget !== undefined && !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    lastTarget = target;
+    viewport.scrollTo({ top: target, behavior: smooth ? "smooth" : "auto" });
+  });
 </script>
 
 <svelte:window onresize={measure} />
@@ -129,11 +208,22 @@
     theme === "minimal" && "minimal",
     transparent && "pure-transparent",
     mobile && "mobile",
+    browsing && "browsing",
   ]}
   style="--fs:{fontSize}px"
+  role="region"
+  aria-label="歌词"
   bind:this={viewport}
+  ontouchstart={beginTouch}
+  ontouchmove={browse}
+  ontouchend={endTouch}
+  ontouchcancel={endTouch}
+  onwheel={browse}
+  onscroll={() => { if (browsing || touching) browse(); }}
 >
-  <div class="track" bind:this={track} style="transform: translateY({shift}px)">
+  <div class="track" bind:this={track} style={scrollable
+    ? `margin-top:${height * anchorRatio}px; padding-bottom:${height * (1 - anchorRatio)}px`
+    : `transform: translateY(${shift}px)`}>
     {#if gapSlots.has(-1) && (isMulti || rowActive(-1))}
       {@render gapRow(-1)}
     {/if}
@@ -152,15 +242,15 @@
         data-k={`l${i}`}
         style="--d:{Math.min(Math.abs(i - Math.max(index, 0)), 5)}"
       >
-        <p class={["main-text", i === index && line.words?.length > 0 && "has-words"]}>
+        <p class={["main-text", i === index && activeWords.length > 0 && "has-words"]}>
           {#if isBlank(i)}
             {#if gap && gap.inline && gap.at === i}
               {@render dots()}
             {:else}
               &nbsp;
             {/if}
-          {:else if i === index && !(gap && gap.inline) && line.words?.length > 0}
-            {#each line.words as word, wi (wi)}
+          {:else if i === index && !(gap && gap.inline) && activeWords.length > 0}
+            {#each activeWords as word, wi (wi)}
               <span class="word" style="--w:{wordFillPct(word).toFixed(1)}%">{word.text}</span>
             {/each}
           {:else}
@@ -195,6 +285,29 @@
     padding: 0 34px 0 28px;
     transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
+  }
+
+  .mobile.multi {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    touch-action: pan-y;
+    overflow-anchor: none;
+    scrollbar-width: none;
+  }
+
+  .mobile.multi::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile.multi .track {
+    position: relative;
+    transition: none;
+    will-change: auto;
+  }
+
+  .mobile.multi.browsing .line:not(.on) {
+    opacity: 0.72;
+    filter: none;
   }
 
   .compact .track,
